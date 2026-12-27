@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 airtier-core.workspace = true
+airtier-format.workspace = true
 airtier-profile.workspace = true
 anyhow.workspace = true
 clap.workspace = true

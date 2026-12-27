@@ -1,0 +1,296 @@
+use airtier_format::GgmlType;
+use half::f16;
+use rayon::prelude::*;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum BackendError {
+    #[error("unsupported tensor dtype for op: {0:?}")]
+    UnsupportedType(GgmlType),
+    #[error("shape mismatch: expected {expected}, got {got}")]
+    ShapeMismatch { expected: usize, got: usize },
+}
+
+/// Hardware compute abstraction implemented by CPU (AVX2/rayon) and future CUDA (`sm_86+`).
+pub trait ComputeBackend: Send + Sync {
+    fn rmsnorm(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<(), BackendError>;
+    fn rope(&self, qk: &mut [f32], head_dim: usize, pos: usize, theta_base: f32);
+    fn swiglu(&self, gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<(), BackendError>;
+    fn softmax(&self, x: &mut [f32]);
+    fn matvec(
+        &self,
+        weight: &[u8],
+        weight_type: GgmlType,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), BackendError>;
+}
+
+/// Multi-threaded CPU reference backend using `rayon`.
+#[derive(Debug, Default)]
+pub struct CpuBackend;
+
+impl CpuBackend {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+/// Dequantize a single `Q8_0` block (32 elements, 2-byte f16 scale + 32 i8 quants = 34 bytes).
+pub fn dequant_q8_0_row(bytes: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len() % 32, 0);
+    for (block_idx, out_chunk) in out.chunks_exact_mut(32).enumerate() {
+        let base = block_idx * 34;
+        let d = f16::from_le_bytes([bytes[base], bytes[base + 1]]).to_f32();
+        for i in 0..32 {
+            let q = bytes[base + 2 + i] as i8;
+            out_chunk[i] = (q as f32) * d;
+        }
+    }
+}
+
+/// Dot product of a `Q8_0`-quantized row against an `f32` activation vector without allocating.
+#[inline]
+pub fn dot_q8_0_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (block_idx, x_chunk) in x.chunks_exact(32).enumerate() {
+        let base = block_idx * 34;
+        let d = f16::from_le_bytes([row_bytes[base], row_bytes[base + 1]]).to_f32();
+        let mut block_sum = 0.0f32;
+        for i in 0..32 {
+            let q = row_bytes[base + 2 + i] as i8;
+            block_sum += (q as f32) * x_chunk[i];
+        }
+        sum += d * block_sum;
+    }
+    sum
+}
+
+/// Dot product of a `Q4_K` super-block row (256 elems / 144 bytes per block) against `f32`.
+#[inline]
+pub fn dot_q4_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (block_idx, x_block) in x.chunks_exact(256).enumerate() {
+        let b = &row_bytes[block_idx * 144..(block_idx + 1) * 144];
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let scales = &b[4..16];
+        let qs = &b[16..144];
+
+        let mut is = 0usize;
+        let mut q_off = 0usize;
+        for j in (0..256).step_by(64) {
+            let (sc0, m0) = get_scale_min_k4(is, scales);
+            let (sc1, m1) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * (sc0 as f32);
+            let min1 = dmin * (m0 as f32);
+            let d2 = d * (sc1 as f32);
+            let min2 = dmin * (m1 as f32);
+
+            for l in 0..32 {
+                let q = (qs[q_off + l] & 0x0F) as f32;
+                sum += (d1 * q - min1) * x_block[j + l];
+            }
+            for l in 0..32 {
+                let q = (qs[q_off + l] >> 4) as f32;
+                sum += (d2 * q - min2) * x_block[j + 32 + l];
+            }
+            q_off += 32;
+            is += 2;
+        }
+    }
+    sum
+}
+
+#[inline]
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+impl ComputeBackend for CpuBackend {
+    fn rmsnorm(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<(), BackendError> {
+        if x.len() != weight.len() || x.len() != out.len() {
+            return Err(BackendError::ShapeMismatch {
+                expected: x.len(),
+                got: out.len(),
+            });
+        }
+        let mean_sq = x.iter().map(|v| v * v).sum::<f32>() / (x.len() as f32);
+        let inv = 1.0 / (mean_sq + eps).sqrt();
+        for i in 0..x.len() {
+            out[i] = x[i] * inv * weight[i];
+        }
+        Ok(())
+    }
+
+    fn rope(&self, qk: &mut [f32], head_dim: usize, pos: usize, theta_base: f32) {
+        let half = head_dim / 2;
+        for head in qk.chunks_exact_mut(head_dim) {
+            for i in 0..half {
+                let freq = theta_base.powf(-(2.0 * i as f32) / (head_dim as f32));
+                let angle = (pos as f32) * freq;
+                let (sin, cos) = angle.sin_cos();
+                let x0 = head[i];
+                let x1 = head[i + half];
+                head[i] = x0 * cos - x1 * sin;
+                head[i + half] = x0 * sin + x1 * cos;
+            }
+        }
+    }
+
+    fn swiglu(&self, gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<(), BackendError> {
+        if gate.len() != up.len() || gate.len() != out.len() {
+            return Err(BackendError::ShapeMismatch {
+                expected: gate.len(),
+                got: out.len(),
+            });
+        }
+        for i in 0..gate.len() {
+            let g = gate[i];
+            let silu = g / (1.0 + (-g).exp());
+            out[i] = silu * up[i];
+        }
+        Ok(())
+    }
+
+    fn softmax(&self, x: &mut [f32]) {
+        if x.is_empty() {
+            return;
+        }
+        let max_val = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0f32;
+        for v in x.iter_mut() {
+            *v = (*v - max_val).exp();
+            sum += *v;
+        }
+        let inv = 1.0 / sum;
+        for v in x.iter_mut() {
+            *v *= inv;
+        }
+    }
+
+    fn matvec(
+        &self,
+        weight: &[u8],
+        weight_type: GgmlType,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        if x.len() != cols {
+            return Err(BackendError::ShapeMismatch {
+                expected: cols,
+                got: x.len(),
+            });
+        }
+        if out.len() != rows {
+            return Err(BackendError::ShapeMismatch {
+                expected: rows,
+                got: out.len(),
+            });
+        }
+
+        let (block_elems, block_bytes) = weight_type.block_layout();
+        let row_bytes = ((cols as u64) / block_elems * block_bytes) as usize;
+
+        match weight_type {
+            GgmlType::F32 => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    let mut sum = 0.0f32;
+                    for (c, &xv) in x.iter().enumerate() {
+                        let wv = f32::from_le_bytes(row[c * 4..c * 4 + 4].try_into().unwrap());
+                        sum += wv * xv;
+                    }
+                    *dst = sum;
+                });
+            }
+            GgmlType::F16 => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    let mut sum = 0.0f32;
+                    for (c, &xv) in x.iter().enumerate() {
+                        let wv = f16::from_le_bytes([row[c * 2], row[c * 2 + 1]]).to_f32();
+                        sum += wv * xv;
+                    }
+                    *dst = sum;
+                });
+            }
+            GgmlType::Q8_0 => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = dot_q8_0_f32(row, x);
+                });
+            }
+            GgmlType::Q4K => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = dot_q4_k_f32(row, x);
+                });
+            }
+            other => return Err(BackendError::UnsupportedType(other)),
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rmsnorm_unit_vector() {
+        let backend = CpuBackend::new();
+        let x = [3.0f32, 4.0];
+        let w = [1.0f32, 1.0];
+        let mut out = [0.0f32; 2];
+        backend.rmsnorm(&x, &w, 1e-6, &mut out).unwrap();
+        let rms = (25.0f32 / 2.0).sqrt();
+        assert!((out[0] - 3.0 / rms).abs() < 1e-4);
+        assert!((out[1] - 4.0 / rms).abs() < 1e-4);
+    }
+
+    #[test]
+    fn softmax_sums_to_one() {
+        let backend = CpuBackend::new();
+        let mut x = [1.0f32, 2.0, 3.0, 4.0];
+        backend.softmax(&mut x);
+        let sum: f32 = x.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+        assert!(x[3] > x[2] && x[2] > x[1] && x[1] > x[0]);
+    }
+
+    #[test]
+    fn q8_0_matvec_matches_reference() {
+        let backend = CpuBackend::new();
+        // 1 row x 32 cols, scale = 0.5, all q = 2 => all weights = 1.0
+        let mut row = Vec::with_capacity(34);
+        row.extend_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        row.extend(std::iter::repeat_n(2u8, 32));
+        let x = vec![1.5f32; 32];
+        let mut out = [0.0f32; 1];
+        backend.matvec(&row, GgmlType::Q8_0, 1, 32, &x, &mut out).unwrap();
+        assert!((out[0] - 48.0).abs() < 1e-3, "got {}", out[0]);
+    }
+
+    #[test]
+    fn swiglu_matches_formula() {
+        let backend = CpuBackend::new();
+        let mut out = [0.0f32; 2];
+        backend.swiglu(&[0.0, 2.0], &[5.0, 3.0], &mut out).unwrap();
+        assert!(out[0].abs() < 1e-6);
+        let expected = (2.0f32 / (1.0 + (-2.0f32).exp())) * 3.0;
+        assert!((out[1] - expected).abs() < 1e-5);
+    }
+}

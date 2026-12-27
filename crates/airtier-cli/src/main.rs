@@ -1,4 +1,5 @@
 use airtier_core::{DType, ModelSpec};
+use airtier_format::GgufFile;
 use airtier_profile::{
     default_profile_path, load_profile, plan_placement, probe_hardware, save_profile,
 };
@@ -61,6 +62,14 @@ enum Commands {
         #[arg(long)]
         profile: Option<PathBuf>,
         /// Print raw JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect a GGUF v2/v3 model file zero-copy via mmap.
+    Inspect {
+        /// Path to the .gguf file.
+        path: PathBuf,
+        /// Print raw JSON summary.
         #[arg(long)]
         json: bool,
     },
@@ -192,6 +201,45 @@ fn main() -> Result<()> {
                 for note in &plan.notes {
                     println!("Note:            {note}");
                 }
+            }
+        }
+        Commands::Inspect { path, json } => {
+            let gguf = GgufFile::open(&path)
+                .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
+            let summary = gguf.summary();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!("=== airtier-rs GGUF summary ===");
+                println!("File:            {}", path.display());
+                println!("GGUF version:    {}", summary.version);
+                if let Some(name) = &summary.model_name {
+                    println!("Model name:      {name}");
+                }
+                if let Some(arch) = &summary.architecture {
+                    println!("Architecture:    {arch}");
+                }
+                if let Some(layers) = summary.block_count {
+                    println!("Layers:          {layers}");
+                }
+                if let Some(ctx) = summary.context_length {
+                    println!("Context length:  {ctx}");
+                }
+                if let Some(emb) = summary.embedding_length {
+                    println!("Hidden size:     {emb}");
+                }
+                if let (Some(hq), Some(hkv)) = (summary.head_count, summary.head_count_kv) {
+                    println!("Heads (Q / KV):  {hq} / {hkv}");
+                }
+                println!(
+                    "Tensors / KV:    {} / {} (alignment {} B)",
+                    summary.tensor_count, summary.metadata_count, summary.alignment
+                );
+                println!(
+                    "Tensor bytes:    {:.2} GiB",
+                    summary.total_tensor_bytes as f64 / (1024.0_f64.powi(3))
+                );
+                println!("DTypes:          {:?}", summary.dtypes);
             }
         }
     }
