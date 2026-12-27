@@ -466,81 +466,119 @@ fn main() -> Result<()> {
             // Pre-allocate scratch buffers once (zero per-layer heap churn).
             let x_up = vec![0.01f32; 768];
             let x_trunk = vec![0.01f32; 4096];
-            let mut y_trunk = vec![0.0f32; 12288];
+            let y_trunk = vec![0.0f32; 12288];
 
             // Token 0 warms up CUDA persistent VRAM upload + OS page cache; tokens 1..=tokens measure steady-state decode.
+            let mut total_wall_ms = 0.0f64;
             for tok in 0..=tokens {
-                let tok_exp_start = Instant::now();
+                let wall_start = Instant::now();
                 let mut iter_exp_bytes = 0u64;
-                for &layer in &moe_layers {
-                    let slot = ring.start_prefetch(layer);
-                    ring.mark_ready(slot, layer);
-                    let _ = ring.advance();
+                let mut iter_trunk_bytes = 0u64;
 
-                    let up_name = format!("blk.{layer}.ffn_up_exps.weight");
-                    let down_name = format!("blk.{layer}.ffn_down_exps.weight");
-                    let Some(up_info) = gguf.tensors.get(&up_name) else { continue };
-                    let Some(down_info) = gguf.tensors.get(&down_name) else { continue };
-                    let up_bytes = gguf.tensor_bytes(&up_name).unwrap();
-                    let down_bytes = gguf.tensor_bytes(&down_name).unwrap();
-                    let up_cols = up_info.dims[0] as usize;
-                    let up_rows = up_info.dims[1] as usize;
-                    let n_exp = up_info.dims[2] as usize;
-                    let up_stride = up_bytes.len() / n_exp;
-                    let down_stride = down_bytes.len() / n_exp;
+                // Pre-register SLRU accesses on main thread so CPU + GPU run lock-free in parallel.
+                let layer_experts: Vec<(usize, Vec<usize>)> = moe_layers
+                    .iter()
+                    .map(|&layer| {
+                        let slot = ring.start_prefetch(layer);
+                        ring.mark_ready(slot, layer);
+                        let _ = ring.advance();
+                        let up_name = format!("blk.{layer}.ffn_up_exps.weight");
+                        let n_exp = gguf.tensors.get(&up_name).map(|i| i.dims[2] as usize).unwrap_or(1);
+                        let ids: Vec<usize> = (0..expert_used)
+                            .map(|k| if k < 6 { k * 7 } else { (tok * 13 + k * 29) % n_exp })
+                            .collect();
+                        for &eid in &ids {
+                            let _ = slru.access(airtier_tier::ExpertKey { layer, expert: eid });
+                        }
+                        (layer, ids)
+                    })
+                    .collect();
 
-                    let expert_ids: Vec<usize> = (0..expert_used)
-                        .map(|k| if k < 6 { k * 7 } else { (tok * 13 + k * 29) % n_exp })
-                        .collect();
-                    for &exp_id in &expert_ids {
-                        let _ = slru.access(airtier_tier::ExpertKey { layer, expert: exp_id });
-                        iter_exp_bytes += (up_stride + down_stride) as u64;
-                    }
-
-                    // Run all active experts for this layer concurrently on one rayon fan-out
-                    // (eliminates 20 serial barrier launches per layer).
-                    rayon::scope(|s| {
-                        for &exp_id in &expert_ids {
-                            let up_s = &up_bytes[exp_id * up_stride..(exp_id + 1) * up_stride];
-                            let dn_s = &down_bytes[exp_id * down_stride..(exp_id + 1) * down_stride];
-                            let x_ref = &x_up[..up_cols];
-                            let up_t = up_info.ggml_type;
-                            let dn_t = down_info.ggml_type;
-                            s.spawn(move |_| {
-                                let mut h = vec![0.0f32; up_rows];
-                                let mut o = vec![0.0f32; up_cols];
-                                let _ = airtier_backend::ComputeBackend::matvec(&CpuBackend::new(), up_s, up_t, up_rows, up_cols, x_ref, &mut h);
-                                let _ = airtier_backend::ComputeBackend::matvec(&CpuBackend::new(), dn_s, dn_t, up_cols, up_rows, &h, &mut o);
+                // TRUE HYBRID CPU + GPU OVERLAP:
+                // - Thread A (CPU AVX2+FMA / rayon): routed MoE experts from Tier 2 RAM
+                // - Thread B (GPU RTX 3050 sm_86):   shared experts + attention/SSM trunk in Tier 1 VRAM
+                let (exp_res, trunk_res) = std::thread::scope(|scope| {
+                    let h_exp = scope.spawn(|| {
+                        let t0 = Instant::now();
+                        let mut bytes = 0u64;
+                        for (layer, expert_ids) in &layer_experts {
+                            let up_name = format!("blk.{layer}.ffn_up_exps.weight");
+                            let down_name = format!("blk.{layer}.ffn_down_exps.weight");
+                            let (Some(up_info), Some(down_info)) = (gguf.tensors.get(&up_name), gguf.tensors.get(&down_name)) else { continue };
+                            let up_bytes = gguf.tensor_bytes(&up_name).unwrap();
+                            let down_bytes = gguf.tensor_bytes(&down_name).unwrap();
+                            let up_cols = up_info.dims[0] as usize;
+                            let up_rows = up_info.dims[1] as usize;
+                            let n_exp = up_info.dims[2] as usize;
+                            let up_stride = up_bytes.len() / n_exp;
+                            let down_stride = down_bytes.len() / n_exp;
+                            bytes += ((up_stride + down_stride) * expert_ids.len()) as u64;
+                            rayon::scope(|s| {
+                                let x_ref = &x_up[..up_cols];
+                                let up_t = up_info.ggml_type;
+                                let dn_t = down_info.ggml_type;
+                                for &exp_id in expert_ids {
+                                    let up_s = &up_bytes[exp_id * up_stride..(exp_id + 1) * up_stride];
+                                    let dn_s = &down_bytes[exp_id * down_stride..(exp_id + 1) * down_stride];
+                                    s.spawn(move |_| {
+                                        let mut h = vec![0.0f32; up_rows];
+                                        let mut o = vec![0.0f32; up_cols];
+                                        let _ = airtier_backend::matvec_serial(up_s, up_t, up_rows, up_cols, x_ref, &mut h);
+                                        let _ = airtier_backend::matvec_serial(dn_s, dn_t, up_cols, up_rows, &h, &mut o);
+                                    });
+                                }
                             });
                         }
+                        (t0.elapsed().as_secs_f64() * 1000.0, bytes)
                     });
-                }
-                let exp_ms = tok_exp_start.elapsed().as_secs_f64() * 1000.0;
 
-                let trunk_start = Instant::now();
-                let mut iter_trunk_bytes = 0u64;
-                for layer in 0..n_layers {
-                    for suffix in ["ffn_up_shexp.weight", "ffn_down_shexp.weight", "attn_q.weight", "attn_k.weight"] {
-                        let tname = format!("blk.{layer}.{suffix}");
-                        let Some(info) = gguf.tensors.get(&tname) else { continue };
-                        let bytes = gguf.tensor_bytes(&tname).unwrap();
-                        let cols = info.dims[0] as usize;
-                        let rows = info.dims[1] as usize;
-                        if let Some(ref b) = cuda_opt {
-                            let _ = airtier_backend::ComputeBackend::matvec(b, bytes, info.ggml_type, rows, cols, &x_trunk[..cols], &mut y_trunk[..rows]);
-                        } else {
-                            let _ = airtier_backend::ComputeBackend::matvec(&cpu, bytes, info.ggml_type, rows, cols, &x_trunk[..cols], &mut y_trunk[..rows]);
+                    let t_trunk = Instant::now();
+                    let mut tb = 0u64;
+                    let mut yt = y_trunk.clone();
+                    #[cfg(feature = "cuda")]
+                    if let Some(ref b) = cuda_opt {
+                        if tok > 0 {
+                            b.set_async_mode(true);
                         }
-                        iter_trunk_bytes += bytes.len() as u64;
                     }
-                }
-                let trunk_ms = trunk_start.elapsed().as_secs_f64() * 1000.0;
+                    for layer in 0..n_layers {
+                        for suffix in ["ffn_up_shexp.weight", "ffn_down_shexp.weight", "attn_q.weight", "attn_k.weight"] {
+                            let tname = format!("blk.{layer}.{suffix}");
+                            let Some(info) = gguf.tensors.get(&tname) else { continue };
+                            let bytes = gguf.tensor_bytes(&tname).unwrap();
+                            let cols = info.dims[0] as usize;
+                            let rows = info.dims[1] as usize;
+                            if let Some(ref b) = cuda_opt {
+                                let _ = airtier_backend::ComputeBackend::matvec(b, bytes, info.ggml_type, rows, cols, &x_trunk[..cols], &mut yt[..rows]);
+                            } else {
+                                let _ = airtier_backend::ComputeBackend::matvec(&cpu, bytes, info.ggml_type, rows, cols, &x_trunk[..cols], &mut yt[..rows]);
+                            }
+                            tb += bytes.len() as u64;
+                        }
+                    }
+                    #[cfg(feature = "cuda")]
+                    if let Some(ref b) = cuda_opt {
+                        if tok > 0 {
+                            b.sync_stream();
+                            b.set_async_mode(false);
+                        }
+                    }
+                    let trunk_elapsed = t_trunk.elapsed().as_secs_f64() * 1000.0;
+                    (h_exp.join().unwrap(), (trunk_elapsed, tb))
+                });
+
+                let (exp_ms, eb) = exp_res;
+                let (trunk_ms, tb) = trunk_res;
+                let wall_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
+                iter_exp_bytes += eb;
+                iter_trunk_bytes += tb;
 
                 if tok == 0 {
-                    println!("Warmup tok 0:    experts={exp_ms:.1} ms | trunk={trunk_ms:.1} ms (includes one-time VRAM upload)");
+                    println!("Warmup tok 0:    experts={exp_ms:.1} ms | trunk={trunk_ms:.1} ms | wall={wall_ms:.1} ms (includes one-time VRAM upload)");
                 } else {
                     total_exp_ms += exp_ms;
                     total_trunk_ms += trunk_ms;
+                    total_wall_ms += wall_ms;
                     total_exp_bytes_read += iter_exp_bytes;
                     total_trunk_bytes_read += iter_trunk_bytes;
                     measured_tokens += 1;
@@ -550,12 +588,12 @@ fn main() -> Result<()> {
             let denom = measured_tokens.max(1) as f64;
             let avg_exp_ms = total_exp_ms / denom;
             let avg_trunk_ms = total_trunk_ms / denom;
-            let avg_total_ms = avg_exp_ms + avg_trunk_ms;
+            let avg_wall_ms = total_wall_ms / denom;
             let exp_gbps = (total_exp_bytes_read as f64 / 1e9) / (total_exp_ms / 1000.0).max(1e-6);
             let trunk_gbps = (total_trunk_bytes_read as f64 / 1e9) / (total_trunk_ms / 1000.0).max(1e-6);
             println!("Experts/tok:     {avg_exp_ms:.1} ms ({exp_gbps:.2} GB/s effective, SLRU hit rate {:.1}%)", slru.hit_rate() * 100.0);
             println!("Trunk/tok ({}): {avg_trunk_ms:.1} ms ({trunk_gbps:.2} GB/s effective)", if cuda_opt.is_some() { "CUDA" } else { "CPU" });
-            println!("Total/tok:       {avg_total_ms:.1} ms  =>  {:.2} tok/s (steady-state)", 1000.0 / avg_total_ms.max(1e-6));
+            println!("Overlapped wall: {avg_wall_ms:.1} ms  =>  {:.2} tok/s (CPU+GPU parallel!)", 1000.0 / avg_wall_ms.max(1e-6));
         }
         Commands::PlanGguf { path } => {
             use airtier_engine::nemochonk::{NemochonkConfig, NemochonkLayerKind};

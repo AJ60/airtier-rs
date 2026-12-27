@@ -491,6 +491,44 @@ impl ComputeBackend for CpuBackend {
     }
 }
 
+/// Single-threaded matvec without spawning nested `rayon` tasks.
+/// Used inside parallel MoE expert fan-out so each expert owns one core cleanly.
+pub fn matvec_serial(
+    weight: &[u8],
+    weight_type: GgmlType,
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), BackendError> {
+    let (block_elems, block_bytes) = weight_type.block_layout();
+    let row_bytes = ((cols as u64) / block_elems * block_bytes) as usize;
+    match weight_type {
+        GgmlType::IQ2XXS => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = iq_quants::dot_iq2_xxs_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
+        GgmlType::IQ2XS => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = iq_quants::dot_iq2_xs_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
+        GgmlType::IQ2S => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = iq_quants::dot_iq2_s_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
+        GgmlType::IQ1S => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = iq_quants::dot_iq1_s_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
+        _ => return CpuBackend::new().matvec(weight, weight_type, rows, cols, x, out),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

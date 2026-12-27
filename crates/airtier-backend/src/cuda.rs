@@ -6,6 +6,8 @@ use std::sync::Mutex;
 
 unsafe extern "C" {
     fn airtier_cuda_device_count() -> i32;
+    fn airtier_cuda_set_async_mode(enabled: i32);
+    fn airtier_cuda_sync_stream();
     fn airtier_cuda_upload(h_src: *const c_void, bytes: usize) -> *mut c_void;
     fn airtier_cuda_alloc(bytes: usize) -> *mut c_void;
     fn airtier_cuda_free(d_ptr: *mut c_void);
@@ -165,6 +167,16 @@ impl CudaBackend {
 
     pub fn cached_vram_bytes(&self) -> usize {
         self.cache.lock().map(|c| c.used_bytes).unwrap_or(0)
+    }
+
+    /// Enable or disable zero-stall async stream pipelining (for GPU-resident layer chains).
+    pub fn set_async_mode(&self, enabled: bool) {
+        unsafe { airtier_cuda_set_async_mode(if enabled { 1 } else { 0 }) };
+    }
+
+    /// Synchronize all queued async kernels on the dedicated CUDA stream.
+    pub fn sync_stream(&self) {
+        unsafe { airtier_cuda_sync_stream() };
     }
 }
 
