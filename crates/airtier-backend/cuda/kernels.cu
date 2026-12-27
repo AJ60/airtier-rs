@@ -146,6 +146,53 @@ __global__ void k_matvec_q4_k(const uint8_t* w, const float* x, float* out, int 
     if (tid == 0) out[r] = smem[0];
 }
 
+__global__ void k_matvec_q6_k(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    size_t row_bytes = (size_t)num_blocks * 210;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+
+    __shared__ float smem[256];
+    int tid = threadIdx.x;
+    float sum = 0.0f;
+    for (int bi = tid; bi < num_blocks; bi += blockDim.x) {
+        const uint8_t* b = row + (size_t)bi * 210;
+        const uint8_t* ql = b;
+        const uint8_t* qh = b + 128;
+        const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192);
+        uint16_t raw_d = (uint16_t)b[208] | ((uint16_t)b[209] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        const float* xb = x + (size_t)bi * 256;
+
+        for (int n = 0; n < 256; n += 128) {
+            const uint8_t* ql_b = ql + n / 2;
+            const uint8_t* qh_b = qh + n / 4;
+            const int8_t* sc_b = sc + n / 16;
+            const float* x_b = xb + n;
+            #pragma unroll
+            for (int l = 0; l < 32; ++l) {
+                int is = l / 16;
+                int q1 = ((int)((ql_b[l] & 0x0F) | (((qh_b[l] >> 0) & 3) << 4))) - 32;
+                int q2 = ((int)((ql_b[l + 32] & 0x0F) | (((qh_b[l] >> 2) & 3) << 4))) - 32;
+                int q3 = ((int)((ql_b[l] >> 4) | (((qh_b[l] >> 4) & 3) << 4))) - 32;
+                int q4 = ((int)((ql_b[l + 32] >> 4) | (((qh_b[l] >> 6) & 3) << 4))) - 32;
+                sum += d * (float)sc_b[is] * (float)q1 * x_b[l];
+                sum += d * (float)sc_b[is + 2] * (float)q2 * x_b[l + 32];
+                sum += d * (float)sc_b[is + 4] * (float)q3 * x_b[l + 64];
+                sum += d * (float)sc_b[is + 6] * (float)q4 * x_b[l + 96];
+            }
+        }
+    }
+    smem[tid] = sum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) smem[tid] += smem[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) out[r] = smem[0];
+}
+
 int airtier_cuda_device_count() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) return 0;
@@ -189,6 +236,13 @@ int airtier_cuda_matvec_q8_0_dev(const void* d_w, void* d_x, void* d_out, const 
 int airtier_cuda_matvec_q4_k_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
     if (cudaMemcpy(d_x, h_x, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -1;
     k_matvec_q4_k<<<rows, 256>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    if (cudaMemcpy(h_out, d_out, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -2;
+    return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
+int airtier_cuda_matvec_q6_k_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
+    if (cudaMemcpy(d_x, h_x, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -1;
+    k_matvec_q6_k<<<rows, 256>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     if (cudaMemcpy(h_out, d_out, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -2;
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }

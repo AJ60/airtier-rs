@@ -38,6 +38,15 @@ unsafe extern "C" {
         rows: i32,
         cols: i32,
     ) -> i32;
+    fn airtier_cuda_matvec_q6_k_dev(
+        d_w: *const c_void,
+        d_x: *mut c_void,
+        d_out: *mut c_void,
+        h_x: *const f32,
+        h_out: *mut f32,
+        rows: i32,
+        cols: i32,
+    ) -> i32;
 }
 
 struct DevPtr(*mut c_void);
@@ -226,9 +235,9 @@ impl ComputeBackend for CudaBackend {
 
         let supported = matches!(
             weight_type,
-            GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4K
+            GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q6K
         ) && (weight_type != GgmlType::Q8_0 || cols % 32 == 0)
-            && (weight_type != GgmlType::Q4K || cols % 256 == 0);
+            && (!matches!(weight_type, GgmlType::Q4K | GgmlType::Q6K) || cols % 256 == 0);
 
         if supported {
             if let Ok(mut cache) = self.cache.lock() {
@@ -259,6 +268,17 @@ impl ComputeBackend for CudaBackend {
                             },
                             GgmlType::Q4K => unsafe {
                                 airtier_cuda_matvec_q4_k_dev(
+                                    d_w,
+                                    d_x,
+                                    d_out,
+                                    x.as_ptr(),
+                                    out.as_mut_ptr(),
+                                    rows as i32,
+                                    cols as i32,
+                                )
+                            },
+                            GgmlType::Q6K => unsafe {
+                                airtier_cuda_matvec_q6_k_dev(
                                     d_w,
                                     d_x,
                                     d_out,
