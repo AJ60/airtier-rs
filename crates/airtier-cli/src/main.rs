@@ -616,7 +616,7 @@ fn main() -> Result<()> {
             println!("=== airtier-rs exact GGUF placement plan ===");
             println!("File:            {}", path.display());
             println!("Total weights:   {total_gib:.2} GiB across {} shard(s)", mp.shards.len());
-            println!("HW Budgets:      VRAM {:.2} GiB | RAM {:.2} GiB", vram_budget, ram_budget);
+            println!("HW Budgets:      VRAM {:.2} GiB (100% weights/experts) | RAM {:.2} GiB (overflow + KV ctx)", vram_budget, ram_budget);
 
             if let Some(nc) = NemochonkConfig::from_gguf(gguf) {
                 println!(

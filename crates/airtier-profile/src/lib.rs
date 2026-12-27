@@ -124,11 +124,12 @@ pub fn plan_placement(profile: &HardwareProfile, model: ModelSpec) -> PlacementP
     let vram_budget_gib = (raw_vram_free_gib - VRAM_HEADROOM_GIB).max(0.0);
     let ram_budget_gib = (profile.ram_free_gib * RAM_FREE_FRACTION).max(0.0);
 
-    // Always place KV cache in VRAM first when it fits; spill excess into RAM if needed.
-    let kv_in_vram = kv_cache_gib.min(vram_budget_gib * 0.45);
-    let kv_in_ram = (kv_cache_gib - kv_in_vram).max(0.0);
+    // Policy: keep KV context cache in Tier 2 RAM for ALL supported models so 100% of fast
+    // GPU VRAM is dedicated to hot model weights and hot MoE experts.
+    let kv_in_ram = kv_cache_gib.min(ram_budget_gib);
+    let kv_in_vram = 0.0;
 
-    let remaining_vram = (vram_budget_gib - kv_in_vram).max(0.0);
+    let remaining_vram = vram_budget_gib;
     let remaining_ram = (ram_budget_gib - kv_in_ram).max(0.0);
 
     let weights_in_vram = weight_size_gib.min(remaining_vram);
@@ -162,7 +163,10 @@ pub fn plan_placement(profile: &HardwareProfile, model: ModelSpec) -> PlacementP
         0.0
     };
 
-    let mut notes = Vec::new();
+    let mut notes = vec![format!(
+        "KV context ({kv_cache_gib:.2} GiB {}) pinned in Tier 2 RAM — 100% of VRAM reserved for hot weights/experts.",
+        model.kv_dtype
+    )];
     let primary_mode = if ssd_stream_gib > 0.05 {
         notes.push(format!(
             "Model exceeds VRAM+RAM budget; streaming {ssd_stream_gib:.1} GiB from SSD (AirLLM cold tier)."
@@ -171,23 +175,23 @@ pub fn plan_placement(profile: &HardwareProfile, model: ModelSpec) -> PlacementP
     } else if weights_in_ram > 0.05 {
         if model.is_moe {
             notes.push(
-                "MoE hybrid mode: keep attention/routers/KV + hot experts in VRAM, warm experts in RAM (Strata tiering)."
+                "MoE hybrid mode: keep attention/routers + hot experts in VRAM, warm experts + KV ctx in RAM (Strata tiering)."
                     .to_string(),
             );
         } else {
             notes.push(
-                "Partial offload mode: hot layers + KV cache in VRAM, overflow layers in RAM."
+                "Partial offload mode: hot layers in VRAM, overflow layers + KV ctx in RAM."
                     .to_string(),
             );
         }
         "2-tier (VRAM + RAM)".to_string()
     } else {
-        notes.push("Full VRAM resident mode — fastest latency & throughput.".to_string());
-        "1-tier (VRAM only)".to_string()
+        notes.push("Full VRAM weight-resident mode (KV context in RAM).".to_string());
+        "1-tier weights (VRAM) + RAM KV".to_string()
     };
 
     if model.kv_dtype == DType::F16 || model.kv_dtype == DType::BF16 {
-        notes.push("Tip: switch KV cache to q8_0 or q4_0 to fit longer agentic contexts in VRAM.".to_string());
+        notes.push("Tip: switch KV cache to q8_0 or q4_0 to fit even longer agentic contexts in RAM.".to_string());
     }
     if estimated_decode_tok_s < 2.0 {
         notes.push("Warning: predicted decode speed is <2 tok/s — avoid for long multi-turn agent loops.".to_string());

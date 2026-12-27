@@ -118,6 +118,9 @@ impl KvBlock {
 }
 
 /// Paged block KV cache with `F16`/`Q8_0` quantization and prefix-hash reuse for agentic turns.
+///
+/// Global placement policy: KV blocks always reside in **Tier 2 System RAM** across all supported
+/// models so 100% of fast GPU VRAM stays dedicated to hot model weights and hot MoE experts.
 pub struct PagedKvCache {
     n_layers: usize,
     kv_dim: usize,
