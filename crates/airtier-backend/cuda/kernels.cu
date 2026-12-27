@@ -435,42 +435,60 @@ __global__ void k_matvec_q6_k_wpr(const uint8_t* w, const float* x, float* out, 
     if (lane == 0) out[r] = sum;
 }
 
+// Shape-based Magnitude-style dispatcher:
+// - large projections (rows >= 3072): zero-barrier warp-per-row (4 rows/block, hot L1 reuse of `x`)
+// - smaller projections (rows < 3072): 128-thread block-per-row (better SM occupancy)
 int airtier_cuda_matvec_f32_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
     if (cudaMemcpy(d_x, h_x, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -1;
-    int grid = (rows + 3) / 4;
-    k_matvec_f32_wpr<<<grid, 128>>>((const float*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    if (rows >= 3072) {
+        k_matvec_f32_wpr<<<(rows + 3) / 4, 128>>>((const float*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    } else {
+        k_matvec_f32<<<rows, 128>>>((const float*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    }
     if (cudaMemcpy(h_out, d_out, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -2;
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 
 int airtier_cuda_matvec_q8_0_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
     if (cudaMemcpy(d_x, h_x, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -1;
-    int grid = (rows + 3) / 4;
-    k_matvec_q8_0_wpr<<<grid, 128>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    if (rows >= 3072) {
+        k_matvec_q8_0_wpr<<<(rows + 3) / 4, 128>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    } else {
+        k_matvec_q8_0<<<rows, 128>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    }
     if (cudaMemcpy(h_out, d_out, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -2;
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 
 int airtier_cuda_matvec_q4_k_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
     if (cudaMemcpy(d_x, h_x, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -1;
-    int grid = (rows + 3) / 4;
-    k_matvec_q4_k_wpr<<<grid, 128>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    if (rows >= 3072) {
+        k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    } else {
+        k_matvec_q4_k<<<rows, 128>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    }
     if (cudaMemcpy(h_out, d_out, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -2;
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 
 int airtier_cuda_matvec_q5_k_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
     if (cudaMemcpy(d_x, h_x, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -1;
-    int grid = (rows + 3) / 4;
-    k_matvec_q5_k_wpr<<<grid, 128>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    if (rows >= 3072) {
+        k_matvec_q5_k_wpr<<<(rows + 3) / 4, 128>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    } else {
+        k_matvec_q5_k<<<rows, 128>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    }
     if (cudaMemcpy(h_out, d_out, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -2;
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 
 int airtier_cuda_matvec_q6_k_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
     if (cudaMemcpy(d_x, h_x, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -1;
-    int grid = (rows + 3) / 4;
-    k_matvec_q6_k_wpr<<<grid, 128>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    if (rows >= 3072) {
+        k_matvec_q6_k_wpr<<<(rows + 3) / 4, 128>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    } else {
+        k_matvec_q6_k<<<rows, 128>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    }
     if (cudaMemcpy(h_out, d_out, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -2;
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
