@@ -64,6 +64,8 @@ pub enum GgmlType {
     F64,
     IQ1M,
     BF16,
+    MXFP4,
+    Q2_0,
 }
 
 impl GgmlType {
@@ -98,6 +100,8 @@ impl GgmlType {
             28 => Self::F64,
             29 => Self::IQ1M,
             30 => Self::BF16,
+            39 => Self::MXFP4,
+            42 => Self::Q2_0,
             other => return Err(FormatError::UnknownTensorType(other)),
         })
     }
@@ -130,6 +134,8 @@ impl GgmlType {
             Self::IQ2S => (256, 82),
             Self::IQ4XS => (256, 136),
             Self::IQ1M => (256, 56),
+            Self::MXFP4 => (32, 17),
+            Self::Q2_0 => (64, 18),
         }
     }
 
