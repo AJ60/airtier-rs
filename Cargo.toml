@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/airtier-core",
+    "crates/airtier-profile",
+    "crates/airtier-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/AJ60/airtier-rs"
+authors = ["AJ60"]
+
+[workspace.dependencies]
+airtier-core = { path = "crates/airtier-core" }
+airtier-profile = { path = "crates/airtier-profile" }
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sysinfo = "0.33"
+thiserror = "2.0"
+anyhow = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
