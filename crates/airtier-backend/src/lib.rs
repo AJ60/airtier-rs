@@ -101,6 +101,36 @@ impl CpuBackend {
     }
 }
 
+/// Dequantize a `Q4_K` super-block row (256 elements / 144 bytes per block) into `out`.
+pub fn dequant_q4_k_row(row_bytes: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len() % 256, 0);
+    for (block_idx, out_block) in out.chunks_exact_mut(256).enumerate() {
+        let b = &row_bytes[block_idx * 144..(block_idx + 1) * 144];
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let scales = &b[4..16];
+        let qs = &b[16..144];
+        let mut is = 0usize;
+        let mut q_off = 0usize;
+        for j in (0..256).step_by(64) {
+            let (sc0, m0) = get_scale_min_k4(is, scales);
+            let (sc1, m1) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * (sc0 as f32);
+            let min1 = dmin * (m0 as f32);
+            let d2 = d * (sc1 as f32);
+            let min2 = dmin * (m1 as f32);
+            for l in 0..32 {
+                out_block[j + l] = d1 * ((qs[q_off + l] & 0x0F) as f32) - min1;
+            }
+            for l in 0..32 {
+                out_block[j + 32 + l] = d2 * ((qs[q_off + l] >> 4) as f32) - min2;
+            }
+            q_off += 32;
+            is += 2;
+        }
+    }
+}
+
 /// Dequantize a single `Q6_K`-quantized row (256 elements / 210 bytes per block).
 pub fn dequant_q6_k_row(row_bytes: &[u8], out: &mut [f32]) {
     debug_assert_eq!(out.len() % 256, 0);

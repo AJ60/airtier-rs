@@ -42,6 +42,8 @@ pub struct ModelConfig {
     pub bos_token_id: u32,
     pub expert_count: usize,
     pub expert_used_count: usize,
+    pub logit_scale: f32,
+    pub final_logit_softcap: Option<f32>,
 }
 
 impl ModelConfig {
@@ -129,6 +131,12 @@ impl ModelConfig {
             .get(&format!("{arch}.expert_used_count"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
+        let logit_scale = get_f32_or("logit_scale", 1.0);
+        let final_logit_softcap = match gguf.metadata.get(&format!("{arch}.final_logit_softcapping")) {
+            Some(MetadataValue::Float32(v)) if *v > 0.0 => Some(*v),
+            Some(MetadataValue::Float64(v)) if *v > 0.0 => Some(*v as f32),
+            _ => None,
+        };
 
         Ok(Self {
             architecture: arch.clone(),
@@ -146,6 +154,8 @@ impl ModelConfig {
             bos_token_id,
             expert_count,
             expert_used_count,
+            logit_scale,
+            final_logit_softcap,
         })
     }
 }
@@ -397,6 +407,7 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 }
             }
             GgmlType::Q8_0 => airtier_backend::dequant_q8_0_row(slice, dst),
+            GgmlType::Q4K => airtier_backend::dequant_q4_k_row(slice, dst),
             GgmlType::Q6K => airtier_backend::dequant_q6_k_row(slice, dst),
             other => return Err(EngineError::UnsupportedType(other)),
         }
@@ -463,6 +474,22 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
             self.proj(&format!("blk.{layer}.attn_k.weight"), kv_dim, cfg.dim, &x_norm, &mut k)?;
             self.proj(&format!("blk.{layer}.attn_v.weight"), kv_dim, cfg.dim, &x_norm, &mut v)?;
 
+            // Optional per-head Q/K RMSNorm (used by Qwen3, Muse-Glimmer).
+            if let Ok(qn) = self.tensor_f32(&format!("blk.{layer}.attn_q_norm.weight")) {
+                let mut tmp = vec![0.0f32; cfg.head_dim];
+                for head in q.chunks_exact_mut(cfg.head_dim) {
+                    self.backend.rmsnorm(head, &qn, cfg.rms_norm_eps, &mut tmp)?;
+                    head.copy_from_slice(&tmp);
+                }
+            }
+            if let Ok(kn) = self.tensor_f32(&format!("blk.{layer}.attn_k_norm.weight")) {
+                let mut tmp = vec![0.0f32; cfg.head_dim];
+                for head in k.chunks_exact_mut(cfg.head_dim) {
+                    self.backend.rmsnorm(head, &kn, cfg.rms_norm_eps, &mut tmp)?;
+                    head.copy_from_slice(&tmp);
+                }
+            }
+
             self.backend.rope(&mut q, cfg.head_dim, pos, cfg.rope_theta);
             self.backend.rope(&mut k, cfg.head_dim, pos, cfg.rope_theta);
 
@@ -492,7 +519,22 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 }
             }
 
+            // Optional sigmoid attention gate (used by Muse-Glimmer).
+            let attn_gate_name = format!("blk.{layer}.attn_gate.weight");
+            if self.gguf.tensors.contains_key(&attn_gate_name) {
+                let mut ag = vec![0.0f32; q_dim];
+                self.proj(&attn_gate_name, q_dim, cfg.dim, &x_norm, &mut ag)?;
+                for i in 0..q_dim {
+                    attn_out[i] *= 1.0 / (1.0 + (-ag[i]).exp());
+                }
+            }
+
             self.proj(&format!("blk.{layer}.attn_output.weight"), cfg.dim, q_dim, &attn_out, &mut proj_out)?;
+            if let Ok(pan) = self.tensor_f32(&format!("blk.{layer}.post_attention_norm.weight")) {
+                let mut tmp = vec![0.0f32; cfg.dim];
+                self.backend.rmsnorm(&proj_out, &pan, cfg.rms_norm_eps, &mut tmp)?;
+                proj_out.copy_from_slice(&tmp);
+            }
             for i in 0..cfg.dim {
                 x[i] += proj_out[i];
             }
@@ -563,6 +605,11 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 self.proj(&format!("blk.{layer}.ffn_up.weight"), cfg.ffn_dim, cfg.dim, &x_norm, &mut up)?;
                 self.backend.swiglu(&gate, &up, &mut act)?;
                 self.proj(&format!("blk.{layer}.ffn_down.weight"), cfg.dim, cfg.ffn_dim, &act, &mut proj_out)?;
+                if let Ok(pfn) = self.tensor_f32(&format!("blk.{layer}.post_ffw_norm.weight")) {
+                    let mut tmp = vec![0.0f32; cfg.dim];
+                    self.backend.rmsnorm(&proj_out, &pfn, cfg.rms_norm_eps, &mut tmp)?;
+                    proj_out.copy_from_slice(&tmp);
+                }
                 for i in 0..cfg.dim {
                     x[i] += proj_out[i];
                 }
@@ -579,6 +626,16 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
         };
         let mut logits = vec![0.0f32; cfg.vocab_size];
         self.proj(lm_head_name, cfg.vocab_size, cfg.dim, &x_norm, &mut logits)?;
+        if (cfg.logit_scale - 1.0).abs() > 1e-6 {
+            for l in &mut logits {
+                *l *= cfg.logit_scale;
+            }
+        }
+        if let Some(cap) = cfg.final_logit_softcap {
+            for l in &mut logits {
+                *l = (*l / cap).tanh() * cap;
+            }
+        }
         Ok(logits)
     }
 }
