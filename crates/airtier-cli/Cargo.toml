@@ -9,6 +9,10 @@ repository.workspace = true
 name = "airtier"
 path = "src/main.rs"
 
+[features]
+default = []
+cuda = ["airtier-backend/cuda"]
+
 [dependencies]
 airtier-backend.workspace = true
 airtier-core.workspace = true

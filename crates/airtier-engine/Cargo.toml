@@ -9,5 +9,6 @@ repository.workspace = true
 airtier-backend.workspace = true
 airtier-format.workspace = true
 airtier-kv.workspace = true
+airtier-tier.workspace = true
 half.workspace = true
 thiserror.workspace = true

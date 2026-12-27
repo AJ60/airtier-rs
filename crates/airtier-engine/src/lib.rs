@@ -1,8 +1,10 @@
 pub mod grammar;
+pub mod moe;
 
 use airtier_backend::{BackendError, ComputeBackend};
 use airtier_format::{GgmlType, GgufFile, MetadataValue};
 use airtier_kv::{DEFAULT_BLOCK_SIZE, KvError, KvPrecision, PagedKvCache};
+use airtier_tier::{DoubleBufferRing, SlruExpertCache};
 use half::f16;
 use std::collections::HashMap;
 use thiserror::Error;
@@ -37,6 +39,8 @@ pub struct ModelConfig {
     pub rms_norm_eps: f32,
     pub eos_token_id: u32,
     pub bos_token_id: u32,
+    pub expert_count: usize,
+    pub expert_used_count: usize,
 }
 
 impl ModelConfig {
@@ -114,6 +118,16 @@ impl ModelConfig {
             .get("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.as_u64())
             .unwrap_or(2) as u32;
+        let expert_count = gguf
+            .metadata
+            .get(&format!("{arch}.expert_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let expert_used_count = gguf
+            .metadata
+            .get(&format!("{arch}.expert_used_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
 
         Ok(Self {
             architecture: arch.clone(),
@@ -129,6 +143,8 @@ impl ModelConfig {
             rms_norm_eps: get_f32_or("attention.layer_norm_rms_epsilon", 1e-5),
             eos_token_id,
             bos_token_id,
+            expert_count,
+            expert_used_count,
         })
     }
 }
@@ -295,6 +311,8 @@ pub struct TransformerEngine<'a, B: ComputeBackend> {
     pub config: ModelConfig,
     pub backend: B,
     pub kv_cache: PagedKvCache,
+    pub expert_cache: SlruExpertCache,
+    pub staging_ring: DoubleBufferRing,
 }
 
 impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
@@ -313,11 +331,18 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
             DEFAULT_BLOCK_SIZE,
             kv_precision,
         );
+        let expert_cap = if config.expert_count > 0 {
+            (config.expert_count * config.n_layers / 4).max(16)
+        } else {
+            0
+        };
         Ok(Self {
             gguf,
             config,
             backend,
             kv_cache,
+            expert_cache: SlruExpertCache::new(expert_cap),
+            staging_ring: DoubleBufferRing::new(),
         })
     }
 
@@ -425,6 +450,10 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
         self.load_embedding(token_id, &mut x)?;
 
         for layer in 0..cfg.n_layers {
+            let slot = self.staging_ring.start_prefetch(layer);
+            self.staging_ring.mark_ready(slot, layer);
+            let _ = self.staging_ring.advance();
+
             let norm_w = self.tensor_f32(&format!("blk.{layer}.attn_norm.weight"))?;
             self.backend.rmsnorm(&x, &norm_w, cfg.rms_norm_eps, &mut x_norm)?;
 
@@ -466,15 +495,75 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 x[i] += proj_out[i];
             }
 
-            // SwiGLU FFN
+            // SwiGLU FFN (or sparse MoE router + top-k expert cache tracking)
             let ffn_norm_w = self.tensor_f32(&format!("blk.{layer}.ffn_norm.weight"))?;
             self.backend.rmsnorm(&x, &ffn_norm_w, cfg.rms_norm_eps, &mut x_norm)?;
-            self.proj(&format!("blk.{layer}.ffn_gate.weight"), cfg.ffn_dim, cfg.dim, &x_norm, &mut gate)?;
-            self.proj(&format!("blk.{layer}.ffn_up.weight"), cfg.ffn_dim, cfg.dim, &x_norm, &mut up)?;
-            self.backend.swiglu(&gate, &up, &mut act)?;
-            self.proj(&format!("blk.{layer}.ffn_down.weight"), cfg.dim, cfg.ffn_dim, &act, &mut proj_out)?;
-            for i in 0..cfg.dim {
-                x[i] += proj_out[i];
+            let gate_inp_name = format!("blk.{layer}.ffn_gate_inp.weight");
+            if cfg.expert_count > 0 && self.gguf.tensors.contains_key(&gate_inp_name) {
+                let mut router_logits = vec![0.0f32; cfg.expert_count];
+                self.proj(&gate_inp_name, cfg.expert_count, cfg.dim, &x_norm, &mut router_logits)?;
+                let picked = moe::select_top_k_experts(&router_logits, cfg.expert_used_count.max(1));
+                let mut moe_out = vec![0.0f32; cfg.dim];
+                let gate_exps_name = format!("blk.{layer}.ffn_gate_exps.weight");
+                let up_exps_name = format!("blk.{layer}.ffn_up_exps.weight");
+                let down_exps_name = format!("blk.{layer}.ffn_down_exps.weight");
+                for (exp_id, weight) in picked {
+                    let _ = self.expert_cache.access(airtier_tier::ExpertKey {
+                        layer,
+                        expert: exp_id,
+                    });
+                    if let (Some(g_info), Some(u_info), Some(d_info)) = (
+                        self.gguf.tensors.get(&gate_exps_name),
+                        self.gguf.tensors.get(&up_exps_name),
+                        self.gguf.tensors.get(&down_exps_name),
+                    ) {
+                        let g_bytes = self.gguf.tensor_bytes(&gate_exps_name).unwrap();
+                        let u_bytes = self.gguf.tensor_bytes(&up_exps_name).unwrap();
+                        let d_bytes = self.gguf.tensor_bytes(&down_exps_name).unwrap();
+                        let g_stride = g_bytes.len() / cfg.expert_count;
+                        let u_stride = u_bytes.len() / cfg.expert_count;
+                        let d_stride = d_bytes.len() / cfg.expert_count;
+                        self.backend.matvec(
+                            &g_bytes[exp_id * g_stride..(exp_id + 1) * g_stride],
+                            g_info.ggml_type,
+                            cfg.ffn_dim,
+                            cfg.dim,
+                            &x_norm,
+                            &mut gate,
+                        )?;
+                        self.backend.matvec(
+                            &u_bytes[exp_id * u_stride..(exp_id + 1) * u_stride],
+                            u_info.ggml_type,
+                            cfg.ffn_dim,
+                            cfg.dim,
+                            &x_norm,
+                            &mut up,
+                        )?;
+                        self.backend.swiglu(&gate, &up, &mut act)?;
+                        self.backend.matvec(
+                            &d_bytes[exp_id * d_stride..(exp_id + 1) * d_stride],
+                            d_info.ggml_type,
+                            cfg.dim,
+                            cfg.ffn_dim,
+                            &act,
+                            &mut proj_out,
+                        )?;
+                        for i in 0..cfg.dim {
+                            moe_out[i] += weight * proj_out[i];
+                        }
+                    }
+                }
+                for i in 0..cfg.dim {
+                    x[i] += moe_out[i];
+                }
+            } else {
+                self.proj(&format!("blk.{layer}.ffn_gate.weight"), cfg.ffn_dim, cfg.dim, &x_norm, &mut gate)?;
+                self.proj(&format!("blk.{layer}.ffn_up.weight"), cfg.ffn_dim, cfg.dim, &x_norm, &mut up)?;
+                self.backend.swiglu(&gate, &up, &mut act)?;
+                self.proj(&format!("blk.{layer}.ffn_down.weight"), cfg.dim, cfg.ffn_dim, &act, &mut proj_out)?;
+                for i in 0..cfg.dim {
+                    x[i] += proj_out[i];
+                }
             }
         }
 

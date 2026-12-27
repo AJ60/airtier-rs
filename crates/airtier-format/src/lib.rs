@@ -1,3 +1,5 @@
+pub mod safetensors;
+
 use memmap2::Mmap;
 use serde::Serialize;
 use std::collections::BTreeMap;

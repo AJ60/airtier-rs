@@ -1,6 +1,7 @@
 use airtier_backend::CpuBackend;
 use airtier_core::{DType, ModelSpec};
 use airtier_engine::{GgufTokenizer, SamplingParams, TransformerEngine, sample_token};
+use airtier_format::safetensors::SafetensorsFile;
 use airtier_format::GgufFile;
 use airtier_kv::KvPrecision;
 use airtier_profile::{
@@ -97,6 +98,9 @@ enum Commands {
         /// Top-p nucleus sampling threshold.
         #[arg(long, default_value_t = 0.95)]
         top_p: f32,
+        /// Compute backend (cpu or cuda; cuda requires building with --features cuda).
+        #[arg(long, default_value = "cpu")]
+        backend: String,
     },
     /// Serve a GGUF model over OpenAI (/v1/chat/completions) & Anthropic (/v1/messages) APIs.
     Serve {
@@ -114,6 +118,13 @@ enum Commands {
         /// KV cache precision (q8_0 or f16).
         #[arg(long, default_value = "q8_0")]
         kv_dtype: String,
+    },
+    /// Split a Hugging Face .safetensors checkpoint into per-layer AirLLM shards.
+    Split {
+        /// Path to source .safetensors file.
+        input: PathBuf,
+        /// Output directory for layer shards (e.g. D:\airtier-cache\shards).
+        out_dir: PathBuf,
     },
 }
 
@@ -291,6 +302,7 @@ fn main() -> Result<()> {
             kv_dtype,
             temp,
             top_p,
+            backend,
         } => {
             let gguf = GgufFile::open(&path)
                 .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
@@ -298,6 +310,24 @@ fn main() -> Result<()> {
                 "f16" | "fp16" => KvPrecision::F16,
                 _ => KvPrecision::Q8_0,
             };
+            let params = SamplingParams {
+                temperature: temp,
+                top_p,
+                seed: 42,
+            };
+            if backend.eq_ignore_ascii_case("cuda") {
+                #[cfg(feature = "cuda")]
+                {
+                    let cuda = airtier_backend::cuda::CudaBackend::new(3 * 1024 * 1024 * 1024)
+                        .context("failed to initialize CUDA backend")?;
+                    let mut engine = TransformerEngine::new(&gguf, cuda, max_tokens + 2048, kv_precision)?;
+                    let tokenizer = GgufTokenizer::from_gguf(&gguf, &engine.config);
+                    run_generation(&mut engine, &tokenizer, &prompt, max_tokens, params, kv_precision, "CUDA")?;
+                    return Ok(());
+                }
+                #[cfg(not(feature = "cuda"))]
+                anyhow::bail!("built without CUDA support; rebuild with: cargo build --release -p airtier-cli --features cuda");
+            }
             let mut engine = TransformerEngine::new(
                 &gguf,
                 CpuBackend::new(),
@@ -305,53 +335,17 @@ fn main() -> Result<()> {
                 kv_precision,
             )?;
             let tokenizer = GgufTokenizer::from_gguf(&gguf, &engine.config);
-            let prompt_tokens = tokenizer.encode(&prompt, true);
-            if prompt_tokens.is_empty() {
-                anyhow::bail!("prompt encoded to 0 tokens");
-            }
-
-            let mut block_table = Vec::new();
-            let mut logits = Vec::new();
-            let prefill_start = Instant::now();
-            for (pos, &tok) in prompt_tokens.iter().enumerate() {
-                logits = engine.forward_token(&mut block_table, tok, pos)?;
-            }
-            let prefill_s = prefill_start.elapsed().as_secs_f64();
-
-            let params = SamplingParams {
-                temperature: temp,
-                top_p,
-                seed: 42,
-            };
-            let mut rng = params.seed;
-            let mut pos = prompt_tokens.len();
-            let decode_start = Instant::now();
-            let mut generated = 0usize;
-
-            print!("{prompt}");
-            std::io::stdout().flush()?;
-            for _ in 0..max_tokens {
-                let next_tok = sample_token(&logits, params, &mut rng);
-                if next_tok == tokenizer.eos_token_id {
-                    break;
-                }
-                print!("{}", tokenizer.decode_token(next_tok));
-                std::io::stdout().flush()?;
-                logits = engine.forward_token(&mut block_table, next_tok, pos)?;
-                pos += 1;
-                generated += 1;
-            }
-            let decode_s = decode_start.elapsed().as_secs_f64().max(1e-6);
+            run_generation(&mut engine, &tokenizer, &prompt, max_tokens, params, kv_precision, "CPU")?;
+        }
+        Commands::Split { input, out_dir } => {
+            let sf = SafetensorsFile::open(&input)
+                .with_context(|| format!("failed to open safetensors file {}", input.display()))?;
+            let written = sf.split_to_layer_shards(&out_dir)?;
             println!(
-                "\n\n[airtier] prefill: {} toks in {:.2}s ({:.1} tok/s) | decode: {} toks in {:.2}s ({:.2} tok/s) | KV: {:?} ({} blocks)",
-                prompt_tokens.len(),
-                prefill_s,
-                prompt_tokens.len() as f64 / prefill_s.max(1e-6),
-                generated,
-                decode_s,
-                generated as f64 / decode_s,
-                kv_precision,
-                engine.kv_cache.allocated_blocks(),
+                "Split {} tensors into {} layer shard(s) under {}",
+                sf.tensors.len(),
+                written.len(),
+                out_dir.display()
             );
         }
         Commands::Serve {
@@ -393,5 +387,60 @@ fn main() -> Result<()> {
             })?;
         }
     }
+    Ok(())
+}
+
+fn run_generation<B: airtier_backend::ComputeBackend>(
+    engine: &mut TransformerEngine<'_, B>,
+    tokenizer: &GgufTokenizer,
+    prompt: &str,
+    max_tokens: usize,
+    params: SamplingParams,
+    kv_precision: KvPrecision,
+    backend_label: &str,
+) -> Result<()> {
+    let prompt_tokens = tokenizer.encode(prompt, true);
+    if prompt_tokens.is_empty() {
+        anyhow::bail!("prompt encoded to 0 tokens");
+    }
+
+    let mut block_table = Vec::new();
+    let mut logits = Vec::new();
+    let prefill_start = Instant::now();
+    for (pos, &tok) in prompt_tokens.iter().enumerate() {
+        logits = engine.forward_token(&mut block_table, tok, pos)?;
+    }
+    let prefill_s = prefill_start.elapsed().as_secs_f64();
+
+    let mut rng = params.seed;
+    let mut pos = prompt_tokens.len();
+    let decode_start = Instant::now();
+    let mut generated = 0usize;
+
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    for _ in 0..max_tokens {
+        let next_tok = sample_token(&logits, params, &mut rng);
+        if next_tok == tokenizer.eos_token_id {
+            break;
+        }
+        print!("{}", tokenizer.decode_token(next_tok));
+        std::io::stdout().flush()?;
+        logits = engine.forward_token(&mut block_table, next_tok, pos)?;
+        pos += 1;
+        generated += 1;
+    }
+    let decode_s = decode_start.elapsed().as_secs_f64().max(1e-6);
+    println!(
+        "\n\n[airtier:{backend_label}] prefill: {} toks in {:.2}s ({:.1} tok/s) | decode: {} toks in {:.2}s ({:.2} tok/s) | KV: {:?} ({} blocks)",
+        prompt_tokens.len(),
+        prefill_s,
+        prompt_tokens.len() as f64 / prefill_s.max(1e-6),
+        generated,
+        decode_s,
+        generated as f64 / decode_s,
+        kv_precision,
+        engine.kv_cache.allocated_blocks(),
+    );
     Ok(())
 }
