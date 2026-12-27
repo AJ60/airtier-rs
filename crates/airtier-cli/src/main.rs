@@ -98,6 +98,23 @@ enum Commands {
         #[arg(long, default_value_t = 0.95)]
         top_p: f32,
     },
+    /// Serve a GGUF model over OpenAI (/v1/chat/completions) & Anthropic (/v1/messages) APIs.
+    Serve {
+        /// Path to the .gguf file.
+        path: PathBuf,
+        /// Host address to bind.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Port to bind.
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Maximum context tokens for the paged KV cache.
+        #[arg(long, default_value_t = 8192)]
+        ctx: usize,
+        /// KV cache precision (q8_0 or f16).
+        #[arg(long, default_value = "q8_0")]
+        kv_dtype: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -336,6 +353,44 @@ fn main() -> Result<()> {
                 kv_precision,
                 engine.kv_cache.allocated_blocks(),
             );
+        }
+        Commands::Serve {
+            path,
+            host,
+            port,
+            ctx,
+            kv_dtype,
+        } => {
+            let gguf = Box::leak(Box::new(
+                GgufFile::open(&path)
+                    .with_context(|| format!("failed to open GGUF file {}", path.display()))?,
+            ));
+            let kv_precision = match kv_dtype.to_ascii_lowercase().as_str() {
+                "f16" | "fp16" => KvPrecision::F16,
+                _ => KvPrecision::Q8_0,
+            };
+            let model_name = gguf
+                .summary()
+                .model_name
+                .unwrap_or_else(|| {
+                    path.file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "airtier-model".into())
+                });
+            let state = airtier_server::build_state(model_name.clone(), gguf, ctx, kv_precision)?;
+            let app = airtier_server::router(state);
+            let addr = format!("{host}:{port}");
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind(&addr).await?;
+                println!("=== airtier-rs server ===");
+                println!("Model:           {model_name}");
+                println!("KV precision:    {kv_precision:?} (max {ctx} tokens)");
+                println!("Listening on:    http://{addr}");
+                println!("Endpoints:       GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/messages");
+                axum::serve(listener, app).await?;
+                Ok::<(), anyhow::Error>(())
+            })?;
         }
     }
     Ok(())
