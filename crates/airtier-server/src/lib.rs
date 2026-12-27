@@ -1,4 +1,4 @@
-use airtier_backend::CpuBackend;
+use airtier_backend::{CpuBackend, DynamicBackend};
 use airtier_engine::grammar::JsonConstraint;
 use airtier_engine::{GgufTokenizer, SamplingParams, TransformerEngine, sample_token};
 use airtier_format::GgufFile;
@@ -18,7 +18,8 @@ use tokio::sync::Mutex;
 
 pub struct AppState {
     pub model_name: String,
-    pub engine: Mutex<TransformerEngine<'static, CpuBackend>>,
+    pub backend_name: &'static str,
+    pub engine: Mutex<TransformerEngine<'static, DynamicBackend>>,
     pub tokenizer: GgufTokenizer,
 }
 
@@ -27,6 +28,7 @@ pub struct HealthResponse {
     pub status: &'static str,
     pub model: String,
     pub engine: &'static str,
+    pub backend: &'static str,
     pub kv_prefix_hits: usize,
     pub kv_prefix_misses: usize,
     pub kv_allocated_blocks: usize,
@@ -151,10 +153,29 @@ pub fn build_state(
     max_tokens: usize,
     kv_precision: KvPrecision,
 ) -> Result<Arc<AppState>, airtier_engine::EngineError> {
-    let engine = TransformerEngine::new(gguf, CpuBackend::new(), max_tokens, kv_precision)?;
+    build_state_with_backend(
+        model_name,
+        gguf,
+        max_tokens,
+        kv_precision,
+        DynamicBackend::Cpu(CpuBackend::new()),
+        "cpu",
+    )
+}
+
+pub fn build_state_with_backend(
+    model_name: String,
+    gguf: &'static GgufFile,
+    max_tokens: usize,
+    kv_precision: KvPrecision,
+    backend: DynamicBackend,
+    backend_name: &'static str,
+) -> Result<Arc<AppState>, airtier_engine::EngineError> {
+    let engine = TransformerEngine::new(gguf, backend, max_tokens, kv_precision)?;
     let tokenizer = GgufTokenizer::from_gguf(gguf, &engine.config);
     Ok(Arc::new(AppState {
         model_name,
+        backend_name,
         engine: Mutex::new(engine),
         tokenizer,
     }))
@@ -175,6 +196,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
         status: "ok",
         model: state.model_name.clone(),
         engine: "airtier-rs",
+        backend: state.backend_name,
         kv_prefix_hits: engine.kv_cache.prefix_hits,
         kv_prefix_misses: engine.kv_cache.prefix_misses,
         kv_allocated_blocks: engine.kv_cache.allocated_blocks(),

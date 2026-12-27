@@ -16,6 +16,63 @@ pub enum BackendError {
     CudaUnavailable,
 }
 
+/// Type-erased runtime backend selector so `airtier-server` can run on either CPU or CUDA.
+pub enum DynamicBackend {
+    Cpu(CpuBackend),
+    #[cfg(feature = "cuda")]
+    Cuda(cuda::CudaBackend),
+}
+
+impl ComputeBackend for DynamicBackend {
+    fn rmsnorm(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<(), BackendError> {
+        match self {
+            Self::Cpu(b) => b.rmsnorm(x, weight, eps, out),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.rmsnorm(x, weight, eps, out),
+        }
+    }
+
+    fn rope(&self, qk: &mut [f32], head_dim: usize, pos: usize, theta_base: f32) {
+        match self {
+            Self::Cpu(b) => b.rope(qk, head_dim, pos, theta_base),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.rope(qk, head_dim, pos, theta_base),
+        }
+    }
+
+    fn swiglu(&self, gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<(), BackendError> {
+        match self {
+            Self::Cpu(b) => b.swiglu(gate, up, out),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.swiglu(gate, up, out),
+        }
+    }
+
+    fn softmax(&self, x: &mut [f32]) {
+        match self {
+            Self::Cpu(b) => b.softmax(x),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.softmax(x),
+        }
+    }
+
+    fn matvec(
+        &self,
+        weight: &[u8],
+        weight_type: GgmlType,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        match self {
+            Self::Cpu(b) => b.matvec(weight, weight_type, rows, cols, x, out),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.matvec(weight, weight_type, rows, cols, x, out),
+        }
+    }
+}
+
 /// Hardware compute abstraction implemented by CPU (AVX2/rayon) and future CUDA (`sm_86+`).
 pub trait ComputeBackend: Send + Sync {
     fn rmsnorm(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<(), BackendError>;
@@ -41,6 +98,66 @@ impl CpuBackend {
     pub fn new() -> Self {
         Self
     }
+}
+
+/// Dequantize a single `Q6_K`-quantized row (256 elements / 210 bytes per block).
+pub fn dequant_q6_k_row(row_bytes: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len() % 256, 0);
+    for (block_idx, y) in out.chunks_exact_mut(256).enumerate() {
+        let b = &row_bytes[block_idx * 210..(block_idx + 1) * 210];
+        let ql = &b[0..128];
+        let qh = &b[128..192];
+        let sc = &b[192..208];
+        let d = f16::from_le_bytes([b[208], b[209]]).to_f32();
+        for n in (0..256).step_by(128) {
+            let ql_b = &ql[n / 2..];
+            let qh_b = &qh[n / 4..];
+            let sc_b = &sc[n / 16..];
+            let y_b = &mut y[n..n + 128];
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = (((ql_b[l] & 0x0F) | (((qh_b[l] >> 0) & 3) << 4)) as i8) - 32;
+                let q2 = (((ql_b[l + 32] & 0x0F) | (((qh_b[l] >> 2) & 3) << 4)) as i8) - 32;
+                let q3 = (((ql_b[l] >> 4) | (((qh_b[l] >> 4) & 3) << 4)) as i8) - 32;
+                let q4 = (((ql_b[l + 32] >> 4) | (((qh_b[l] >> 6) & 3) << 4)) as i8) - 32;
+                y_b[l] = d * (sc_b[is] as i8 as f32) * (q1 as f32);
+                y_b[l + 32] = d * (sc_b[is + 2] as i8 as f32) * (q2 as f32);
+                y_b[l + 64] = d * (sc_b[is + 4] as i8 as f32) * (q3 as f32);
+                y_b[l + 96] = d * (sc_b[is + 6] as i8 as f32) * (q4 as f32);
+            }
+        }
+    }
+}
+
+/// Dot product of a `Q6_K`-quantized row against an `f32` vector without allocating.
+#[inline]
+pub fn dot_q6_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (block_idx, xb) in x.chunks_exact(256).enumerate() {
+        let b = &row_bytes[block_idx * 210..(block_idx + 1) * 210];
+        let ql = &b[0..128];
+        let qh = &b[128..192];
+        let sc = &b[192..208];
+        let d = f16::from_le_bytes([b[208], b[209]]).to_f32();
+        for n in (0..256).step_by(128) {
+            let ql_b = &ql[n / 2..];
+            let qh_b = &qh[n / 4..];
+            let sc_b = &sc[n / 16..];
+            let x_b = &xb[n..n + 128];
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = (((ql_b[l] & 0x0F) | (((qh_b[l] >> 0) & 3) << 4)) as i8) - 32;
+                let q2 = (((ql_b[l + 32] & 0x0F) | (((qh_b[l] >> 2) & 3) << 4)) as i8) - 32;
+                let q3 = (((ql_b[l] >> 4) | (((qh_b[l] >> 4) & 3) << 4)) as i8) - 32;
+                let q4 = (((ql_b[l + 32] >> 4) | (((qh_b[l] >> 6) & 3) << 4)) as i8) - 32;
+                sum += d * (sc_b[is] as i8 as f32) * (q1 as f32) * x_b[l];
+                sum += d * (sc_b[is + 2] as i8 as f32) * (q2 as f32) * x_b[l + 32];
+                sum += d * (sc_b[is + 4] as i8 as f32) * (q3 as f32) * x_b[l + 64];
+                sum += d * (sc_b[is + 6] as i8 as f32) * (q4 as f32) * x_b[l + 96];
+            }
+        }
+    }
+    sum
 }
 
 /// Dequantize a single `Q8_0` block (32 elements, 2-byte f16 scale + 32 i8 quants = 34 bytes).
@@ -241,6 +358,12 @@ impl ComputeBackend for CpuBackend {
                 out.par_iter_mut().enumerate().for_each(|(r, dst)| {
                     let row = &weight[r * row_bytes..(r + 1) * row_bytes];
                     *dst = dot_q4_k_f32(row, x);
+                });
+            }
+            GgmlType::Q6K => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = dot_q6_k_f32(row, x);
                 });
             }
             other => return Err(BackendError::UnsupportedType(other)),

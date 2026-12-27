@@ -118,6 +118,20 @@ enum Commands {
         /// KV cache precision (q8_0 or f16).
         #[arg(long, default_value = "q8_0")]
         kv_dtype: String,
+        /// Compute backend (cpu or cuda; cuda requires building with --features cuda).
+        #[arg(long, default_value = "cpu")]
+        backend: String,
+    },
+    /// Generate ready-to-use local endpoint configs for coding agents (Magnitude-style UX).
+    Connect {
+        /// Agent name: opencode, claude-code, codex, or curl.
+        agent: String,
+        /// Running airtier server URL.
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// Model name reported by the server.
+        #[arg(long, default_value = "airtier-model")]
+        model: String,
     },
     /// Split a Hugging Face .safetensors checkpoint into per-layer AirLLM shards.
     Split {
@@ -354,6 +368,7 @@ fn main() -> Result<()> {
             port,
             ctx,
             kv_dtype,
+            backend,
         } => {
             let gguf = Box::leak(Box::new(
                 GgufFile::open(&path)
@@ -371,7 +386,26 @@ fn main() -> Result<()> {
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_else(|| "airtier-model".into())
                 });
-            let state = airtier_server::build_state(model_name.clone(), gguf, ctx, kv_precision)?;
+            let (dyn_backend, backend_label) = if backend.eq_ignore_ascii_case("cuda") {
+                #[cfg(feature = "cuda")]
+                {
+                    let cuda = airtier_backend::cuda::CudaBackend::new(3 * 1024 * 1024 * 1024)
+                        .context("failed to initialize CUDA backend")?;
+                    (airtier_backend::DynamicBackend::Cuda(cuda), "cuda")
+                }
+                #[cfg(not(feature = "cuda"))]
+                anyhow::bail!("built without CUDA support; rebuild with: cargo build --release -p airtier-cli --features cuda");
+            } else {
+                (airtier_backend::DynamicBackend::Cpu(CpuBackend::new()), "cpu")
+            };
+            let state = airtier_server::build_state_with_backend(
+                model_name.clone(),
+                gguf,
+                ctx,
+                kv_precision,
+                dyn_backend,
+                backend_label,
+            )?;
             let app = airtier_server::router(state);
             let addr = format!("{host}:{port}");
             let rt = tokio::runtime::Runtime::new()?;
@@ -379,12 +413,53 @@ fn main() -> Result<()> {
                 let listener = tokio::net::TcpListener::bind(&addr).await?;
                 println!("=== airtier-rs server ===");
                 println!("Model:           {model_name}");
+                println!("Backend:         {backend_label}");
                 println!("KV precision:    {kv_precision:?} (max {ctx} tokens)");
                 println!("Listening on:    http://{addr}");
                 println!("Endpoints:       GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/messages");
                 axum::serve(listener, app).await?;
                 Ok::<(), anyhow::Error>(())
             })?;
+        }
+        Commands::Connect { agent, url, model } => {
+            let base = url.trim_end_matches('/');
+            match agent.to_ascii_lowercase().as_str() {
+                "claude-code" | "claude" => {
+                    println!("# PowerShell:");
+                    println!("$env:ANTHROPIC_BASE_URL = \"{base}\"");
+                    println!("$env:ANTHROPIC_AUTH_TOKEN = \"airtier-local\"");
+                    println!("$env:ANTHROPIC_MODEL = \"{model}\"");
+                    println!("# Bash:");
+                    println!("export ANTHROPIC_BASE_URL=\"{base}\" ANTHROPIC_AUTH_TOKEN=\"airtier-local\" ANTHROPIC_MODEL=\"{model}\"");
+                }
+                "opencode" => {
+                    let cfg = serde_json::json!({
+                        "provider": {
+                            "airtier": {
+                                "npm": "@ai-sdk/openai-compatible",
+                                "options": {
+                                    "baseURL": format!("{base}/v1"),
+                                    "apiKey": "airtier-local"
+                                },
+                                "models": {
+                                    model: { "name": "airtier-rs local" }
+                                }
+                            }
+                        }
+                    });
+                    println!("{}", serde_json::to_string_pretty(&cfg)?);
+                }
+                "codex" => {
+                    println!("# PowerShell:");
+                    println!("$env:OPENAI_BASE_URL = \"{base}/v1\"");
+                    println!("$env:OPENAI_API_KEY = \"airtier-local\"");
+                    println!("codex --model \"{model}\"");
+                }
+                "curl" => {
+                    println!("curl {base}/v1/chat/completions -H \"Content-Type: application/json\" -d '{{\"model\":\"{model}\",\"stream\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"Hello\"}}]}}'");
+                }
+                other => anyhow::bail!("unknown agent '{other}'; supported: claude-code, opencode, codex, curl"),
+            }
         }
     }
     Ok(())

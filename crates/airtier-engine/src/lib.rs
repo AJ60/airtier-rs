@@ -396,6 +396,7 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 }
             }
             GgmlType::Q8_0 => airtier_backend::dequant_q8_0_row(slice, dst),
+            GgmlType::Q6K => airtier_backend::dequant_q6_k_row(slice, dst),
             other => return Err(EngineError::UnsupportedType(other)),
         }
         Ok(())
