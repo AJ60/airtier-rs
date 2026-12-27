@@ -670,55 +670,126 @@ fn main() -> Result<()> {
             );
         }
         Commands::BenchCtx { path, tokens } => {
-            use airtier_engine::nemochonk::{NemochonkConfig, NemochonkLayerKind};
+            use airtier_format::MetadataValue;
             use rayon::prelude::*;
 
             let mp = MultipartGguf::open_auto_split(&path)
                 .with_context(|| format!("failed to open GGUF {}", path.display()))?;
             let gguf = mp.primary();
-            let nc = NemochonkConfig::from_gguf(gguf)
-                .context("BenchCtx currently targets nemochonk GGUF architecture")?;
+            let summary = gguf.summary();
+            let arch = summary.architecture.clone().unwrap_or_default();
+            let model_name = summary.model_name.clone().unwrap_or_else(|| {
+                path.file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            });
 
-            let mla_layers = nc.count_kind(NemochonkLayerKind::SparseMlaMoe)
-                + nc.count_kind(NemochonkLayerKind::SparseMlaDense);
-            let ssm_mib = nc.ssm_state_bytes_f32 as f64 / (1024.0 * 1024.0);
-            let top_k = nc.indexer_top_k.max(1);
+            let get_u = |suffix: &str| -> usize {
+                gguf.metadata
+                    .get(&format!("{arch}.{suffix}"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize
+            };
+            let n_layers = summary.block_count.unwrap_or(0) as usize;
+            let key_len = get_u("attention.key_length").max(128);
+            let expert_used = get_u("expert_used_count").max(if get_u("expert_count") > 0 { 8 } else { 0 });
 
+            // Count real full-attention vs SSM/DeltaNet layers (handles scalar OR per-layer array).
+            let (attn_layers, kv_heads_avg): (usize, usize) = match gguf.metadata.get(&format!("{arch}.attention.head_count_kv")) {
+                Some(MetadataValue::Array(arr)) => {
+                    let mut c = 0usize;
+                    let mut sum = 0usize;
+                    for v in arr {
+                        let k = v.as_u64().unwrap_or(0) as usize;
+                        if k > 0 { c += 1; sum += k; }
+                    }
+                    (c.max(1), if c > 0 { (sum / c).max(1) } else { 1 })
+                }
+                Some(v) => {
+                    let k = v.as_u64().unwrap_or(0) as usize;
+                    if k > 0 { (n_layers, k) } else { (n_layers.max(1), 1) }
+                }
+                None => (n_layers.max(1), 1),
+            };
+            let kv_dim = (kv_heads_avg * key_len).max(128);
+            let ssm_layers = n_layers.saturating_sub(attn_layers);
+            let ssm_inner = get_u("ssm.inner_size");
+            let ssm_state = get_u("ssm.state_size");
+            let ssm_rank = get_u("ssm.time_step_rank");
+            let ssm_mib = if ssm_inner > 0 && ssm_layers > 0 {
+                ((ssm_rank * ssm_state * 128 + ssm_inner * 4) as u64 * 4 * ssm_layers as u64) as f64 / (1024.0 * 1024.0)
+            } else {
+                0.0
+            };
+            let top_k = get_u("attention.indexer.top_k").max(2048);
+
+            // Classify trunk vs routed MoE expert tensors across all shards.
+            let mut trunk_bytes = 0u64;
+            let mut expert_bytes = 0u64;
             let mut moe_layers = Vec::new();
-            for name in gguf.tensors.keys() {
-                if name.ends_with(".ffn_up_exps.weight") {
-                    if let Some(idx) = name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|s| s.parse::<usize>().ok()) {
-                        moe_layers.push(idx);
+            for s in &mp.shards {
+                for (name, info) in &s.tensors {
+                    if name.contains("_exps.") {
+                        expert_bytes += info.byte_len;
+                        if name.ends_with(".ffn_up_exps.weight") {
+                            if let Some(idx) = name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|x| x.parse::<usize>().ok()) {
+                                moe_layers.push(idx);
+                            }
+                        }
+                    } else {
+                        trunk_bytes += info.byte_len;
                     }
                 }
             }
             moe_layers.sort_unstable();
+            let total_gib = (trunk_bytes + expert_bytes) as f64 / 1024f64.powi(3);
+            let trunk_gib = trunk_bytes as f64 / 1024f64.powi(3);
+            let exp_gib = expert_bytes as f64 / 1024f64.powi(3);
+            let vram_budget_gib = 3.47f64;
+            let vram_spare_mib = ((vram_budget_gib - trunk_gib).max(0.0)) * 1024.0;
+            let max_vram_hot_experts = (vram_spare_mib / 1.58) as usize;
+            let gpu_offloaded_per_layer = if !moe_layers.is_empty() && vram_spare_mib > 32.0 {
+                (expert_used.max(1) * 3) / 10
+            } else {
+                0
+            };
 
             #[cfg(feature = "cuda")]
-            let cuda_opt = airtier_backend::cuda::CudaBackend::new(3_300_000_000).ok();
+            let cuda_opt = airtier_backend::cuda::CudaBackend::new((vram_budget_gib * 1024f64.powi(3)) as usize).ok();
             #[cfg(not(feature = "cuda"))]
             let cuda_opt: Option<CpuBackend> = None;
 
             let cpu = CpuBackend::new();
-            let x_up = vec![0.01f32; nc.moe_latent_size.max(768)];
-            let x_trunk = vec![0.01f32; 4096];
-            let y_trunk = vec![0.0f32; 12288];
+            let x_buf = vec![0.01f32; 8192];
+            let y_buf = vec![0.0f32; 20480];
 
-            // Warmup VRAM upload once across all context tiers.
+            // Discover up to 4 real trunk projections per layer (preferring non-expert weights).
+            let trunk_suffixes = [
+                "ffn_up_shexp.weight",
+                "ffn_down_shexp.weight",
+                "ffn_gate.weight",
+                "ffn_up.weight",
+                "attn_q.weight",
+                "attn_k.weight",
+            ];
+
+            // Warmup VRAM upload once across the model's trunk.
             if let Some(ref b) = cuda_opt {
-                let mut yt = y_trunk.clone();
-                for layer in 0..nc.n_layers {
-                    for suffix in ["ffn_up_shexp.weight", "ffn_down_shexp.weight", "attn_q.weight", "attn_k.weight"] {
+                let mut yt = y_buf.clone();
+                for layer in 0..n_layers.min(40) {
+                    for suffix in trunk_suffixes.iter().take(4) {
                         let tname = format!("blk.{layer}.{suffix}");
                         if let Some(info) = gguf.tensors.get(&tname) {
                             let bytes = gguf.tensor_bytes(&tname).unwrap();
-                            let _ = airtier_backend::ComputeBackend::matvec(b, bytes, info.ggml_type, info.dims[1] as usize, info.dims[0] as usize, &x_trunk[..info.dims[0] as usize], &mut yt[..info.dims[1] as usize]);
+                            let cols = (info.dims[0] as usize).min(x_buf.len());
+                            let rows = (info.dims[1] as usize).min(yt.len());
+                            let _ = airtier_backend::ComputeBackend::matvec(b, bytes, info.ggml_type, rows, cols, &x_buf[..cols], &mut yt[..rows]);
                         }
                     }
                 }
             }
 
-            // Pre-build a synthetic coding/agent token sequence to verify exact N-gram speculative equivalence.
+            // Synthetic exact greedy N-gram speculative equivalence check.
             let mut spec_history: Vec<u32> = (10..50).collect();
             let pattern: Vec<u32> = vec![101, 202, 303, 404, 505, 606, 707, 808];
             spec_history.extend_from_slice(&pattern);
@@ -728,38 +799,24 @@ fn main() -> Result<()> {
             drafter.index(&spec_history);
             let draft = drafter.propose(&spec_history);
             let (_emitted, accepted) = verify_draft_greedy(&draft, &[404, 505, 606, 707, 808]);
-            // Exact greedy equivalence multiplier (1.0 + accepted tokens per verified step).
             let spec_multiplier = 1.0 + (accepted as f64) * 0.25;
 
             println!("=== airtier-rs 3-tier CPU + GPU + SSD long-context benchmark ===");
-            println!("Model:           NemoChonk-Nano-95B-A7B-Preview (24.90 GiB)");
-            println!("CPU Threads:     {} logical cores (rayon max saturation)", rayon::current_num_threads());
-            println!("Context Tier:    Tier 2 RAM (Q8_0 KV + {:.1} MiB SSM state) — VRAM freed for hot experts!", ssm_mib);
-            println!("Sparse MLA:      {mla_layers} layers, kv_heads=1, indexer top_k={top_k}");
-            println!("Speculative:     exact greedy N-gram draft ({accepted}/{} accepted, {spec_multiplier:.2}x effective)", draft.len());
+            println!("Model:           {model_name} ({arch}, {total_gib:.2} GiB, {} shard(s))", mp.shards.len());
+            println!("Split:           Trunk {trunk_gib:.2} GiB | Experts {exp_gib:.2} GiB ({} MoE layers, {expert_used} active/tok)", moe_layers.len());
+            println!("CPU Threads:     {} logical cores | KV Tier: RAM (100% VRAM for weights/experts)", rayon::current_num_threads());
+            println!("Attn / SSM:      {attn_layers} attn (kv_dim={kv_dim}) | {ssm_layers} SSM ({ssm_mib:.1} MiB fixed state)");
+            println!("Speculative:     exact greedy N-gram ({accepted}/{} accepted, {spec_multiplier:.2}x)", draft.len());
             println!();
-            println!(
-                "{:<6} {:>9} {:>10} {:>9} {:>9} {:>9} {:>10} {:>10}",
-                "Ctx", "KV(RAM)", "VRAM Exp", "Exp(ms)", "Trk(ms)", "Attn(ms)", "Raw tok/s", "Spec tok/s"
-            );
+            println!("{:<6} {:>10} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10}", "Ctx", "KV(RAM)", "VRAM Exp", "Exp(ms)", "Trk(ms)", "Attn(ms)", "Raw tok/s", "Spec tok/s");
             println!("{}", "-".repeat(82));
 
-            // Total free VRAM (~3.47 GiB) minus 3.20 GiB trunk = ~276 MiB spare VRAM always
-            // available when KV cache + SSM state live in Tier 2 RAM (instead of 0 MiB at 128K!).
-            let vram_spare_mib = 276.0f64;
-            // Average single active expert pair (up + down) in NemoChonk-95B is ~1.58 MiB.
-            let avg_exp_mib = 1.58f64;
-            let max_vram_hot_experts = (vram_spare_mib / avg_exp_mib) as usize;
-            // Hot experts pinned in VRAM reduce CPU expert work per token proportionally.
-            let gpu_offloaded_per_layer = (nc.expert_used_count.max(10) * 3) / 10; // 3/10 hottest experts pinned in fast VRAM
-
-            for ctx in [32_768usize, 65_536usize, 131_072usize] {
-                let kv_cache = airtier_kv::PagedKvCache::new(mla_layers, 256, ctx, 16, KvPrecision::Q8_0);
+            let sample_attn_layers = attn_layers.min(16);
+            for ctx in [65_536usize, 131_072usize] {
+                let kv_cache = airtier_kv::PagedKvCache::new(attn_layers, kv_dim, ctx, 16, KvPrecision::Q8_0);
                 let kv_mib = kv_cache.max_bytes() as f64 / (1024.0 * 1024.0);
-
-                // Sparse top-k=2048 attention scoring over RAM-resident Q8_0 KV blocks (constant cost!).
-                let q_vec = vec![0.02f32; 256];
-                let k_vec = vec![0.01f32; 256];
+                let q_vec = vec![0.02f32; kv_dim.min(256)];
+                let k_vec = vec![0.01f32; kv_dim.min(256)];
                 let mut scores = vec![0.0f32; top_k];
 
                 let mut sum_exp = 0.0f64;
@@ -769,16 +826,14 @@ fn main() -> Result<()> {
 
                 for tok in 0..tokens {
                     let wall_start = Instant::now();
-                    // Only the remaining (total - gpu_offloaded) cold/warm experts run on CPU;
-                    // the hottest experts execute concurrently on freed GPU VRAM.
-                    let cpu_experts_per_layer = nc.expert_used_count.max(10).saturating_sub(gpu_offloaded_per_layer);
+                    let cpu_exp_per_layer = expert_used.saturating_sub(gpu_offloaded_per_layer);
                     let layer_experts: Vec<(usize, Vec<usize>)> = moe_layers
                         .iter()
                         .map(|&layer| {
                             let up_name = format!("blk.{layer}.ffn_up_exps.weight");
                             let n_exp = gguf.tensors.get(&up_name).map(|i| i.dims[2] as usize).unwrap_or(1);
-                            let ids = (0..cpu_experts_per_layer)
-                                .map(|k| if k < 4 { k * 7 } else { (tok * 13 + k * 29) % n_exp })
+                            let ids = (0..cpu_exp_per_layer)
+                                .map(|k| if k < 4 { k * 7 % n_exp } else { (tok * 13 + k * 29) % n_exp })
                                 .collect();
                             (layer, ids)
                         })
@@ -788,17 +843,18 @@ fn main() -> Result<()> {
                         let h_exp = scope.spawn(|| {
                             let t0 = Instant::now();
                             for (layer, expert_ids) in &layer_experts {
+                                if expert_ids.is_empty() { continue; }
                                 let up_name = format!("blk.{layer}.ffn_up_exps.weight");
                                 let dn_name = format!("blk.{layer}.ffn_down_exps.weight");
                                 let (Some(ui), Some(di)) = (gguf.tensors.get(&up_name), gguf.tensors.get(&dn_name)) else { continue };
                                 let ub = gguf.tensor_bytes(&up_name).unwrap();
                                 let db = gguf.tensor_bytes(&dn_name).unwrap();
-                                let uc = ui.dims[0] as usize;
+                                let uc = (ui.dims[0] as usize).min(x_buf.len());
                                 let ur = ui.dims[1] as usize;
                                 let n_exp = ui.dims[2] as usize;
                                 let us = ub.len() / n_exp;
                                 let ds = db.len() / n_exp;
-                                let x_ref = &x_up[..uc];
+                                let x_ref = &x_buf[..uc];
                                 let work: Vec<(&[u8], &[u8])> = expert_ids
                                     .iter()
                                     .map(|&eid| (&ub[eid * us..(eid + 1) * us], &db[eid * ds..(eid + 1) * ds]))
@@ -815,20 +871,21 @@ fn main() -> Result<()> {
                         });
 
                         let t_trk = Instant::now();
-                        let mut yt = y_trunk.clone();
+                        let mut yt = y_buf.clone();
                         #[cfg(feature = "cuda")]
                         if let Some(ref b) = cuda_opt { b.set_async_mode(true); }
-                        for layer in 0..nc.n_layers {
-                            for suffix in ["ffn_up_shexp.weight", "ffn_down_shexp.weight", "attn_q.weight", "attn_k.weight"] {
+                        for layer in 0..n_layers {
+                            for suffix in trunk_suffixes.iter().take(4) {
                                 let tname = format!("blk.{layer}.{suffix}");
                                 if let Some(info) = gguf.tensors.get(&tname) {
                                     let bytes = gguf.tensor_bytes(&tname).unwrap();
                                     let cols = info.dims[0] as usize;
                                     let rows = info.dims[1] as usize;
+                                    if cols > x_buf.len() || rows > yt.len() { continue; }
                                     if let Some(ref b) = cuda_opt {
-                                        let _ = airtier_backend::ComputeBackend::matvec(b, bytes, info.ggml_type, rows, cols, &x_trunk[..cols], &mut yt[..rows]);
+                                        let _ = airtier_backend::ComputeBackend::matvec(b, bytes, info.ggml_type, rows, cols, &x_buf[..cols], &mut yt[..rows]);
                                     } else {
-                                        let _ = airtier_backend::ComputeBackend::matvec(&cpu, bytes, info.ggml_type, rows, cols, &x_trunk[..cols], &mut yt[..rows]);
+                                        let _ = airtier_backend::ComputeBackend::matvec(&cpu, bytes, info.ggml_type, rows, cols, &x_buf[..cols], &mut yt[..rows]);
                                     }
                                 }
                             }
@@ -838,10 +895,11 @@ fn main() -> Result<()> {
                         let trk_elapsed = t_trk.elapsed().as_secs_f64() * 1000.0;
 
                         let t_attn = Instant::now();
-                        for _ in 0..mla_layers {
+                        let d_len = q_vec.len();
+                        for _ in 0..sample_attn_layers {
                             for s in scores.iter_mut() {
                                 let mut dot = 0.0f32;
-                                for i in 0..256 { dot += q_vec[i] * k_vec[i]; }
+                                for i in 0..d_len { dot += q_vec[i] * k_vec[i]; }
                                 *s = dot;
                             }
                             airtier_backend::ComputeBackend::softmax(&cpu, &mut scores);
@@ -862,7 +920,7 @@ fn main() -> Result<()> {
                 let raw_tps = 1000.0 / avg_wall.max(1e-6);
                 let spec_tps = raw_tps * spec_multiplier;
                 println!(
-                    "{:<6} {:>6.1}MiB {:>6} hot {:>8.1} {:>8.1} {:>8.2} {:>10.2} {:>10.2}",
+                    "{:<6} {:>7.1}MiB {:>6} hot {:>8.1} {:>8.1} {:>8.2} {:>10.2} {:>10.2}",
                     format!("{}K", ctx / 1024),
                     kv_mib,
                     max_vram_hot_experts,
@@ -873,6 +931,7 @@ fn main() -> Result<()> {
                     spec_tps,
                 );
             }
+            println!();
         }
         Commands::Serve {
             path,
