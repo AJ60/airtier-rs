@@ -372,6 +372,98 @@ fn align_up(value: u64, align: u64) -> u64 {
     }
 }
 
+/// Unified zero-copy loader across single or split multi-part GGUF shards
+/// (e.g. `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` + `00002-of-00002.gguf`).
+pub struct MultipartGguf {
+    pub shards: Vec<GgufFile>,
+    tensor_to_shard: BTreeMap<String, usize>,
+}
+
+impl MultipartGguf {
+    /// Open `path` and automatically attach sibling split parts when the filename matches
+    /// `*-00001-of-NNNNN.gguf`.
+    pub fn open_auto_split<P: AsRef<Path>>(path: P) -> Result<Self, FormatError> {
+        let p = path.as_ref();
+        let paths = discover_split_parts(p);
+        Self::open_parts(&paths)
+    }
+
+    pub fn open_parts(paths: &[std::path::PathBuf]) -> Result<Self, FormatError> {
+        let mut shards = Vec::with_capacity(paths.len());
+        let mut tensor_to_shard = BTreeMap::new();
+        for (idx, p) in paths.iter().enumerate() {
+            let shard = GgufFile::open(p)?;
+            for name in shard.tensors.keys() {
+                tensor_to_shard.insert(name.clone(), idx);
+            }
+            shards.push(shard);
+        }
+        Ok(Self {
+            shards,
+            tensor_to_shard,
+        })
+    }
+
+    pub fn primary(&self) -> &GgufFile {
+        &self.shards[0]
+    }
+
+    pub fn total_tensors(&self) -> usize {
+        self.tensor_to_shard.len()
+    }
+
+    pub fn total_tensor_bytes(&self) -> u64 {
+        self.shards
+            .iter()
+            .flat_map(|s| s.tensors.values())
+            .map(|t| t.byte_len)
+            .sum()
+    }
+
+    pub fn tensor_bytes(&self, name: &str) -> Option<&[u8]> {
+        let &idx = self.tensor_to_shard.get(name)?;
+        self.shards[idx].tensor_bytes(name)
+    }
+
+    pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        let &idx = self.tensor_to_shard.get(name)?;
+        self.shards[idx].tensors.get(name)
+    }
+}
+
+fn discover_split_parts(path: &Path) -> Vec<std::path::PathBuf> {
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return vec![path.to_path_buf()];
+    };
+    let Some(marker) = file_name.rfind("-00001-of-") else {
+        return vec![path.to_path_buf()];
+    };
+    let prefix = &file_name[..marker];
+    let rest = &file_name[marker + "-00001-of-".len()..];
+    let Some(total_str) = rest.strip_suffix(".gguf") else {
+        return vec![path.to_path_buf()];
+    };
+    let Ok(total) = total_str.parse::<usize>() else {
+        return vec![path.to_path_buf()];
+    };
+    if total <= 1 {
+        return vec![path.to_path_buf()];
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut found = Vec::with_capacity(total);
+    for i in 1..=total {
+        let candidate = parent.join(format!("{prefix}-{i:05}-of-{total:05}.gguf"));
+        if candidate.exists() {
+            found.push(candidate);
+        }
+    }
+    if found.is_empty() {
+        vec![path.to_path_buf()]
+    } else {
+        found
+    }
+}
+
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,

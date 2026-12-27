@@ -1,8 +1,9 @@
 use airtier_backend::CpuBackend;
 use airtier_core::{DType, ModelSpec};
+use airtier_engine::speculative::{NgramDrafter, SpeculativeStats, verify_draft_greedy};
 use airtier_engine::{GgufTokenizer, SamplingParams, TransformerEngine, sample_token};
 use airtier_format::safetensors::SafetensorsFile;
-use airtier_format::GgufFile;
+use airtier_format::{GgufFile, MultipartGguf};
 use airtier_kv::KvPrecision;
 use airtier_profile::{
     default_profile_path, load_profile, plan_placement, probe_hardware, save_profile,
@@ -101,6 +102,12 @@ enum Commands {
         /// Compute backend (cpu or cuda; cuda requires building with --features cuda).
         #[arg(long, default_value = "cpu")]
         backend: String,
+        /// Optional speculative decoding mode (none or ngram).
+        #[arg(long, default_value = "none")]
+        speculative: String,
+        /// Draft tokens per speculative round (for ngram lookup).
+        #[arg(long, default_value_t = 4)]
+        draft_k: usize,
     },
     /// Serve a GGUF model over OpenAI (/v1/chat/completions) & Anthropic (/v1/messages) APIs.
     Serve {
@@ -271,14 +278,15 @@ fn main() -> Result<()> {
             }
         }
         Commands::Inspect { path, json } => {
-            let gguf = GgufFile::open(&path)
+            let mp = MultipartGguf::open_auto_split(&path)
                 .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
-            let summary = gguf.summary();
+            let summary = mp.primary().summary();
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
                 println!("=== airtier-rs GGUF summary ===");
                 println!("File:            {}", path.display());
+                println!("Shards loaded:   {}", mp.shards.len());
                 println!("GGUF version:    {}", summary.version);
                 if let Some(name) = &summary.model_name {
                     println!("Model name:      {name}");
@@ -300,11 +308,13 @@ fn main() -> Result<()> {
                 }
                 println!(
                     "Tensors / KV:    {} / {} (alignment {} B)",
-                    summary.tensor_count, summary.metadata_count, summary.alignment
+                    mp.total_tensors(),
+                    summary.metadata_count,
+                    summary.alignment
                 );
                 println!(
                     "Tensor bytes:    {:.2} GiB",
-                    summary.total_tensor_bytes as f64 / (1024.0_f64.powi(3))
+                    mp.total_tensor_bytes() as f64 / (1024.0_f64.powi(3))
                 );
                 println!("DTypes:          {:?}", summary.dtypes);
             }
@@ -317,6 +327,8 @@ fn main() -> Result<()> {
             temp,
             top_p,
             backend,
+            speculative,
+            draft_k,
         } => {
             let gguf = GgufFile::open(&path)
                 .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
@@ -329,6 +341,7 @@ fn main() -> Result<()> {
                 top_p,
                 seed: 42,
             };
+            let use_ngram = speculative.eq_ignore_ascii_case("ngram");
             if backend.eq_ignore_ascii_case("cuda") {
                 #[cfg(feature = "cuda")]
                 {
@@ -336,7 +349,7 @@ fn main() -> Result<()> {
                         .context("failed to initialize CUDA backend")?;
                     let mut engine = TransformerEngine::new(&gguf, cuda, max_tokens + 2048, kv_precision)?;
                     let tokenizer = GgufTokenizer::from_gguf(&gguf, &engine.config);
-                    run_generation(&mut engine, &tokenizer, &prompt, max_tokens, params, kv_precision, "CUDA")?;
+                    run_generation(&mut engine, &tokenizer, &prompt, max_tokens, params, kv_precision, "CUDA", use_ngram, draft_k)?;
                     return Ok(());
                 }
                 #[cfg(not(feature = "cuda"))]
@@ -349,7 +362,7 @@ fn main() -> Result<()> {
                 kv_precision,
             )?;
             let tokenizer = GgufTokenizer::from_gguf(&gguf, &engine.config);
-            run_generation(&mut engine, &tokenizer, &prompt, max_tokens, params, kv_precision, "CPU")?;
+            run_generation(&mut engine, &tokenizer, &prompt, max_tokens, params, kv_precision, "CPU", use_ngram, draft_k)?;
         }
         Commands::Split { input, out_dir } => {
             let sf = SafetensorsFile::open(&input)
@@ -473,12 +486,15 @@ fn run_generation<B: airtier_backend::ComputeBackend>(
     params: SamplingParams,
     kv_precision: KvPrecision,
     backend_label: &str,
+    use_ngram: bool,
+    draft_k: usize,
 ) -> Result<()> {
     let prompt_tokens = tokenizer.encode(prompt, true);
     if prompt_tokens.is_empty() {
         anyhow::bail!("prompt encoded to 0 tokens");
     }
 
+    let mut history = prompt_tokens.clone();
     let mut block_table = Vec::new();
     let mut logits = Vec::new();
     let prefill_start = Instant::now();
@@ -491,22 +507,66 @@ fn run_generation<B: airtier_backend::ComputeBackend>(
     let mut pos = prompt_tokens.len();
     let decode_start = Instant::now();
     let mut generated = 0usize;
+    let mut drafter = NgramDrafter::new(3, draft_k);
+    let mut spec_stats = SpeculativeStats::default();
 
     print!("{prompt}");
     std::io::stdout().flush()?;
-    for _ in 0..max_tokens {
+    while generated < max_tokens {
+        if use_ngram {
+            drafter.index(&history);
+            let draft = drafter.propose(&history);
+            if !draft.is_empty() {
+                spec_stats.rounds += 1;
+                spec_stats.drafted_tokens += draft.len();
+                // Obtain target predictions for each step and verify greedily.
+                let mut target_preds = Vec::with_capacity(draft.len() + 1);
+                let first_pred = sample_token(&logits, params, &mut rng);
+                target_preds.push(first_pred);
+                let mut sim_pos = pos;
+                for &d_tok in &draft {
+                    let sim_logits = engine.forward_token(&mut block_table, d_tok, sim_pos)?;
+                    sim_pos += 1;
+                    target_preds.push(sample_token(&sim_logits, params, &mut rng));
+                }
+                let (emitted, accepted) = verify_draft_greedy(&draft, &target_preds);
+                spec_stats.accepted_tokens += accepted;
+                let mut hit_eos = false;
+                for &tok in emitted.iter().take(max_tokens - generated) {
+                    if tok == tokenizer.eos_token_id {
+                        hit_eos = true;
+                        break;
+                    }
+                    print!("{}", tokenizer.decode_token(tok));
+                    std::io::stdout().flush()?;
+                    history.push(tok);
+                    generated += 1;
+                }
+                if hit_eos || generated >= max_tokens {
+                    break;
+                }
+                // Re-sync logits at the final emitted token position.
+                let last_emitted = *history.last().unwrap();
+                let sync_pos = history.len() - 1;
+                logits = engine.forward_token(&mut block_table, last_emitted, sync_pos)?;
+                pos = history.len();
+                continue;
+            }
+        }
+
         let next_tok = sample_token(&logits, params, &mut rng);
         if next_tok == tokenizer.eos_token_id {
             break;
         }
         print!("{}", tokenizer.decode_token(next_tok));
         std::io::stdout().flush()?;
+        history.push(next_tok);
         logits = engine.forward_token(&mut block_table, next_tok, pos)?;
         pos += 1;
         generated += 1;
     }
     let decode_s = decode_start.elapsed().as_secs_f64().max(1e-6);
-    println!(
+    print!(
         "\n\n[airtier:{backend_label}] prefill: {} toks in {:.2}s ({:.1} tok/s) | decode: {} toks in {:.2}s ({:.2} tok/s) | KV: {:?} ({} blocks)",
         prompt_tokens.len(),
         prefill_s,
@@ -517,5 +577,15 @@ fn run_generation<B: airtier_backend::ComputeBackend>(
         kv_precision,
         engine.kv_cache.allocated_blocks(),
     );
+    if use_ngram {
+        print!(
+            " | ngram-spec: {}/{} accepted ({:.1}% across {} rounds)",
+            spec_stats.accepted_tokens,
+            spec_stats.drafted_tokens,
+            spec_stats.acceptance_rate() * 100.0,
+            spec_stats.rounds,
+        );
+    }
+    println!();
     Ok(())
 }

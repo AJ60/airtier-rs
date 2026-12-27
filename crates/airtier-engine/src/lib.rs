@@ -1,5 +1,6 @@
 pub mod grammar;
 pub mod moe;
+pub mod speculative;
 
 use airtier_backend::{BackendError, ComputeBackend};
 use airtier_format::{GgmlType, GgufFile, MetadataValue};

@@ -1,5 +1,6 @@
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod quants;
 
 use airtier_format::GgmlType;
 use half::f16;
@@ -364,6 +365,48 @@ impl ComputeBackend for CpuBackend {
                 out.par_iter_mut().enumerate().for_each(|(r, dst)| {
                     let row = &weight[r * row_bytes..(r + 1) * row_bytes];
                     *dst = dot_q6_k_f32(row, x);
+                });
+            }
+            GgmlType::BF16 => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = quants::dot_bf16_f32(row, x);
+                });
+            }
+            GgmlType::Q4_0 => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = quants::dot_q4_0_f32(row, x);
+                });
+            }
+            GgmlType::Q4_1 => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = quants::dot_q4_1_f32(row, x);
+                });
+            }
+            GgmlType::Q5K => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = quants::dot_q5_k_f32(row, x);
+                });
+            }
+            GgmlType::Q2_0 => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = quants::dot_q2_0_f32(row, x);
+                });
+            }
+            GgmlType::IQ4NL => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = quants::dot_iq4_nl_f32(row, x);
+                });
+            }
+            GgmlType::IQ4XS => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = quants::dot_iq4_xs_f32(row, x);
                 });
             }
             other => return Err(BackendError::UnsupportedType(other)),
