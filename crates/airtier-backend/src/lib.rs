@@ -1,5 +1,6 @@
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod iq_quants;
 pub mod quants;
 pub mod simd;
 
@@ -457,6 +458,30 @@ impl ComputeBackend for CpuBackend {
                 out.par_iter_mut().enumerate().for_each(|(r, dst)| {
                     let row = &weight[r * row_bytes..(r + 1) * row_bytes];
                     *dst = quants::dot_iq4_xs_f32(row, x);
+                });
+            }
+            GgmlType::IQ2XXS => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = iq_quants::dot_iq2_xxs_f32(row, x);
+                });
+            }
+            GgmlType::IQ2XS => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = iq_quants::dot_iq2_xs_f32(row, x);
+                });
+            }
+            GgmlType::IQ2S => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = iq_quants::dot_iq2_s_f32(row, x);
+                });
+            }
+            GgmlType::IQ1S => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = iq_quants::dot_iq1_s_f32(row, x);
                 });
             }
             other => return Err(BackendError::UnsupportedType(other)),

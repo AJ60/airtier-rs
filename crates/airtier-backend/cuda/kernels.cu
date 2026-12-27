@@ -145,6 +145,57 @@ __global__ void k_matvec_q4_k(const uint8_t* w, const float* x, float* out, int 
     if (tid == 0) out[r] = total;
 }
 
+__global__ void k_matvec_q5_k(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    size_t row_bytes = (size_t)num_blocks * 176;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+
+    int tid = threadIdx.x;
+    float sum = 0.0f;
+    for (int bi = tid; bi < num_blocks; bi += blockDim.x) {
+        const uint8_t* b = row + (size_t)bi * 176;
+        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+        uint16_t raw_dm = (uint16_t)b[2] | ((uint16_t)b[3] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        float dmin = __half2float(*reinterpret_cast<const __half*>(&raw_dm));
+        const uint8_t* scales = b + 4;
+        const uint8_t* qh = b + 16;
+        const uint8_t* qs = b + 48;
+        const float* xb = x + (size_t)bi * 256;
+
+        int is = 0;
+        int q_off = 0;
+        uint8_t u1 = 1, u2 = 2;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc0, m0, sc1, m1;
+            get_scale_min_k4_dev(is, scales, &sc0, &m0);
+            get_scale_min_k4_dev(is + 1, scales, &sc1, &m1);
+            float d1 = d * (float)sc0;
+            float min1 = dmin * (float)m0;
+            float d2 = d * (float)sc1;
+            float min2 = dmin * (float)m1;
+            #pragma unroll
+            for (int l = 0; l < 32; ++l) {
+                float q1 = (float)((qs[q_off + l] & 0x0F) + ((qh[l] & u1) ? 16 : 0));
+                sum += (d1 * q1 - min1) * xb[j + l];
+            }
+            #pragma unroll
+            for (int l = 0; l < 32; ++l) {
+                float q2 = (float)((qs[q_off + l] >> 4) + ((qh[l] & u2) ? 16 : 0));
+                sum += (d2 * q2 - min2) * xb[j + 32 + l];
+            }
+            q_off += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    float total = block_reduce_sum_warp(sum);
+    if (tid == 0) out[r] = total;
+}
+
 __global__ void k_matvec_q6_k(const uint8_t* w, const float* x, float* out, int rows, int cols) {
     int r = blockIdx.x;
     if (r >= rows) return;
@@ -229,6 +280,13 @@ int airtier_cuda_matvec_q8_0_dev(const void* d_w, void* d_x, void* d_out, const 
 int airtier_cuda_matvec_q4_k_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
     if (cudaMemcpy(d_x, h_x, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -1;
     k_matvec_q4_k<<<rows, 256>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    if (cudaMemcpy(h_out, d_out, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -2;
+    return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
+int airtier_cuda_matvec_q5_k_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
+    if (cudaMemcpy(d_x, h_x, (size_t)cols * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -1;
+    k_matvec_q5_k<<<rows, 256>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     if (cudaMemcpy(h_out, d_out, (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -2;
     return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }

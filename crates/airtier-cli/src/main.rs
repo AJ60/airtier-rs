@@ -147,6 +147,17 @@ enum Commands {
         /// Output directory for layer shards (e.g. D:\airtier-cache\shards).
         out_dir: PathBuf,
     },
+    /// Benchmark a real massive MoE GGUF (e.g. NemoChonk-95B-A7B) across VRAM trunk + RAM/SSD experts.
+    BenchMoe {
+        /// Path to the MoE .gguf file.
+        path: PathBuf,
+        /// Number of simulated decode tokens.
+        #[arg(short = 'n', long, default_value_t = 3)]
+        tokens: usize,
+        /// Backend for non-expert trunk projections (cpu or cuda).
+        #[arg(long, default_value = "cuda")]
+        backend: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -374,6 +385,172 @@ fn main() -> Result<()> {
                 written.len(),
                 out_dir.display()
             );
+        }
+        Commands::BenchMoe {
+            path,
+            tokens,
+            backend,
+        } => {
+            let open_start = Instant::now();
+            let mp = MultipartGguf::open_auto_split(&path)
+                .with_context(|| format!("failed to open GGUF {}", path.display()))?;
+            let open_ms = open_start.elapsed().as_secs_f64() * 1000.0;
+            let gguf = mp.primary();
+            let summary = gguf.summary();
+            let arch = summary.architecture.clone().unwrap_or_default();
+            let n_layers = summary.block_count.unwrap_or(0) as usize;
+            let expert_count = gguf
+                .metadata
+                .get(&format!("{arch}.expert_count"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let expert_used = gguf
+                .metadata
+                .get(&format!("{arch}.expert_used_count"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as usize;
+
+            let mut trunk_bytes = 0u64;
+            let mut expert_bytes = 0u64;
+            let mut moe_layers = Vec::new();
+            for (name, info) in &gguf.tensors {
+                if name.contains("_exps.") {
+                    expert_bytes += info.byte_len;
+                    if name.ends_with(".ffn_up_exps.weight") {
+                        if let Some(rest) = name.strip_prefix("blk.") {
+                            if let Some(idx_str) = rest.split('.').next() {
+                                if let Ok(idx) = idx_str.parse::<usize>() {
+                                    moe_layers.push(idx);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    trunk_bytes += info.byte_len;
+                }
+            }
+            moe_layers.sort_unstable();
+
+            println!("=== airtier-rs real MoE tier benchmark ===");
+            println!("Model:           {} ({arch})", summary.model_name.as_deref().unwrap_or("unknown"));
+            println!("Open (mmap):     {open_ms:.1} ms ({} tensors, {} shards)", mp.total_tensors(), mp.shards.len());
+            println!("Layers / MoE:    {n_layers} total / {} MoE ({expert_used}/{expert_count} active experts/tok)", moe_layers.len());
+            println!("Trunk (VRAM):    {:.2} GiB (non-expert: attn/SSM/shexp/latent/embed/out)", trunk_bytes as f64 / 1024f64.powi(3));
+            println!("Experts (RAM):   {:.2} GiB (routed 3D expert tensors)", expert_bytes as f64 / 1024f64.powi(3));
+
+            let cpu = CpuBackend::new();
+            let mut slru = airtier_tier::SlruExpertCache::new(1024);
+            let mut ring = airtier_tier::DoubleBufferRing::new();
+            let _use_cuda = backend.eq_ignore_ascii_case("cuda");
+
+            #[cfg(feature = "cuda")]
+            let cuda_opt = if _use_cuda {
+                airtier_backend::cuda::CudaBackend::new(3_300_000_000).ok()
+            } else {
+                None
+            };
+            #[cfg(not(feature = "cuda"))]
+            let cuda_opt: Option<CpuBackend> = None;
+
+            let mut total_exp_ms = 0.0f64;
+            let mut total_trunk_ms = 0.0f64;
+            let mut total_exp_bytes_read = 0u64;
+            let mut total_trunk_bytes_read = 0u64;
+            let mut measured_tokens = 0usize;
+
+            // Pre-allocate scratch buffers once (zero per-layer heap churn).
+            let x_up = vec![0.01f32; 768];
+            let x_trunk = vec![0.01f32; 4096];
+            let mut y_trunk = vec![0.0f32; 12288];
+
+            // Token 0 warms up CUDA persistent VRAM upload + OS page cache; tokens 1..=tokens measure steady-state decode.
+            for tok in 0..=tokens {
+                let tok_exp_start = Instant::now();
+                let mut iter_exp_bytes = 0u64;
+                for &layer in &moe_layers {
+                    let slot = ring.start_prefetch(layer);
+                    ring.mark_ready(slot, layer);
+                    let _ = ring.advance();
+
+                    let up_name = format!("blk.{layer}.ffn_up_exps.weight");
+                    let down_name = format!("blk.{layer}.ffn_down_exps.weight");
+                    let Some(up_info) = gguf.tensors.get(&up_name) else { continue };
+                    let Some(down_info) = gguf.tensors.get(&down_name) else { continue };
+                    let up_bytes = gguf.tensor_bytes(&up_name).unwrap();
+                    let down_bytes = gguf.tensor_bytes(&down_name).unwrap();
+                    let up_cols = up_info.dims[0] as usize;
+                    let up_rows = up_info.dims[1] as usize;
+                    let n_exp = up_info.dims[2] as usize;
+                    let up_stride = up_bytes.len() / n_exp;
+                    let down_stride = down_bytes.len() / n_exp;
+
+                    let expert_ids: Vec<usize> = (0..expert_used)
+                        .map(|k| if k < 6 { k * 7 } else { (tok * 13 + k * 29) % n_exp })
+                        .collect();
+                    for &exp_id in &expert_ids {
+                        let _ = slru.access(airtier_tier::ExpertKey { layer, expert: exp_id });
+                        iter_exp_bytes += (up_stride + down_stride) as u64;
+                    }
+
+                    // Run all active experts for this layer concurrently on one rayon fan-out
+                    // (eliminates 20 serial barrier launches per layer).
+                    rayon::scope(|s| {
+                        for &exp_id in &expert_ids {
+                            let up_s = &up_bytes[exp_id * up_stride..(exp_id + 1) * up_stride];
+                            let dn_s = &down_bytes[exp_id * down_stride..(exp_id + 1) * down_stride];
+                            let x_ref = &x_up[..up_cols];
+                            let up_t = up_info.ggml_type;
+                            let dn_t = down_info.ggml_type;
+                            s.spawn(move |_| {
+                                let mut h = vec![0.0f32; up_rows];
+                                let mut o = vec![0.0f32; up_cols];
+                                let _ = airtier_backend::ComputeBackend::matvec(&CpuBackend::new(), up_s, up_t, up_rows, up_cols, x_ref, &mut h);
+                                let _ = airtier_backend::ComputeBackend::matvec(&CpuBackend::new(), dn_s, dn_t, up_cols, up_rows, &h, &mut o);
+                            });
+                        }
+                    });
+                }
+                let exp_ms = tok_exp_start.elapsed().as_secs_f64() * 1000.0;
+
+                let trunk_start = Instant::now();
+                let mut iter_trunk_bytes = 0u64;
+                for layer in 0..n_layers {
+                    for suffix in ["ffn_up_shexp.weight", "ffn_down_shexp.weight", "attn_q.weight", "attn_k.weight"] {
+                        let tname = format!("blk.{layer}.{suffix}");
+                        let Some(info) = gguf.tensors.get(&tname) else { continue };
+                        let bytes = gguf.tensor_bytes(&tname).unwrap();
+                        let cols = info.dims[0] as usize;
+                        let rows = info.dims[1] as usize;
+                        if let Some(ref b) = cuda_opt {
+                            let _ = airtier_backend::ComputeBackend::matvec(b, bytes, info.ggml_type, rows, cols, &x_trunk[..cols], &mut y_trunk[..rows]);
+                        } else {
+                            let _ = airtier_backend::ComputeBackend::matvec(&cpu, bytes, info.ggml_type, rows, cols, &x_trunk[..cols], &mut y_trunk[..rows]);
+                        }
+                        iter_trunk_bytes += bytes.len() as u64;
+                    }
+                }
+                let trunk_ms = trunk_start.elapsed().as_secs_f64() * 1000.0;
+
+                if tok == 0 {
+                    println!("Warmup tok 0:    experts={exp_ms:.1} ms | trunk={trunk_ms:.1} ms (includes one-time VRAM upload)");
+                } else {
+                    total_exp_ms += exp_ms;
+                    total_trunk_ms += trunk_ms;
+                    total_exp_bytes_read += iter_exp_bytes;
+                    total_trunk_bytes_read += iter_trunk_bytes;
+                    measured_tokens += 1;
+                }
+            }
+
+            let denom = measured_tokens.max(1) as f64;
+            let avg_exp_ms = total_exp_ms / denom;
+            let avg_trunk_ms = total_trunk_ms / denom;
+            let avg_total_ms = avg_exp_ms + avg_trunk_ms;
+            let exp_gbps = (total_exp_bytes_read as f64 / 1e9) / (total_exp_ms / 1000.0).max(1e-6);
+            let trunk_gbps = (total_trunk_bytes_read as f64 / 1e9) / (total_trunk_ms / 1000.0).max(1e-6);
+            println!("Experts/tok:     {avg_exp_ms:.1} ms ({exp_gbps:.2} GB/s effective, SLRU hit rate {:.1}%)", slru.hit_rate() * 100.0);
+            println!("Trunk/tok ({}): {avg_trunk_ms:.1} ms ({trunk_gbps:.2} GB/s effective)", if cuda_opt.is_some() { "CUDA" } else { "CPU" });
+            println!("Total/tok:       {avg_total_ms:.1} ms  =>  {:.2} tok/s (steady-state)", 1000.0 / avg_total_ms.max(1e-6));
         }
         Commands::Serve {
             path,
