@@ -1,5 +1,6 @@
 pub mod grammar;
 pub mod moe;
+pub mod nemochonk;
 pub mod speculative;
 
 use airtier_backend::{BackendError, ComputeBackend};

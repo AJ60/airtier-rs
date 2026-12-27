@@ -11,4 +11,5 @@ airtier-format.workspace = true
 airtier-kv.workspace = true
 airtier-tier.workspace = true
 half.workspace = true
+serde.workspace = true
 thiserror.workspace = true

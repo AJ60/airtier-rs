@@ -158,6 +158,11 @@ enum Commands {
         #[arg(long, default_value = "cuda")]
         backend: String,
     },
+    /// Inspect an exact per-layer 3-tier placement plan directly from a GGUF file.
+    PlanGguf {
+        /// Path to the .gguf file (supports multi-part splits).
+        path: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -551,6 +556,72 @@ fn main() -> Result<()> {
             println!("Experts/tok:     {avg_exp_ms:.1} ms ({exp_gbps:.2} GB/s effective, SLRU hit rate {:.1}%)", slru.hit_rate() * 100.0);
             println!("Trunk/tok ({}): {avg_trunk_ms:.1} ms ({trunk_gbps:.2} GB/s effective)", if cuda_opt.is_some() { "CUDA" } else { "CPU" });
             println!("Total/tok:       {avg_total_ms:.1} ms  =>  {:.2} tok/s (steady-state)", 1000.0 / avg_total_ms.max(1e-6));
+        }
+        Commands::PlanGguf { path } => {
+            use airtier_engine::nemochonk::{NemochonkConfig, NemochonkLayerKind};
+            let mp = MultipartGguf::open_auto_split(&path)
+                .with_context(|| format!("failed to open GGUF {}", path.display()))?;
+            let gguf = mp.primary();
+            let hw = probe_hardware(false, None);
+            let vram_budget = hw.gpus.first().map(|g| g.vram_free_mib as f64 / 1024.0 - 0.4).unwrap_or(0.0).max(0.0);
+            let ram_budget = (hw.ram_free_gib * 0.85).max(0.0);
+            let total_gib = mp.total_tensor_bytes() as f64 / 1024f64.powi(3);
+
+            println!("=== airtier-rs exact GGUF placement plan ===");
+            println!("File:            {}", path.display());
+            println!("Total weights:   {total_gib:.2} GiB across {} shard(s)", mp.shards.len());
+            println!("HW Budgets:      VRAM {:.2} GiB | RAM {:.2} GiB", vram_budget, ram_budget);
+
+            if let Some(nc) = NemochonkConfig::from_gguf(gguf) {
+                println!(
+                    "NemoChonk Mix:   {} Mamba2Dense | {} Mamba2Moe | {} SparseMlaDense | {} SparseMlaMoe",
+                    nc.count_kind(NemochonkLayerKind::Mamba2Dense),
+                    nc.count_kind(NemochonkLayerKind::Mamba2Moe),
+                    nc.count_kind(NemochonkLayerKind::SparseMlaDense),
+                    nc.count_kind(NemochonkLayerKind::SparseMlaMoe),
+                );
+                println!(
+                    "MoE / HC / SSM:  {}/{} experts (latent {}), {} hyper-connections, fixed SSM state {:.1} MiB",
+                    nc.expert_used_count,
+                    nc.expert_count,
+                    nc.moe_latent_size,
+                    nc.hyper_connection_count,
+                    nc.ssm_state_bytes_f32 as f64 / (1024.0 * 1024.0),
+                );
+            }
+
+            let mut vram_rem = (vram_budget * 1024f64.powi(3)) as u64;
+            let mut ram_rem = (ram_budget * 1024f64.powi(3)) as u64;
+            let (mut v_cnt, mut r_cnt, mut s_cnt) = (0usize, 0usize, 0usize);
+            let (mut v_bytes, mut r_bytes, mut s_bytes) = (0u64, 0u64, 0u64);
+
+            // Place non-expert trunk tensors into VRAM first (Strata/AirLLM rule).
+            let mut items: Vec<(&String, u64, bool)> = gguf
+                .tensors
+                .iter()
+                .map(|(n, info)| (n, info.byte_len, n.contains("_exps.")))
+                .collect();
+            items.sort_by_key(|(_, _, is_exp)| *is_exp);
+
+            for (_, bytes, _) in items {
+                match airtier_tier::assign_layer_tier(bytes, &mut vram_rem, &mut ram_rem) {
+                    airtier_core::MemoryTier::Vram => { v_cnt += 1; v_bytes += bytes; }
+                    airtier_core::MemoryTier::Ram => { r_cnt += 1; r_bytes += bytes; }
+                    airtier_core::MemoryTier::Ssd => { s_cnt += 1; s_bytes += bytes; }
+                }
+            }
+            println!(
+                "Tier 1 (VRAM):   {:4} tensors  ({:.2} GiB)",
+                v_cnt, v_bytes as f64 / 1024f64.powi(3)
+            );
+            println!(
+                "Tier 2 (RAM):    {:4} tensors  ({:.2} GiB)",
+                r_cnt, r_bytes as f64 / 1024f64.powi(3)
+            );
+            println!(
+                "Tier 3 (SSD):    {:4} tensors  ({:.2} GiB)",
+                s_cnt, s_bytes as f64 / 1024f64.powi(3)
+            );
         }
         Commands::Serve {
             path,
