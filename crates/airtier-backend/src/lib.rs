@@ -1,3 +1,6 @@
+#[cfg(feature = "cuda")]
+pub mod cuda;
+
 use airtier_format::GgmlType;
 use half::f16;
 use rayon::prelude::*;
@@ -9,6 +12,8 @@ pub enum BackendError {
     UnsupportedType(GgmlType),
     #[error("shape mismatch: expected {expected}, got {got}")]
     ShapeMismatch { expected: usize, got: usize },
+    #[error("CUDA device unavailable")]
+    CudaUnavailable,
 }
 
 /// Hardware compute abstraction implemented by CPU (AVX2/rayon) and future CUDA (`sm_86+`).
@@ -133,16 +138,16 @@ impl ComputeBackend for CpuBackend {
     }
 
     fn rope(&self, qk: &mut [f32], head_dim: usize, pos: usize, theta_base: f32) {
-        let half = head_dim / 2;
+        // llama.cpp GGUF `llama` models permute Q/K weights for interleaved (even/odd) RoPE pairs.
         for head in qk.chunks_exact_mut(head_dim) {
-            for i in 0..half {
-                let freq = theta_base.powf(-(2.0 * i as f32) / (head_dim as f32));
+            for i in (0..head_dim).step_by(2) {
+                let freq = theta_base.powf(-(i as f32) / (head_dim as f32));
                 let angle = (pos as f32) * freq;
                 let (sin, cos) = angle.sin_cos();
                 let x0 = head[i];
-                let x1 = head[i + half];
+                let x1 = head[i + 1];
                 head[i] = x0 * cos - x1 * sin;
-                head[i + half] = x0 * sin + x1 * cos;
+                head[i + 1] = x0 * sin + x1 * cos;
             }
         }
     }

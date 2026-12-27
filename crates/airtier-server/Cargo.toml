@@ -12,6 +12,7 @@ airtier-format.workspace = true
 airtier-kv.workspace = true
 airtier-tier.workspace = true
 axum.workspace = true
+futures-util = "0.3"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

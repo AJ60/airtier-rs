@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+cuda = []
+
 [dependencies]
 airtier-core.workspace = true
 airtier-format.workspace = true

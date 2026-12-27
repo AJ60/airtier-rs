@@ -1,3 +1,5 @@
+pub mod grammar;
+
 use airtier_backend::{BackendError, ComputeBackend};
 use airtier_format::{GgmlType, GgufFile, MetadataValue};
 use airtier_kv::{DEFAULT_BLOCK_SIZE, KvError, KvPrecision, PagedKvCache};
@@ -135,6 +137,7 @@ impl ModelConfig {
 pub struct GgufTokenizer {
     tokens: Vec<String>,
     token_to_id: HashMap<String, u32>,
+    space_marker: char,
     pub bos_token_id: u32,
     pub eos_token_id: u32,
 }
@@ -154,21 +157,29 @@ impl GgufTokenizer {
                 }
             }
         }
+        let space_marker = if token_to_id.contains_key("Ġthe") || token_to_id.contains_key("Ġis") {
+            'Ġ'
+        } else {
+            '▁'
+        };
         Self {
             tokens,
             token_to_id,
+            space_marker,
             bos_token_id: config.bos_token_id,
             eos_token_id: config.eos_token_id,
         }
     }
 
-    /// Greedy longest-match tokenizer using GGUF vocabulary entries (suitable for Phase 1 smoke tests).
+    /// Greedy longest-match tokenizer using GGUF vocabulary entries (supports SentencePiece & GPT-2/BPE).
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
         let mut ids = Vec::new();
-        if add_bos {
+        if add_bos && self.space_marker == '▁' {
             ids.push(self.bos_token_id);
         }
-        let normalized = text.replace(' ', "▁");
+        let normalized = text
+            .replace(' ', &self.space_marker.to_string())
+            .replace('\n', "Ċ");
         let bytes = normalized.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -199,7 +210,11 @@ impl GgufTokenizer {
     pub fn decode_token(&self, id: u32) -> String {
         self.tokens
             .get(id as usize)
-            .map(|s| s.replace('▁', " ").replace('Ġ', " "))
+            .map(|s| {
+                s.replace('▁', " ")
+                    .replace('Ġ', " ")
+                    .replace('Ċ', "\n")
+            })
             .unwrap_or_default()
     }
 }
