@@ -1,11 +1,16 @@
+use airtier_backend::CpuBackend;
 use airtier_core::{DType, ModelSpec};
+use airtier_engine::{GgufTokenizer, SamplingParams, TransformerEngine, sample_token};
 use airtier_format::GgufFile;
+use airtier_kv::KvPrecision;
 use airtier_profile::{
     default_profile_path, load_profile, plan_placement, probe_hardware, save_profile,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::io::Write;
 use std::path::PathBuf;
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(
@@ -72,6 +77,26 @@ enum Commands {
         /// Print raw JSON summary.
         #[arg(long)]
         json: bool,
+    },
+    /// Run a local GGUF model using the paged KV cache engine.
+    Run {
+        /// Path to the .gguf file.
+        path: PathBuf,
+        /// Prompt text.
+        #[arg(short, long)]
+        prompt: String,
+        /// Maximum new tokens to generate.
+        #[arg(short = 'n', long, default_value_t = 64)]
+        max_tokens: usize,
+        /// KV cache precision (q8_0 or f16).
+        #[arg(long, default_value = "q8_0")]
+        kv_dtype: String,
+        /// Sampling temperature (0.0 = greedy).
+        #[arg(long, default_value_t = 0.0)]
+        temp: f32,
+        /// Top-p nucleus sampling threshold.
+        #[arg(long, default_value_t = 0.95)]
+        top_p: f32,
     },
 }
 
@@ -241,6 +266,76 @@ fn main() -> Result<()> {
                 );
                 println!("DTypes:          {:?}", summary.dtypes);
             }
+        }
+        Commands::Run {
+            path,
+            prompt,
+            max_tokens,
+            kv_dtype,
+            temp,
+            top_p,
+        } => {
+            let gguf = GgufFile::open(&path)
+                .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
+            let kv_precision = match kv_dtype.to_ascii_lowercase().as_str() {
+                "f16" | "fp16" => KvPrecision::F16,
+                _ => KvPrecision::Q8_0,
+            };
+            let mut engine = TransformerEngine::new(
+                &gguf,
+                CpuBackend::new(),
+                max_tokens + 2048,
+                kv_precision,
+            )?;
+            let tokenizer = GgufTokenizer::from_gguf(&gguf, &engine.config);
+            let prompt_tokens = tokenizer.encode(&prompt, true);
+            if prompt_tokens.is_empty() {
+                anyhow::bail!("prompt encoded to 0 tokens");
+            }
+
+            let mut block_table = Vec::new();
+            let mut logits = Vec::new();
+            let prefill_start = Instant::now();
+            for (pos, &tok) in prompt_tokens.iter().enumerate() {
+                logits = engine.forward_token(&mut block_table, tok, pos)?;
+            }
+            let prefill_s = prefill_start.elapsed().as_secs_f64();
+
+            let params = SamplingParams {
+                temperature: temp,
+                top_p,
+                seed: 42,
+            };
+            let mut rng = params.seed;
+            let mut pos = prompt_tokens.len();
+            let decode_start = Instant::now();
+            let mut generated = 0usize;
+
+            print!("{prompt}");
+            std::io::stdout().flush()?;
+            for _ in 0..max_tokens {
+                let next_tok = sample_token(&logits, params, &mut rng);
+                if next_tok == tokenizer.eos_token_id {
+                    break;
+                }
+                print!("{}", tokenizer.decode_token(next_tok));
+                std::io::stdout().flush()?;
+                logits = engine.forward_token(&mut block_table, next_tok, pos)?;
+                pos += 1;
+                generated += 1;
+            }
+            let decode_s = decode_start.elapsed().as_secs_f64().max(1e-6);
+            println!(
+                "\n\n[airtier] prefill: {} toks in {:.2}s ({:.1} tok/s) | decode: {} toks in {:.2}s ({:.2} tok/s) | KV: {:?} ({} blocks)",
+                prompt_tokens.len(),
+                prefill_s,
+                prompt_tokens.len() as f64 / prefill_s.max(1e-6),
+                generated,
+                decode_s,
+                generated as f64 / decode_s,
+                kv_precision,
+                engine.kv_cache.allocated_blocks(),
+            );
         }
     }
     Ok(())

@@ -17,8 +17,11 @@ dependencies = [
 name = "airtier-cli"
 version = "0.1.0"
 dependencies = [
+ "airtier-backend",
  "airtier-core",
+ "airtier-engine",
  "airtier-format",
+ "airtier-kv",
  "airtier-profile",
  "anyhow",
  "clap",
@@ -35,12 +38,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "airtier-engine"
+version = "0.1.0"
+dependencies = [
+ "airtier-backend",
+ "airtier-format",
+ "airtier-kv",
+ "half",
+ "thiserror",
+]
+
+[[package]]
 name = "airtier-format"
 version = "0.1.0"
 dependencies = [
  "airtier-core",
  "memmap2",
  "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "airtier-kv"
+version = "0.1.0"
+dependencies = [
+ "half",
  "thiserror",
 ]
 

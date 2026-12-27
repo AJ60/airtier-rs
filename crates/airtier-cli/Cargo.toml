@@ -10,8 +10,11 @@ name = "airtier"
 path = "src/main.rs"
 
 [dependencies]
+airtier-backend.workspace = true
 airtier-core.workspace = true
+airtier-engine.workspace = true
 airtier-format.workspace = true
+airtier-kv.workspace = true
 airtier-profile.workspace = true
 anyhow.workspace = true
 clap.workspace = true
