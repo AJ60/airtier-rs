@@ -1,6 +1,7 @@
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod quants;
+pub mod simd;
 
 use airtier_format::GgmlType;
 use half::f16;
@@ -356,10 +357,19 @@ impl ComputeBackend for CpuBackend {
         let (block_elems, block_bytes) = weight_type.block_layout();
         let row_bytes = ((cols as u64) / block_elems * block_bytes) as usize;
 
+        let use_avx2 = simd::has_avx2_fma();
         match weight_type {
             GgmlType::F32 => {
                 out.par_iter_mut().enumerate().for_each(|(r, dst)| {
                     let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        let wf = unsafe {
+                            std::slice::from_raw_parts(row.as_ptr() as *const f32, cols)
+                        };
+                        *dst = unsafe { simd::dot_f32_avx2(wf, x) };
+                        return;
+                    }
                     let mut sum = 0.0f32;
                     for (c, &xv) in x.iter().enumerate() {
                         let wv = f32::from_le_bytes(row[c * 4..c * 4 + 4].try_into().unwrap());
@@ -382,12 +392,22 @@ impl ComputeBackend for CpuBackend {
             GgmlType::Q8_0 => {
                 out.par_iter_mut().enumerate().for_each(|(r, dst)| {
                     let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        *dst = unsafe { simd::dot_q8_0_f32_avx2(row, x) };
+                        return;
+                    }
                     *dst = dot_q8_0_f32(row, x);
                 });
             }
             GgmlType::Q4K => {
                 out.par_iter_mut().enumerate().for_each(|(r, dst)| {
                     let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        *dst = unsafe { simd::dot_q4_k_f32_avx2(row, x) };
+                        return;
+                    }
                     *dst = dot_q4_k_f32(row, x);
                 });
             }

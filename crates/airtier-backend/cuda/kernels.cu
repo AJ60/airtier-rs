@@ -6,21 +6,38 @@
 
 extern "C" {
 
+__device__ __forceinline__ float block_reduce_sum_warp(float val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xffffffff, val, offset);
+    }
+    __shared__ float warp_sums[8]; // 256 threads = 8 warps
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sums[warp] = val;
+    __syncthreads();
+    if (warp == 0) {
+        val = (lane < 8) ? warp_sums[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            val += __shfl_down_sync(0xffffffff, val, offset);
+        }
+    }
+    return val;
+}
+
 __global__ void k_rmsnorm(const float* x, const float* w, float* out, int n, float eps) {
-    __shared__ float smem[256];
     int tid = threadIdx.x;
     float sum = 0.0f;
     for (int i = tid; i < n; i += blockDim.x) {
         float v = x[i];
         sum += v * v;
     }
-    smem[tid] = sum;
+    float total = block_reduce_sum_warp(sum);
+    __shared__ float s_inv;
+    if (tid == 0) s_inv = rsqrtf(total / (float)n + eps);
     __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) smem[tid] += smem[tid + s];
-        __syncthreads();
-    }
-    float inv = rsqrtf(smem[0] / (float)n + eps);
+    float inv = s_inv;
     for (int i = tid; i < n; i += blockDim.x) {
         out[i] = x[i] * inv * w[i];
     }
@@ -37,20 +54,14 @@ __global__ void k_swiglu(const float* gate, const float* up, float* out, int n) 
 __global__ void k_matvec_f32(const float* w, const float* x, float* out, int rows, int cols) {
     int r = blockIdx.x;
     if (r >= rows) return;
-    __shared__ float smem[256];
     int tid = threadIdx.x;
     const float* row = w + (size_t)r * cols;
     float sum = 0.0f;
     for (int c = tid; c < cols; c += blockDim.x) {
         sum += row[c] * x[c];
     }
-    smem[tid] = sum;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) smem[tid] += smem[tid + s];
-        __syncthreads();
-    }
-    if (tid == 0) out[r] = smem[0];
+    float total = block_reduce_sum_warp(sum);
+    if (tid == 0) out[r] = total;
 }
 
 __global__ void k_matvec_q8_0(const uint8_t* w, const float* x, float* out, int rows, int cols) {
@@ -60,7 +71,6 @@ __global__ void k_matvec_q8_0(const uint8_t* w, const float* x, float* out, int 
     size_t row_bytes = (size_t)num_blocks * 34;
     const uint8_t* row = w + (size_t)r * row_bytes;
 
-    __shared__ float smem[256];
     int tid = threadIdx.x;
     float sum = 0.0f;
     for (int b = tid; b < num_blocks; b += blockDim.x) {
@@ -76,13 +86,8 @@ __global__ void k_matvec_q8_0(const uint8_t* w, const float* x, float* out, int 
         }
         sum += d * bsum;
     }
-    smem[tid] = sum;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) smem[tid] += smem[tid + s];
-        __syncthreads();
-    }
-    if (tid == 0) out[r] = smem[0];
+    float total = block_reduce_sum_warp(sum);
+    if (tid == 0) out[r] = total;
 }
 
 __device__ __forceinline__ void get_scale_min_k4_dev(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
@@ -102,7 +107,6 @@ __global__ void k_matvec_q4_k(const uint8_t* w, const float* x, float* out, int 
     size_t row_bytes = (size_t)num_blocks * 144;
     const uint8_t* row = w + (size_t)r * row_bytes;
 
-    __shared__ float smem[256];
     int tid = threadIdx.x;
     float sum = 0.0f;
     for (int bi = tid; bi < num_blocks; bi += blockDim.x) {
@@ -137,13 +141,8 @@ __global__ void k_matvec_q4_k(const uint8_t* w, const float* x, float* out, int 
             is += 2;
         }
     }
-    smem[tid] = sum;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) smem[tid] += smem[tid + s];
-        __syncthreads();
-    }
-    if (tid == 0) out[r] = smem[0];
+    float total = block_reduce_sum_warp(sum);
+    if (tid == 0) out[r] = total;
 }
 
 __global__ void k_matvec_q6_k(const uint8_t* w, const float* x, float* out, int rows, int cols) {
@@ -153,7 +152,6 @@ __global__ void k_matvec_q6_k(const uint8_t* w, const float* x, float* out, int 
     size_t row_bytes = (size_t)num_blocks * 210;
     const uint8_t* row = w + (size_t)r * row_bytes;
 
-    __shared__ float smem[256];
     int tid = threadIdx.x;
     float sum = 0.0f;
     for (int bi = tid; bi < num_blocks; bi += blockDim.x) {
@@ -184,13 +182,8 @@ __global__ void k_matvec_q6_k(const uint8_t* w, const float* x, float* out, int 
             }
         }
     }
-    smem[tid] = sum;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) smem[tid] += smem[tid + s];
-        __syncthreads();
-    }
-    if (tid == 0) out[r] = smem[0];
+    float total = block_reduce_sum_warp(sum);
+    if (tid == 0) out[r] = total;
 }
 
 int airtier_cuda_device_count() {
