@@ -643,7 +643,7 @@ int airtier_cuda_swiglu(const float* h_gate, const float* h_up, float* h_out, in
 
 typedef enum {
     GGML_F32 = 0, GGML_Q8_0 = 1, GGML_Q4_K = 2, GGML_Q5_K = 3, GGML_Q6_K = 4, GGML_Q2_0 = 5,
-    GGML_IQ2_XXS = 6, GGML_IQ2_XS = 7, GGML_IQ1_S = 8, GGML_IQ2_S = 9
+    GGML_IQ2_XXS = 6, GGML_IQ2_XS = 7, GGML_IQ1_S = 8, GGML_IQ2_S = 9, GGML_MXFP4 = 10
 } GgmlTypeTy;
 
 // Exact warp-per-row IQ2_XXS (256 elems / 66 bytes per block, constant-cache codebook).
@@ -815,6 +815,43 @@ __global__ void k_matvec_iq2_s_wpr(const uint8_t* w, const float* x, float* out,
     if (lane == 0) out[r] = sum;
 }
 
+// Exact warp-per-row MXFP4 (32 elems / 17 bytes per block, E8M0 scale + doubled E2M1 LUT).
+__device__ const int8_t c_kvalues_mxfp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
+
+__device__ __forceinline__ float e8m0_to_f32_half_dev(uint8_t e) {
+    uint32_t bits = (e < 2u) ? (0x00200000u << e) : (((uint32_t)e - 1u) << 23);
+    return __uint_as_float(bits);
+}
+
+__global__ void k_matvec_mxfp4_wpr(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 32;
+    size_t row_bytes = (size_t)num_blocks * 17;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    float sum = 0.0f;
+    for (int bi = lane; bi < num_blocks; bi += 32) {
+        const uint8_t* b = row + (size_t)bi * 17;
+        float d = e8m0_to_f32_half_dev(b[0]);
+        const uint8_t* qs = b + 1;
+        const float* xp = x + (size_t)bi * 32;
+        float bsum = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            uint8_t q = qs[j];
+            bsum += (float)c_kvalues_mxfp4[q & 0x0Fu] * xp[j]
+                  + (float)c_kvalues_mxfp4[q >> 4] * xp[j + 16];
+        }
+        sum += d * bsum;
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) out[r] = sum;
+}
+
 __device__ __forceinline__ float warp_reduce_sum_dev(float val) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -956,6 +993,8 @@ int airtier_cuda_matvec_dev_no_host(const void* d_w, int ty_code, void* d_x, voi
         k_matvec_iq1_s_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (ty_code == GGML_IQ2_S) {
         k_matvec_iq2_s_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    } else if (ty_code == GGML_MXFP4) {
+        k_matvec_mxfp4_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (rows >= 1024 && (ty_code == GGML_Q4_K || ty_code == GGML_Q5_K || ty_code == GGML_Q6_K)) {
         switch (ty_code) {
             case GGML_Q4_K: k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;

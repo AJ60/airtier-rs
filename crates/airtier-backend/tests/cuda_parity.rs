@@ -304,6 +304,44 @@ fn iq2_s_parity() {
 }
 
 #[test]
+fn mxfp4_parity() {
+    let cuda = match CudaBackend::new(256 * 1024 * 1024) {
+        Ok(c) => c,
+        Err(_) => {
+            eprintln!("SKIP: no CUDA device available");
+            return;
+        }
+    };
+    let cpu = CpuBackend::new();
+    let (rows, cols) = (256usize, 768usize);
+    let bpr = cols / 32;
+    let mut weight = vec![0u8; rows * bpr * 17];
+    let mut rng = Rng(0x4D58_4650_3400_0001);
+    for row in weight.chunks_exact_mut(bpr * 17) {
+        for blk in row.chunks_exact_mut(17) {
+            blk[0] = 124 + ((rng.0 & 7) as u8);
+            for b in &mut blk[1..] {
+                *b = (rng.0 & 0xFF) as u8;
+                rng.0 ^= rng.0 >> 12; rng.0 ^= rng.0 << 25; rng.0 ^= rng.0 >> 27;
+            }
+        }
+    }
+    let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+    let mut out_cpu = vec![0.0f32; rows];
+    let mut out_cuda = vec![0.0f32; rows];
+    cpu.matvec(&weight, GgmlType::MXFP4, rows, cols, &x, &mut out_cpu).unwrap();
+    cuda.matvec(&weight, GgmlType::MXFP4, rows, cols, &x, &mut out_cuda).unwrap();
+    let mut worst = 0.0f32;
+    for r in 0..rows {
+        let s = out_cpu[r].abs().max(1.0);
+        let d = (out_cpu[r] - out_cuda[r]).abs() / s;
+        worst = worst.max(d);
+        assert!(d <= 1e-4, "MXFP4 row {r}: cpu={} cuda={}", out_cpu[r], out_cuda[r]);
+    }
+    eprintln!("OK: MXFP4 parity rows={rows} cols={cols} worst_rel_err={worst:.2e}");
+}
+
+#[test]
 fn multi_x_batch_parity() {
     let cuda = match CudaBackend::new(512 * 1024 * 1024) {
         Ok(c) => c,

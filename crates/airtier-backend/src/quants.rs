@@ -441,4 +441,112 @@ mod tests {
             "IQ4_XS mismatch: got {got_xs} vs ref {ref_xs}"
         );
     }
+
+    #[test]
+    fn mxfp4_dot_matches_dequant_reference() {
+        let mut row = vec![0u8; 2 * 17];
+        row[0] = 127; // E8M0 -> 0.5 * 2^0 = 0.5
+        row[17] = 129; // E8M0 -> 0.5 * 2^2 = 2.0
+        for i in 1..17 {
+            row[i] = ((i * 29 + 5) & 0xFF) as u8;
+            row[17 + i] = ((i * 53 + 11) & 0xFF) as u8;
+        }
+        let x: Vec<f32> = (0..64).map(|i| ((i as f32) - 32.0) * 0.03).collect();
+        let mut w_f32 = vec![0.0f32; 64];
+        dequant_mxfp4_row(&row, &mut w_f32);
+        let expected: f32 = w_f32.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+        let got = dot_mxfp4_f32(&row, &x);
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "MXFP4 mismatch: got {got} vs expected {expected}"
+        );
+    }
+}
+
+/// Official `kvalues_mxfp4` / `kvalues_fp4` (doubled E2M1) from `ggml-common.h`.
+pub const KVALUES_MXFP4: [i8; 16] = [
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+];
+
+#[inline]
+pub fn e8m0_to_f32_half(e: u8) -> f32 {
+    let bits = if e < 2 {
+        0x0020_0000u32 << e
+    } else {
+        ((e as u32) - 1) << 23
+    };
+    f32::from_bits(bits)
+}
+
+/// Dequantize an `MXFP4` row (32 elements / 17 bytes per block) into `out`.
+pub fn dequant_mxfp4_row(row_bytes: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len() % 32, 0);
+    for (bi, ob) in out.chunks_exact_mut(32).enumerate() {
+        let b = &row_bytes[bi * 17..(bi + 1) * 17];
+        let d = e8m0_to_f32_half(b[0]);
+        let qs = &b[1..17];
+        for j in 0..16 {
+            let q = qs[j];
+            ob[j] = d * KVALUES_MXFP4[(q & 0x0F) as usize] as f32;
+            ob[j + 16] = d * KVALUES_MXFP4[(q >> 4) as usize] as f32;
+        }
+    }
+}
+
+/// Dot product of an `MXFP4` row (32 elements / 17 bytes per block) against `f32`.
+#[inline]
+pub fn dot_mxfp4_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        return unsafe { dot_mxfp4_avx2(row_bytes, x) };
+    }
+    let mut sum = 0.0f32;
+    for (bi, xb) in x.chunks_exact(32).enumerate() {
+        let b = &row_bytes[bi * 17..(bi + 1) * 17];
+        let d = e8m0_to_f32_half(b[0]);
+        let qs = &b[1..17];
+        let mut bsum = 0.0f32;
+        for j in 0..16 {
+            let q = qs[j];
+            bsum += KVALUES_MXFP4[(q & 0x0F) as usize] as f32 * xb[j]
+                + KVALUES_MXFP4[(q >> 4) as usize] as f32 * xb[j + 16];
+        }
+        sum += d * bsum;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_mxfp4_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let lut = _mm_loadu_si128(KVALUES_MXFP4.as_ptr() as *const __m128i);
+        let mask_lo = _mm_set1_epi8(0x0F);
+        let mut acc = _mm256_setzero_ps();
+        for (bi, xb) in x.chunks_exact(32).enumerate() {
+            let b = &row_bytes[bi * 17..(bi + 1) * 17];
+            let vd = _mm256_set1_ps(e8m0_to_f32_half(b[0]));
+            let q16 = _mm_loadu_si128(b.as_ptr().add(1) as *const __m128i);
+            let q_lo = _mm_shuffle_epi8(lut, _mm_and_si128(q16, mask_lo));
+            let q_hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q16, 4), mask_lo));
+            let xp = xb.as_ptr();
+            let v0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_lo));
+            let v1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_lo, 8)));
+            let v2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_hi));
+            let v3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_hi, 8)));
+            let mut bsum = _mm256_mul_ps(v0, _mm256_loadu_ps(xp));
+            bsum = _mm256_fmadd_ps(v1, _mm256_loadu_ps(xp.add(8)), bsum);
+            bsum = _mm256_fmadd_ps(v2, _mm256_loadu_ps(xp.add(16)), bsum);
+            bsum = _mm256_fmadd_ps(v3, _mm256_loadu_ps(xp.add(24)), bsum);
+            acc = _mm256_fmadd_ps(vd, bsum, acc);
+        }
+        let hi = _mm256_extractf128_ps(acc, 1);
+        let lo = _mm256_castps256_ps128(acc);
+        let s128 = _mm_add_ps(lo, hi);
+        let sh1 = _mm_movehdup_ps(s128);
+        let s64 = _mm_add_ps(s128, sh1);
+        let sh2 = _mm_movehl_ps(s64, s64);
+        _mm_cvtss_f32(_mm_add_ss(s64, sh2))
+    }
 }

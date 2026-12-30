@@ -1108,6 +1108,12 @@ impl ComputeBackend for CpuBackend {
                     *dst = quants::dot_q2_0_f32(row, x);
                 });
             }
+            GgmlType::MXFP4 => {
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                    *dst = quants::dot_mxfp4_f32(row, x);
+                });
+            }
             GgmlType::IQ4NL => {
                 out.par_iter_mut().enumerate().for_each(|(r, dst)| {
                     let row = &weight[r * row_bytes..(r + 1) * row_bytes];
@@ -1166,6 +1172,11 @@ pub fn matvec_serial(
         GgmlType::Q2_0 => {
             for (r, dst) in out.iter_mut().enumerate().take(rows) {
                 *dst = quants::dot_q2_0_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
+        GgmlType::MXFP4 => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = quants::dot_mxfp4_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
             }
         }
         GgmlType::IQ4NL => {

@@ -108,9 +108,12 @@ enum Commands {
         /// Optional speculative decoding mode (none or ngram).
         #[arg(long, default_value = "none")]
         speculative: String,
-        /// Draft tokens per speculative round (for ngram lookup).
+        /// Draft tokens per speculative round (for ngram lookup or --mtp).
         #[arg(long, default_value_t = 4)]
         draft_k: usize,
+        /// Optional NemoChonk NextN MTP draft GGUF path (speculative drafting for prose/code).
+        #[arg(long)]
+        mtp: Option<PathBuf>,
         /// Wrap the prompt in a single-turn chat template (model-format aware).
         #[arg(long)]
         chat: bool,
@@ -365,6 +368,7 @@ fn main() -> Result<()> {
             backend,
             speculative,
             draft_k,
+            mtp,
             vram_mb,
             chat,
             system,
@@ -428,6 +432,16 @@ fn main() -> Result<()> {
                         if is_nemochonk {
                             let mut engine =
                                 NemochonkEngine::new(&gguf, cuda, max_tokens + 2048, kv_precision)?;
+                            let mtp_gguf = if let Some(ref mtp_path) = mtp {
+                                Some(GgufFile::open(mtp_path).with_context(|| {
+                                    format!("failed to open MTP GGUF {}", mtp_path.display())
+                                })?)
+                            } else {
+                                None
+                            };
+                            if let Some(ref mg) = mtp_gguf {
+                                engine.attach_mtp(mg, max_tokens + 2048, kv_precision)?;
+                            }
                             let tokenizer =
                                 GgufTokenizer::from_gguf(&gguf, engine.config());
                             let prompt = if chat {
@@ -497,6 +511,16 @@ fn main() -> Result<()> {
                     max_tokens + 2048,
                     kv_precision,
                 )?;
+                let mtp_gguf = if let Some(ref mtp_path) = mtp {
+                    Some(GgufFile::open(mtp_path).with_context(|| {
+                        format!("failed to open MTP GGUF {}", mtp_path.display())
+                    })?)
+                } else {
+                    None
+                };
+                if let Some(ref mg) = mtp_gguf {
+                    engine.attach_mtp(mg, max_tokens + 2048, kv_precision)?;
+                }
                 let tokenizer = GgufTokenizer::from_gguf(&gguf, engine.config());
                 let prompt = if chat {
                     wrap_chat_prompt(&tokenizer, &prompt, system.as_deref())
@@ -1309,9 +1333,13 @@ fn run_generation(
             break;
         }
 
-        if use_ngram {
-            drafter.index(&history);
-            let draft = drafter.propose(&history);
+        if use_ngram || engine.has_mtp() {
+            let draft = if engine.has_mtp() {
+                engine.draft_mtp(cur_tok, pos, draft_k)?
+            } else {
+                drafter.index(&history);
+                drafter.propose(&history)
+            };
             if !draft.is_empty() {
                 spec_stats.rounds += 1;
                 spec_stats.drafted_tokens += draft.len();
@@ -1370,9 +1398,10 @@ fn run_generation(
         kv_precision,
         engine.kv_allocated_blocks(),
     );
-    if use_ngram {
+    if use_ngram || engine.has_mtp() {
+        let label = if engine.has_mtp() { "mtp-spec" } else { "ngram-spec" };
         print!(
-            " | ngram-spec: {}/{} accepted ({:.1}% across {} rounds)",
+            " | {label}: {}/{} accepted ({:.1}% across {} rounds)",
             spec_stats.accepted_tokens,
             spec_stats.drafted_tokens,
             spec_stats.acceptance_rate() * 100.0,

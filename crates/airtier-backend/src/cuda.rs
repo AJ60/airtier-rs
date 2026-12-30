@@ -18,6 +18,7 @@ fn ggml_to_cuda_ty(ty: GgmlType) -> Option<i32> {
         GgmlType::IQ2XS => Some(7),
         GgmlType::IQ1S => Some(8),
         GgmlType::IQ2S => Some(9),
+        GgmlType::MXFP4 => Some(10),
         _ => None,
     }
 }
@@ -372,7 +373,8 @@ impl ComputeBackend for CudaBackend {
                 | GgmlType::IQ2XS
                 | GgmlType::IQ1S
                 | GgmlType::IQ2S
-        ) && (weight_type != GgmlType::Q8_0 || cols % 32 == 0)
+                | GgmlType::MXFP4
+        ) && (!matches!(weight_type, GgmlType::Q8_0 | GgmlType::MXFP4) || cols % 32 == 0)
             && (!matches!(
                 weight_type,
                 GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S
@@ -384,7 +386,7 @@ impl ComputeBackend for CudaBackend {
                     if let Some(d_w) = cache.get_or_upload(weight) {
                         if let Some((d_x, d_out)) = cache.ensure_scratch(cols * 4, rows * 4) {
                             let rc = match weight_type {
-                                GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S => {
+                                GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S | GgmlType::MXFP4 => {
                                     let Some(ty_code) = ggml_to_cuda_ty(weight_type) else {
                                         return self.fallback.matvec(weight, weight_type, rows, cols, x, out);
                                     };
@@ -891,7 +893,7 @@ impl CudaBackend {
         gpu_eo_out: &mut [f32],
     ) -> Option<Result<(), BackendError>> {
         let valid_cols = |ty: GgmlType, cols: usize| -> bool {
-            !(ty == GgmlType::Q8_0 && cols % 32 != 0)
+            !(matches!(ty, GgmlType::Q8_0 | GgmlType::MXFP4) && cols % 32 != 0)
                 && !(matches!(
                     ty,
                     GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S
@@ -1149,7 +1151,7 @@ impl CudaBackend {
         exp_outs: &mut [f32],
     ) -> Option<Result<(), BackendError>> {
         let valid_cols = |ty: GgmlType, cols: usize| -> bool {
-            !(ty == GgmlType::Q8_0 && cols % 32 != 0)
+            !(matches!(ty, GgmlType::Q8_0 | GgmlType::MXFP4) && cols % 32 != 0)
                 && !(matches!(
                     ty,
                     GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
@@ -1247,7 +1249,7 @@ impl CudaBackend {
         out: &mut [f32],
     ) -> Option<Result<(), BackendError>> {
         let ty_code = ggml_to_cuda_ty(weight_type)?;
-        if (weight_type == GgmlType::Q8_0 && cols % 32 != 0)
+        if (matches!(weight_type, GgmlType::Q8_0 | GgmlType::MXFP4) && cols % 32 != 0)
             || (matches!(
                 weight_type,
                 GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S

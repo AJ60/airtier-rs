@@ -296,6 +296,20 @@ pub trait ForwardEngine {
     fn restore_batch_snap(&mut self, _step_idx: usize) -> bool {
         false
     }
+    /// True if a native MTP (NextN) draft layer is attached to this engine.
+    fn has_mtp(&self) -> bool {
+        false
+    }
+    /// Draft `k` tokens autoregressively using the attached MTP layer (strictly using RAM KV
+    /// and CPU+GPU parallel MoE compute).
+    fn draft_mtp(
+        &mut self,
+        _cur_tok: u32,
+        _start_pos: usize,
+        _k: usize,
+    ) -> Result<Vec<u32>, EngineError> {
+        Ok(Vec::new())
+    }
     /// Batched multi-token forward reading model weights ONCE per chunk (up to 8 tokens).
     /// When `save_states` is true, returns `(logits_per_token, snap_after_each_token)` so
     /// speculative verification can roll back on rejection with zero replay passes.
@@ -381,9 +395,25 @@ impl<'a, B: ComputeBackend> ForwardEngine for NemochonkEngine<'a, B> {
                     dst.copy_from_slice(src);
                 }
             }
+            if let Some(h) = self.batch_hiddens.get(step_idx) {
+                if h.len() == self.last_hidden.len() {
+                    self.last_hidden.copy_from_slice(h);
+                }
+            }
             return true;
         }
         false
+    }
+    fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+    fn draft_mtp(
+        &mut self,
+        cur_tok: u32,
+        start_pos: usize,
+        k: usize,
+    ) -> Result<Vec<u32>, EngineError> {
+        NemochonkEngine::draft_mtp(self, cur_tok, start_pos, k)
     }
     fn forward_tokens_batch(
         &mut self,
@@ -932,6 +962,118 @@ pub struct NemochonkEngine<'a, B: ComputeBackend> {
     trunk_warmed: bool,
     /// Reusable pre-allocated per-token snapshot buffers for zero-alloc speculative rollback.
     batch_snaps: Vec<EngineSnapshot>,
+    /// Pre-`output_norm` collapsed hyper-connection hidden state for MTP drafting.
+    last_hidden: Vec<f32>,
+    /// Per-token hidden states saved during `forward_tokens_batch`.
+    batch_hiddens: Vec<Vec<f32>>,
+    /// Optional attached NemoChonk NextN MTP drafter (`blk.40`, `MXFP4` experts + RAM KV).
+    mtp: Option<NemochonkMtpState<'a>>,
+}
+
+/// NemoChonk NextN MTP draft layer (`blk.40`): keeps its tiny MQA KV cache in System RAM,
+/// caches its ~85 MiB `Q8_0`/`F32` trunk in VRAM, and overlaps CPU parallel `MXFP4` routed
+/// experts with the GPU `Q8_0` shared expert while reusing the target's VRAM-resident LM head.
+struct NemochonkMtpState<'a> {
+    gguf: &'a GgufFile,
+    layer_idx: usize,
+    /// MTP's own compact K/V history kept strictly in Tier 2 System RAM (`NoPE` MQA, 1 KV head x 256).
+    k_hist: Vec<[f32; 256]>,
+    v_hist: Vec<[f32; 256]>,
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    attn_norm: Vec<f32>,
+    pre_exp_norm: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    routed_norm: Vec<f32>,
+    exp_probs_b: Vec<f32>,
+    shared_head_norm: Vec<f32>,
+    n_exp: usize,
+    top_k: usize,
+    latent_dim: usize,
+    w_scale: f32,
+}
+
+impl<'a> NemochonkMtpState<'a> {
+    fn new(
+        mtp_gguf: &'a GgufFile,
+        dim: usize,
+        w_scale: f32,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+    ) -> Result<Self, EngineError> {
+        let block_count = mtp_gguf
+            .metadata
+            .get("nemochonk.block_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(41) as usize;
+        let layer_idx = block_count.saturating_sub(1);
+        let n_exp = mtp_gguf
+            .metadata
+            .get("nemochonk.expert_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(512) as usize;
+        let top_k = mtp_gguf
+            .metadata
+            .get("nemochonk.expert_used_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10) as usize;
+        let latent_dim = mtp_gguf
+            .metadata
+            .get("nemochonk.moe_latent_size")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(768) as usize;
+        let f32_or_ones = |name: &str, len: usize| -> Vec<f32> {
+            tensor_f32_from_gguf(mtp_gguf, name)
+                .ok()
+                .filter(|v| v.len() == len)
+                .unwrap_or_else(|| vec![1.0f32; len])
+        };
+        let f32_or_zeros = |name: &str, len: usize| -> Vec<f32> {
+            tensor_f32_from_gguf(mtp_gguf, name)
+                .ok()
+                .filter(|v| v.len() == len)
+                .unwrap_or_else(|| vec![0.0f32; len])
+        };
+        Ok(Self {
+            gguf: mtp_gguf,
+            layer_idx,
+            k_hist: Vec::with_capacity(max_seq_len.min(4096)),
+            v_hist: Vec::with_capacity(max_seq_len.min(4096)),
+            enorm: f32_or_ones(&format!("blk.{layer_idx}.nextn.enorm.weight"), dim),
+            hnorm: f32_or_ones(&format!("blk.{layer_idx}.nextn.hnorm.weight"), dim),
+            attn_norm: f32_or_ones(&format!("blk.{layer_idx}.attn_norm.weight"), dim),
+            pre_exp_norm: f32_or_ones(&format!("blk.{layer_idx}.ffn_pre_exp_norm.weight"), dim),
+            ffn_norm: f32_or_ones(&format!("blk.{layer_idx}.ffn_norm.weight"), dim),
+            routed_norm: f32_or_ones(&format!("blk.{layer_idx}.ffn_routed_norm.weight"), latent_dim),
+            exp_probs_b: f32_or_zeros(&format!("blk.{layer_idx}.exp_probs_b.bias"), n_exp),
+            shared_head_norm: f32_or_ones(&format!("blk.{layer_idx}.nextn.shared_head_norm.weight"), dim),
+            n_exp,
+            top_k: top_k.min(n_exp).max(1),
+            latent_dim,
+            w_scale,
+        })
+    }
+
+    fn warmup_vram<B: ComputeBackend>(&self, backend: &B) {
+        let l = self.layer_idx;
+        let names = [
+            format!("blk.{l}.nextn.eh_proj.weight"),
+            format!("blk.{l}.attn_q.weight"),
+            format!("blk.{l}.attn_k.weight"),
+            format!("blk.{l}.attn_v.weight"),
+            format!("blk.{l}.attn_output.weight"),
+            format!("blk.{l}.ffn_gate_inp.weight"),
+            format!("blk.{l}.ffn_latent_down.weight"),
+            format!("blk.{l}.ffn_latent_up.weight"),
+            format!("blk.{l}.ffn_up_shexp.weight"),
+            format!("blk.{l}.ffn_down_shexp.weight"),
+        ];
+        for n in &names {
+            if let Some(bytes) = self.gguf.tensor_bytes(n) {
+                let _ = backend.cache_weight_if_fits(bytes);
+            }
+        }
+    }
 }
 
 impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
@@ -1077,7 +1219,254 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             exp_vram_pinned: 0,
             trunk_warmed: false,
             batch_snaps: Vec::new(),
+            last_hidden: vec![0.0f32; dim],
+            batch_hiddens: Vec::new(),
+            mtp: None,
         })
+    }
+
+    /// Attach a NemoChonk NextN MTP drafter (`blk.40`, `MXFP4` experts + System RAM KV cache)
+    /// and pre-warm its ~85 MiB trunk in VRAM before the target fills spare VRAM with hot experts.
+    pub fn attach_mtp(
+        &mut self,
+        mtp_gguf: &'a GgufFile,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+    ) -> Result<(), EngineError> {
+        let mtp = NemochonkMtpState::new(mtp_gguf, self.config.dim, self.nemo_cfg.expert_weights_scale, max_seq_len, kv_precision)?;
+        mtp.warmup_vram(&self.backend);
+        self.mtp = Some(mtp);
+        Ok(())
+    }
+
+    /// Draft `k` tokens autoregressively using the attached NextN MTP layer.
+    pub fn draft_mtp(
+        &mut self,
+        cur_tok: u32,
+        start_pos: usize,
+        k: usize,
+    ) -> Result<Vec<u32>, EngineError> {
+        use rayon::prelude::*;
+
+        let Some(mut mtp) = self.mtp.take() else {
+            return Ok(Vec::new());
+        };
+        let dim = self.config.dim;
+        let rms_eps = self.config.rms_norm_eps;
+        let vocab_size = self.config.vocab_size;
+        let l = mtp.layer_idx;
+        let lm_head_name = if self.gguf.tensors.contains_key("output.weight") {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+
+        let mut drafts = Vec::with_capacity(k);
+        let mut prev_h = self.last_hidden.clone();
+        let mut tok = cur_tok;
+
+        let res: Result<(), EngineError> = (|| {
+            for j in 0..k {
+                let mut emb = vec![0.0f32; dim];
+                self.load_embedding(tok, &mut emb)?;
+                let mut e_n = vec![0.0f32; dim];
+                let mut h_n = vec![0.0f32; dim];
+                self.backend.rmsnorm(&emb, &mtp.enorm, rms_eps, &mut e_n)?;
+                self.backend.rmsnorm(&prev_h, &mtp.hnorm, rms_eps, &mut h_n)?;
+                let mut eh = Vec::with_capacity(dim * 2);
+                eh.extend_from_slice(&e_n);
+                eh.extend_from_slice(&h_n);
+
+                let eh_name = format!("blk.{l}.nextn.eh_proj.weight");
+                let eh_i = mtp.gguf.tensors.get(&eh_name).ok_or_else(|| EngineError::MissingTensor(eh_name.clone()))?;
+                let eh_b = mtp.gguf.tensor_bytes(&eh_name).ok_or_else(|| EngineError::MissingTensor(eh_name.clone()))?;
+                let mut x = vec![0.0f32; dim];
+                self.backend.matvec(eh_b, eh_i.ggml_type, dim, dim * 2, &eh, &mut x).map_err(|e| EngineError::Backend(e.to_string()))?;
+
+                // NoPE MQA attention with MTP's own tiny System RAM KV history.
+                let mut x_norm = vec![0.0f32; dim];
+                self.backend.rmsnorm(&x, &mtp.attn_norm, rms_eps, &mut x_norm)?;
+                let mut attn_out = vec![0.0f32; dim];
+                {
+                    let n_heads = 16usize;
+                    let head_dim = 256usize;
+                    let q_dim = n_heads * head_dim;
+                    let kv_dim = head_dim;
+                    let fetch = |suffix: &str| -> Result<(&[u8], GgmlType), EngineError> {
+                        let tn = format!("blk.{l}.{suffix}");
+                        let info = mtp.gguf.tensors.get(&tn).ok_or_else(|| EngineError::MissingTensor(tn.clone()))?;
+                        let raw = mtp.gguf.tensor_bytes(&tn).ok_or_else(|| EngineError::MissingTensor(tn.clone()))?;
+                        Ok((raw, info.ggml_type))
+                    };
+                    let (qb, qt) = fetch("attn_q.weight")?;
+                    let (kb, kt) = fetch("attn_k.weight")?;
+                    let (vb, vt) = fetch("attn_v.weight")?;
+                    let mut q = vec![0.0f32; q_dim];
+                    let mut k = [0.0f32; 256];
+                    let mut v = [0.0f32; 256];
+                    {
+                        let mut ops: [(&[u8], GgmlType, usize, &mut [f32]); 3] = [
+                            (qb, qt, q_dim, &mut q),
+                            (kb, kt, kv_dim, &mut k),
+                            (vb, vt, kv_dim, &mut v),
+                        ];
+                        self.backend.matvec_batch_same_x(&x_norm, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
+                    }
+                    let kv_pos = start_pos + j;
+                    if kv_pos < mtp.k_hist.len() {
+                        mtp.k_hist[kv_pos] = k;
+                        mtp.v_hist[kv_pos] = v;
+                    } else {
+                        mtp.k_hist.push(k);
+                        mtp.v_hist.push(v);
+                    }
+                    let seq_len = mtp.k_hist.len().min(kv_pos + 1);
+                    let scale = 1.0f32 / (head_dim as f32).sqrt();
+                    let mut a_out = vec![0.0f32; q_dim];
+                    let mut scores = vec![0.0f32; seq_len];
+                    for h in 0..n_heads {
+                        let qh = &q[h * head_dim..(h + 1) * head_dim];
+                        for t in 0..seq_len {
+                            let kt_ref = &mtp.k_hist[t];
+                            let mut dot = 0.0f32;
+                            for i in 0..head_dim { dot += qh[i] * kt_ref[i]; }
+                            scores[t] = dot * scale;
+                        }
+                        self.backend.softmax(&mut scores);
+                        let oh = &mut a_out[h * head_dim..(h + 1) * head_dim];
+                        for t in 0..seq_len {
+                            let w = scores[t];
+                            if w > 1e-7 {
+                                let vt_ref = &mtp.v_hist[t];
+                                for i in 0..head_dim { oh[i] += w * vt_ref[i]; }
+                            }
+                        }
+                    }
+                    let (ob, ot) = fetch("attn_output.weight")?;
+                    self.backend.matvec(ob, ot, dim, q_dim, &a_out, &mut attn_out).map_err(|e| EngineError::Backend(e.to_string()))?;
+                }
+                for i in 0..dim { x[i] += attn_out[i]; }
+
+                // Latent MoE (CPU parallel MXFP4 routed experts overlapped with GPU Q8_0 shared expert!).
+                let mut moe_norm = vec![0.0f32; dim];
+                let mut shexp_norm = vec![0.0f32; dim];
+                self.backend.rmsnorm(&x, &mtp.pre_exp_norm, rms_eps, &mut moe_norm)?;
+                self.backend.rmsnorm(&x, &mtp.ffn_norm, rms_eps, &mut shexp_norm)?;
+
+                let n_exp = mtp.n_exp;
+                let top_k = mtp.top_k;
+                let latent_dim = mtp.latent_dim;
+                let gate_name = format!("blk.{l}.ffn_gate_inp.weight");
+                let lat_dn_name = format!("blk.{l}.ffn_latent_down.weight");
+                let lat_up_name = format!("blk.{l}.ffn_latent_up.weight");
+                let mut router_raw = vec![0.0f32; n_exp];
+                let mut latent_in = vec![0.0f32; latent_dim];
+                {
+                    let gi = mtp.gguf.tensors.get(&gate_name).ok_or_else(|| EngineError::MissingTensor(gate_name.clone()))?;
+                    let gb = mtp.gguf.tensor_bytes(&gate_name).ok_or_else(|| EngineError::MissingTensor(gate_name.clone()))?;
+                    let li = mtp.gguf.tensors.get(&lat_dn_name).ok_or_else(|| EngineError::MissingTensor(lat_dn_name.clone()))?;
+                    let lb = mtp.gguf.tensor_bytes(&lat_dn_name).ok_or_else(|| EngineError::MissingTensor(lat_dn_name.clone()))?;
+                    let mut ops: [(&[u8], GgmlType, usize, &mut [f32]); 2] = [
+                        (gb, gi.ggml_type, n_exp, &mut router_raw),
+                        (lb, li.ggml_type, latent_dim, &mut latent_in),
+                    ];
+                    self.backend.matvec_batch_same_x(&moe_norm, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
+                }
+                let probs: Vec<f32> = router_raw.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+                let mut scored: Vec<(usize, f32)> = probs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &p)| (i, p + mtp.exp_probs_b.get(i).copied().unwrap_or(0.0)))
+                    .collect();
+                scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                scored.truncate(top_k);
+                let mut wv: Vec<(usize, f32)> = scored.into_iter().map(|(idx, _)| (idx, probs[idx])).collect();
+                let w_sum: f32 = wv.iter().map(|&(_, w)| w).sum::<f32>().max(1e-6);
+                for (_, w) in &mut wv { *w = (*w / w_sum) * mtp.w_scale; }
+
+                let up_name = format!("blk.{l}.ffn_up_exps.weight");
+                let dn_name = format!("blk.{l}.ffn_down_exps.weight");
+                let sh_up_name = format!("blk.{l}.ffn_up_shexp.weight");
+                let sh_dn_name = format!("blk.{l}.ffn_down_shexp.weight");
+                let ui = mtp.gguf.tensors.get(&up_name).ok_or_else(|| EngineError::MissingTensor(up_name.clone()))?;
+                let di = mtp.gguf.tensors.get(&dn_name).ok_or_else(|| EngineError::MissingTensor(dn_name.clone()))?;
+                let ub = mtp.gguf.tensor_bytes(&up_name).ok_or_else(|| EngineError::MissingTensor(up_name.clone()))?;
+                let db = mtp.gguf.tensor_bytes(&dn_name).ok_or_else(|| EngineError::MissingTensor(dn_name.clone()))?;
+                let exp_ffn = ui.dims[1] as usize;
+                let us = ub.len() / n_exp;
+                let ds = db.len() / n_exp;
+                let sh_len = mtp.gguf.tensors.get(&sh_up_name).map(|t| t.dims[1] as usize).unwrap_or(0);
+                let mut sh_out = vec![0.0f32; dim];
+                let mut expert_buf = vec![0.0f32; top_k * latent_dim];
+
+                let backend_ref = &self.backend;
+                std::thread::scope(|scope| {
+                    let h_cpu = scope.spawn(|| {
+                        expert_buf
+                            .par_chunks_mut(latent_dim)
+                            .enumerate()
+                            .for_each(|(slot, eo)| {
+                                let eid = wv[slot].0;
+                                let u_s = &ub[eid * us..(eid + 1) * us];
+                                let d_s = &db[eid * ds..(eid + 1) * ds];
+                                let mut h_e = vec![0.0f32; exp_ffn];
+                                let _ = airtier_backend::matvec_serial(u_s, ui.ggml_type, exp_ffn, latent_dim, &latent_in, &mut h_e);
+                                relu2_inplace(&mut h_e);
+                                let _ = airtier_backend::matvec_serial(d_s, di.ggml_type, latent_dim, exp_ffn, &h_e, eo);
+                            });
+                    });
+                    if sh_len > 0 {
+                        if let (Some(sui), Some(sub), Some(sdi), Some(sdb)) = (
+                            mtp.gguf.tensors.get(&sh_up_name),
+                            mtp.gguf.tensor_bytes(&sh_up_name),
+                            mtp.gguf.tensors.get(&sh_dn_name),
+                            mtp.gguf.tensor_bytes(&sh_dn_name),
+                        ) {
+                            let mut h_sh = vec![0.0f32; sh_len];
+                            let _ = backend_ref.matvec(sub, sui.ggml_type, sh_len, dim, &shexp_norm, &mut h_sh);
+                            relu2_inplace(&mut h_sh);
+                            let _ = backend_ref.matvec(sdb, sdi.ggml_type, dim, sh_len, &h_sh, &mut sh_out);
+                        }
+                    }
+                    let _ = h_cpu.join();
+                });
+
+                let mut routed_lat = vec![0.0f32; latent_dim];
+                for (slot, &(_, w)) in wv.iter().enumerate() {
+                    let eo = &expert_buf[slot * latent_dim..(slot + 1) * latent_dim];
+                    for i in 0..latent_dim { routed_lat[i] += w * eo[i]; }
+                }
+                let mut routed_normed = vec![0.0f32; latent_dim];
+                self.backend.rmsnorm(&routed_lat, &mtp.routed_norm, rms_eps, &mut routed_normed)?;
+                let mut routed_out = vec![0.0f32; dim];
+                let lui = mtp.gguf.tensors.get(&lat_up_name).ok_or_else(|| EngineError::MissingTensor(lat_up_name.clone()))?;
+                let lub = mtp.gguf.tensor_bytes(&lat_up_name).ok_or_else(|| EngineError::MissingTensor(lat_up_name.clone()))?;
+                self.backend.matvec(lub, lui.ggml_type, dim, latent_dim, &routed_normed, &mut routed_out).map_err(|e| EngineError::Backend(e.to_string()))?;
+                for i in 0..dim { x[i] += sh_out[i] + routed_out[i]; }
+
+                let t_mtp = if profile_nemo() { Some(std::time::Instant::now()) } else { None };
+                let mut h_final = vec![0.0f32; dim];
+                self.backend.rmsnorm(&x, &mtp.shared_head_norm, rms_eps, &mut h_final)?;
+                let mut logits = vec![0.0f32; vocab_size];
+                self.backend_proj(lm_head_name, vocab_size, dim, &h_final, &mut logits)?;
+                let next_tok = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap_or(0);
+                if let Some(t) = t_mtp {
+                    eprintln!("  [mtp pos={} j={j}] lm_head={:.1}ms draft={next_tok}", start_pos + j, t.elapsed().as_secs_f64() * 1000.0);
+                }
+                drafts.push(next_tok);
+                prev_h = x;
+                tok = next_tok;
+            }
+            Ok(())
+        })();
+        self.mtp = Some(mtp);
+        res?;
+        Ok(drafts)
     }
 
     pub fn forward_token(
@@ -1209,6 +1598,11 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
 
         // Collapse final hyper-connection streams and project logits.
         hc_read_streams(&hc_streams, &self.hc_head_read, &mut x);
+        if self.last_hidden.len() == dim {
+            self.last_hidden.copy_from_slice(&x);
+        } else {
+            self.last_hidden = x.clone();
+        }
         self.backend
             .rmsnorm(&x, &self.output_norm_f32, rms_norm_eps, &mut x_norm)?;
 
@@ -1408,9 +1802,20 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             }
         }
 
+        self.batch_hiddens.resize(nb, Vec::new());
         for b in 0..nb {
             hc_read_streams(&hc_streams[b], &self.hc_head_read, &mut x);
+            if self.batch_hiddens[b].len() == dim {
+                self.batch_hiddens[b].copy_from_slice(&x);
+            } else {
+                self.batch_hiddens[b] = x.clone();
+            }
             self.backend.rmsnorm(&x, &self.output_norm_f32, rms_norm_eps, &mut x_norms[b])?;
+        }
+        if let Some(last) = self.batch_hiddens.last() {
+            if self.last_hidden.len() == dim {
+                self.last_hidden.copy_from_slice(last);
+            }
         }
         let lm_head_name = if self.gguf.tensors.contains_key("output.weight") {
             "output.weight"
