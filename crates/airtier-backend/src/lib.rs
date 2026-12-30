@@ -139,6 +139,93 @@ impl ComputeBackend for DynamicBackend {
         }
     }
 
+    fn try_matvec_cached(
+        &self,
+        weight: &[u8],
+        weight_type: GgmlType,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        match self {
+            Self::Cpu(_) => None,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.try_matvec_cached(weight, weight_type, rows, cols, x, out),
+        }
+    }
+
+    fn cache_weight_if_fits(&self, weight: &[u8]) -> bool {
+        match self {
+            Self::Cpu(_) => false,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.cache_weight_if_fits(weight),
+        }
+    }
+
+    fn remaining_vram_bytes(&self) -> usize {
+        match self {
+            Self::Cpu(_) => 0,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.remaining_vram_bytes(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_moe_shared_and_experts(
+        &self,
+        shared: Option<(&[u8], GgmlType, &[u8], GgmlType, usize, &[f32], &mut [f32])>,
+        experts: &[(&[u8], &[u8])],
+        ty_up: GgmlType,
+        ty_dn: GgmlType,
+        exp_ffn: usize,
+        latent_dim: usize,
+        latent_in: &[f32],
+        gpu_eo_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        match self {
+            Self::Cpu(_) => None,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.try_moe_shared_and_experts(
+                shared, experts, ty_up, ty_dn, exp_ffn, latent_dim, latent_in, gpu_eo_out,
+            ),
+        }
+    }
+
+    fn matvec_batch_same_xs(
+        &self,
+        xs: &[&[f32]],
+        ops: &mut [(&[u8], GgmlType, usize, &mut [f32])],
+    ) -> Result<(), BackendError> {
+        match self {
+            Self::Cpu(b) => b.matvec_batch_same_xs(xs, ops),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.matvec_batch_same_xs(xs, ops),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_moe_batch_gpu(
+        &self,
+        shared: Option<(&[u8], GgmlType, &[u8], GgmlType, usize, usize, &[f32], &mut [f32])>,
+        experts: &[(&[u8], &[u8], usize)],
+        ty_up: GgmlType,
+        ty_dn: GgmlType,
+        exp_ffn: usize,
+        latent_dim: usize,
+        exp_xs: &[f32],
+        total_exp_x: usize,
+        exp_outs: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        match self {
+            Self::Cpu(_) => None,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.try_moe_batch_gpu(
+                shared, experts, ty_up, ty_dn, exp_ffn, latent_dim, exp_xs, total_exp_x, exp_outs,
+            ),
+        }
+    }
+
     fn try_matvec_resident(
         &self,
         layer: &str,
@@ -273,6 +360,95 @@ pub trait ComputeBackend: Send + Sync {
             self.matvec(weight, *ty, *rows, cols, x, out)?;
         }
         Ok(())
+    }
+
+    /// Execute `matvec` on GPU ONLY if `weight` is already cached in VRAM (never uploads/evicts).
+    fn try_matvec_cached(
+        &self,
+        _weight: &[u8],
+        _weight_type: GgmlType,
+        _rows: usize,
+        _cols: usize,
+        _x: &[f32],
+        _out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
+    /// Upload `weight` slice into VRAM if budget permits (returns true if now resident).
+    fn cache_weight_if_fits(&self, _weight: &[u8]) -> bool {
+        false
+    }
+
+    /// Remaining free VRAM cache budget in bytes.
+    fn remaining_vram_bytes(&self) -> usize {
+        0
+    }
+
+    /// Optional fused GPU execution of shared expert + VRAM-resident routed experts
+    /// (single H2D, single D2H, single stream sync). Returns `None` if unsupported or not cached.
+    #[allow(clippy::too_many_arguments)]
+    fn try_moe_shared_and_experts(
+        &self,
+        _shared: Option<(&[u8], GgmlType, &[u8], GgmlType, usize, &[f32], &mut [f32])>,
+        _experts: &[(&[u8], &[u8])],
+        _ty_up: GgmlType,
+        _ty_dn: GgmlType,
+        _exp_ffn: usize,
+        _latent_dim: usize,
+        _latent_in: &[f32],
+        _gpu_eo_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
+    /// Batched multi-X projections sharing `xs`. Each op's flat output is `[xs.len() * rows]` row-major.
+    fn matvec_batch_same_xs(
+        &self,
+        xs: &[&[f32]],
+        ops: &mut [(&[u8], GgmlType, usize, &mut [f32])],
+    ) -> Result<(), BackendError> {
+        let nb = xs.len();
+        if nb == 0 || ops.is_empty() {
+            return Ok(());
+        }
+        if nb == 1 {
+            return self.matvec_batch_same_x(xs[0], ops);
+        }
+        let cols = xs[0].len();
+        let cpu = CpuBackend::new();
+        for (weight, ty, rows, out) in ops.iter_mut() {
+            if matches!(*ty, GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S) {
+                let mut tmp_outs: Vec<Vec<f32>> = (0..nb).map(|_| vec![0.0f32; *rows]).collect();
+                let mut out_refs: Vec<&mut [f32]> = tmp_outs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                matvec_multi_x_serial(weight, *ty, *rows, cols, xs, &mut out_refs)?;
+                for b in 0..nb {
+                    out[b * *rows..(b + 1) * *rows].copy_from_slice(&tmp_outs[b]);
+                }
+            } else {
+                for b in 0..nb {
+                    cpu.matvec(weight, *ty, *rows, cols, xs[b], &mut out[b * *rows..(b + 1) * *rows])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Batched shared expert + deduplicated VRAM-pinned routed experts in ONE sync.
+    #[allow(clippy::too_many_arguments)]
+    fn try_moe_batch_gpu(
+        &self,
+        _shared: Option<(&[u8], GgmlType, &[u8], GgmlType, usize, usize, &[f32], &mut [f32])>,
+        _experts: &[(&[u8], &[u8], usize)],
+        _ty_up: GgmlType,
+        _ty_dn: GgmlType,
+        _exp_ffn: usize,
+        _latent_dim: usize,
+        _exp_xs: &[f32],
+        _total_exp_x: usize,
+        _exp_outs: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        None
     }
 
     /// Try a resident-tensor matvec (layer-sharded VRAM cache). Returns `Some(Ok(()))` if the
@@ -1053,6 +1229,60 @@ pub fn matvec_serial(
             }
         }
         _ => return CpuBackend::new().matvec(weight, weight_type, rows, cols, x, out),
+    }
+    Ok(())
+}
+
+/// Single-threaded multi-X matmul reading each quantized weight row ONCE across `xs`.
+/// Used inside parallel MoE fan-out during batched prefill and speculative verification.
+pub fn matvec_multi_x_serial(
+    weight: &[u8],
+    weight_type: GgmlType,
+    rows: usize,
+    cols: usize,
+    xs: &[&[f32]],
+    outs: &mut [&mut [f32]],
+) -> Result<(), BackendError> {
+    let nb = xs.len();
+    if nb == 0 {
+        return Ok(());
+    }
+    if nb == 1 {
+        return matvec_serial(weight, weight_type, rows, cols, xs[0], outs[0]);
+    }
+    debug_assert_eq!(outs.len(), nb);
+    let row_bytes = validated_row_bytes(weight_type, rows, cols, weight, xs[0], outs[0])?;
+    let mut row_tmp = vec![0.0f32; nb];
+    match weight_type {
+        GgmlType::IQ2XXS => {
+            for r in 0..rows {
+                iq_quants::dot_iq2_xxs_multi_f32(&weight[r * row_bytes..(r + 1) * row_bytes], xs, &mut row_tmp);
+                for b in 0..nb { outs[b][r] = row_tmp[b]; }
+            }
+        }
+        GgmlType::IQ2XS => {
+            for r in 0..rows {
+                iq_quants::dot_iq2_xs_multi_f32(&weight[r * row_bytes..(r + 1) * row_bytes], xs, &mut row_tmp);
+                for b in 0..nb { outs[b][r] = row_tmp[b]; }
+            }
+        }
+        GgmlType::IQ2S => {
+            for r in 0..rows {
+                iq_quants::dot_iq2_s_multi_f32(&weight[r * row_bytes..(r + 1) * row_bytes], xs, &mut row_tmp);
+                for b in 0..nb { outs[b][r] = row_tmp[b]; }
+            }
+        }
+        GgmlType::IQ1S => {
+            for r in 0..rows {
+                iq_quants::dot_iq1_s_multi_f32(&weight[r * row_bytes..(r + 1) * row_bytes], xs, &mut row_tmp);
+                for b in 0..nb { outs[b][r] = row_tmp[b]; }
+            }
+        }
+        _ => {
+            for b in 0..nb {
+                matvec_serial(weight, weight_type, rows, cols, xs[b], outs[b])?;
+            }
+        }
     }
     Ok(())
 }

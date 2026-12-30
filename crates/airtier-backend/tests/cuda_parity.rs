@@ -237,3 +237,164 @@ fn f32_odd_dimensions_parity() {
     f32_parity(127, 512, 1e-2);
     f32_parity(3073, 256, 1e-2);
 }
+
+fn iq_parity(ty: GgmlType, block_bytes: usize, rows: usize, cols: usize, label: &str) {
+    let cuda = match CudaBackend::new(512 * 1024 * 1024) {
+        Ok(c) => c,
+        Err(_) => {
+            eprintln!("SKIP: no CUDA device available");
+            return;
+        }
+    };
+    let cpu = CpuBackend::new();
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (block_bytes as u64));
+    let bpr = cols / 256;
+    let mut weight = vec![0u8; rows * bpr * block_bytes];
+    for row in weight.chunks_exact_mut(bpr * block_bytes) {
+        for block in row.chunks_exact_mut(block_bytes) {
+            let d = half::f16::from_f32(0.05 + rng.next_f32().abs() * 0.1);
+            block[0..2].copy_from_slice(&d.to_le_bytes());
+            for b in &mut block[2..] {
+                *b = (rng.0 & 0xFF) as u8;
+                rng.0 ^= rng.0 >> 12;
+                rng.0 ^= rng.0 << 25;
+                rng.0 ^= rng.0 >> 27;
+            }
+        }
+    }
+    let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+    let mut out_cpu = vec![0.0f32; rows];
+    let mut out_cuda = vec![f32::NAN; rows];
+    cpu.matvec(&weight, ty, rows, cols, &x, &mut out_cpu)
+        .expect("cpu matvec failed");
+    cuda.matvec(&weight, ty, rows, cols, &x, &mut out_cuda)
+        .expect("cuda matvec failed");
+    let mut worst = 0.0f32;
+    for r in 0..rows {
+        let (a, b) = (out_cpu[r], out_cuda[r]);
+        let diff = (a - b).abs();
+        let scale = a.abs().max(1.0);
+        worst = worst.max(diff / scale);
+        assert!(
+            diff <= 5e-3 * scale,
+            "{label} row {r} mismatch: cpu={a} cuda={b} diff={diff}"
+        );
+    }
+    eprintln!("OK: {label} parity rows={rows} cols={cols} worst_rel_err={worst:.2e}");
+}
+
+#[test]
+fn iq2_xxs_parity() {
+    iq_parity(GgmlType::IQ2XXS, 66, 256, 768, "IQ2_XXS");
+}
+
+#[test]
+fn iq2_xs_parity() {
+    iq_parity(GgmlType::IQ2XS, 74, 256, 768, "IQ2_XS");
+}
+
+#[test]
+fn iq1_s_parity() {
+    iq_parity(GgmlType::IQ1S, 50, 256, 4096, "IQ1_S");
+}
+
+#[test]
+fn iq2_s_parity() {
+    iq_parity(GgmlType::IQ2S, 82, 256, 4096, "IQ2_S");
+}
+
+#[test]
+fn multi_x_batch_parity() {
+    let cuda = match CudaBackend::new(512 * 1024 * 1024) {
+        Ok(c) => c,
+        Err(_) => {
+            eprintln!("SKIP: no CUDA device available");
+            return;
+        }
+    };
+    let cpu = CpuBackend::new();
+    let cases = [
+        (GgmlType::F32, 4usize, 128usize, 256usize, "F32"),
+        (GgmlType::Q8_0, 34usize, 128usize, 256usize, "Q8_0"),
+        (GgmlType::Q4K, 144usize, 128usize, 256usize, "Q4_K"),
+        (GgmlType::Q5K, 176usize, 128usize, 256usize, "Q5_K"),
+        (GgmlType::Q6K, 210usize, 128usize, 256usize, "Q6_K"),
+        (GgmlType::IQ2XXS, 66usize, 128usize, 256usize, "IQ2_XXS"),
+        (GgmlType::IQ2XS, 74usize, 128usize, 256usize, "IQ2_XS"),
+        (GgmlType::IQ2S, 82usize, 128usize, 256usize, "IQ2_S"),
+        (GgmlType::IQ1S, 50usize, 128usize, 256usize, "IQ1_S"),
+    ];
+    let nb = 5usize;
+    let mut rng = Rng(0xABCD_1234_5678_9EF0);
+    for (ty, bb, rows, cols, label) in cases {
+        let row_bytes = if ty == GgmlType::F32 {
+            cols * 4
+        } else if ty == GgmlType::Q8_0 {
+            (cols / 32) * bb
+        } else {
+            (cols / 256) * bb
+        };
+        let mut w = vec![0u8; rows * row_bytes];
+        if ty == GgmlType::F32 {
+            for f in w.chunks_exact_mut(4) {
+                f.copy_from_slice(&rng.next_f32().to_le_bytes());
+            }
+        } else {
+            let bs = if ty == GgmlType::Q8_0 { 32 } else { 256 };
+            for row in w.chunks_exact_mut(row_bytes) {
+                for blk in row.chunks_exact_mut(bb) {
+                    let d = half::f16::from_f32(0.05 + rng.next_f32().abs() * 0.1);
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    if ty == GgmlType::Q6K {
+                        for b in &mut blk[..208] {
+                            *b = (rng.0 & 0xFF) as u8;
+                            rng.0 ^= rng.0 >> 12; rng.0 ^= rng.0 << 25; rng.0 ^= rng.0 >> 27;
+                        }
+                        blk[208..210].copy_from_slice(&d.to_le_bytes());
+                    } else if ty == GgmlType::Q4K || ty == GgmlType::Q5K {
+                        let dm = half::f16::from_f32(0.02 + rng.next_f32().abs() * 0.05);
+                        blk[2..4].copy_from_slice(&dm.to_le_bytes());
+                        for b in &mut blk[4..] {
+                            *b = (rng.0 & 0xFF) as u8;
+                            rng.0 ^= rng.0 >> 12; rng.0 ^= rng.0 << 25; rng.0 ^= rng.0 >> 27;
+                        }
+                    } else {
+                        for b in &mut blk[2..] {
+                            *b = (rng.0 & 0xFF) as u8;
+                            rng.0 ^= rng.0 >> 12; rng.0 ^= rng.0 << 25; rng.0 ^= rng.0 >> 27;
+                        }
+                    }
+                    let _ = bs;
+                }
+            }
+        }
+        let xs_owned: Vec<Vec<f32>> = (0..nb).map(|_| (0..cols).map(|_| rng.next_f32()).collect()).collect();
+        let xs: Vec<&[f32]> = xs_owned.iter().map(|v| v.as_slice()).collect();
+        let mut out_gpu = vec![0.0f32; nb * rows];
+        let mut ops = [(w.as_slice(), ty, rows, out_gpu.as_mut_slice())];
+        cuda.matvec_batch_same_xs(&xs, &mut ops).expect("cuda multi_x failed");
+        let mut out_cpu_multi = vec![0.0f32; nb * rows];
+        let mut cpu_refs: Vec<Vec<f32>> = (0..nb).map(|_| vec![0.0f32; rows]).collect();
+        {
+            let mut slices: Vec<&mut [f32]> = cpu_refs.iter_mut().map(|v| v.as_mut_slice()).collect();
+            airtier_backend::matvec_multi_x_serial(&w, ty, rows, cols, &xs, &mut slices).unwrap();
+        }
+        for b in 0..nb {
+            out_cpu_multi[b * rows..(b + 1) * rows].copy_from_slice(&cpu_refs[b]);
+        }
+        let mut worst = 0.0f32;
+        for b in 0..nb {
+            let mut ref_b = vec![0.0f32; rows];
+            cpu.matvec(&w, ty, rows, cols, xs[b], &mut ref_b).unwrap();
+            for r in 0..rows {
+                let s = ref_b[r].abs().max(1.0);
+                let dg = (out_gpu[b * rows + r] - ref_b[r]).abs() / s;
+                let dc = (out_cpu_multi[b * rows + r] - ref_b[r]).abs() / s;
+                worst = worst.max(dg).max(dc);
+                assert!(dg <= 5e-3, "{label} GPU multi_x b={b} r={r}: got={} ref={}", out_gpu[b * rows + r], ref_b[r]);
+                assert!(dc <= 5e-3, "{label} CPU multi_x b={b} r={r}: got={} ref={}", out_cpu_multi[b * rows + r], ref_b[r]);
+            }
+        }
+        eprintln!("OK: multi_x {label} nb={nb} rows={rows} cols={cols} worst_rel_err={worst:.2e}");
+    }
+}

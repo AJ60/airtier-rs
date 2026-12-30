@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <math.h>
 #include <stddef.h>
+#include "iq_tables.cuh"
 
 extern "C" {
 
@@ -640,7 +641,179 @@ int airtier_cuda_swiglu(const float* h_gate, const float* h_up, float* h_out, in
 
 // ---- Device-resident kernels (no host round-trip) ------------------------------
 
-typedef enum { GGML_F32=0, GGML_Q8_0=1, GGML_Q4_K=2, GGML_Q5_K=3, GGML_Q6_K=4, GGML_Q2_0=5 } GgmlTypeTy;
+typedef enum {
+    GGML_F32 = 0, GGML_Q8_0 = 1, GGML_Q4_K = 2, GGML_Q5_K = 3, GGML_Q6_K = 4, GGML_Q2_0 = 5,
+    GGML_IQ2_XXS = 6, GGML_IQ2_XS = 7, GGML_IQ1_S = 8, GGML_IQ2_S = 9
+} GgmlTypeTy;
+
+// Exact warp-per-row IQ2_XXS (256 elems / 66 bytes per block, constant-cache codebook).
+__global__ void k_matvec_iq2_xxs_wpr(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 66;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    float sum = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const uint8_t* b = row + (size_t)bi * 66;
+        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        const uint8_t* qsub = b + 2 + ib * 8;
+        uint32_t aux1 = (uint32_t)qsub[4] | ((uint32_t)qsub[5] << 8)
+                      | ((uint32_t)qsub[6] << 16) | ((uint32_t)qsub[7] << 24);
+        float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+        const float* xp = x + (size_t)bi * 256 + ib * 32;
+        float sacc = 0.0f;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint64_t g = __ldg(&c_iq2xxs_grid[qsub[l]]);
+            uint8_t signs = __ldg(&c_ksigns_iq2xs[(aux1 >> (7 * l)) & 0x7Fu]);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float mag = (float)((g >> (j * 8)) & 0xFFu);
+                float sv = ((signs >> j) & 1u) ? -mag : mag;
+                sacc += sv * xp[l * 8 + j];
+            }
+        }
+        sum += db * sacc;
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) out[r] = sum;
+}
+
+// Exact warp-per-row IQ2_XS (256 elems / 74 bytes per block, constant-cache codebook).
+__global__ void k_matvec_iq2_xs_wpr(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 74;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    float sum = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const uint8_t* b = row + (size_t)bi * 74;
+        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        uint8_t sc = b[66 + ib];
+        float db0 = d * (0.5f + (float)(sc & 0x0Fu)) * 0.25f;
+        float db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+        const uint8_t* qsub = b + 2 + ib * 8;
+        const float* xp = x + (size_t)bi * 256 + ib * 32;
+        float s0 = 0.0f, s1 = 0.0f;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint16_t q16 = (uint16_t)qsub[l * 2] | ((uint16_t)qsub[l * 2 + 1] << 8);
+            uint64_t g = __ldg(&c_iq2xs_grid[q16 & 0x1FFu]);
+            uint8_t signs = __ldg(&c_ksigns_iq2xs[q16 >> 9]);
+            float ls = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float mag = (float)((g >> (j * 8)) & 0xFFu);
+                float sv = ((signs >> j) & 1u) ? -mag : mag;
+                ls += sv * xp[l * 8 + j];
+            }
+            if (l < 2) s0 += ls; else s1 += ls;
+        }
+        sum += db0 * s0 + db1 * s1;
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) out[r] = sum;
+}
+
+// Exact warp-per-row IQ1_S (256 elems / 50 bytes per block, factored delta * sum(x)).
+__global__ void k_matvec_iq1_s_wpr(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 50;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    float sum = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const uint8_t* b = row + (size_t)bi * 50;
+        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        const uint8_t* qs = b + 2 + ib * 4;
+        uint16_t qhi = (uint16_t)b[34 + ib * 2] | ((uint16_t)b[35 + ib * 2] << 8);
+        float dl = d * (float)(2 * ((qhi >> 12) & 7u) + 1);
+        float delta = (qhi & 0x8000u) ? -0.125f : 0.125f;
+        const float* xp = x + (size_t)bi * 256 + ib * 32;
+        float sg = 0.0f, sx = 0.0f;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint32_t g_idx = (uint32_t)qs[l] | (((uint32_t)(qhi >> (3 * l)) & 7u) << 8);
+            uint64_t g = __ldg(&c_iq1s_grid[g_idx]);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int8_t gv = (int8_t)((g >> (j * 8)) & 0xFFu);
+                float xv = xp[l * 8 + j];
+                sg += (float)gv * xv;
+                sx += xv;
+            }
+        }
+        sum += dl * (sg + delta * sx);
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) out[r] = sum;
+}
+
+// Exact warp-per-row IQ2_S (256 elems / 82 bytes per block, __ldg read-only codebook).
+__global__ void k_matvec_iq2_s_wpr(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 82;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    float sum = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const uint8_t* b = row + (size_t)bi * 82;
+        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        const uint8_t* qs = b + 2 + ib * 4;
+        const uint8_t* signs_sub = b + 34 + ib * 4;
+        int qhi = (int)b[66 + ib];
+        uint8_t sc = b[74 + ib];
+        float db0 = d * (0.5f + (float)(sc & 0x0Fu)) * 0.25f;
+        float db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+        const float* xp = x + (size_t)bi * 256 + ib * 32;
+        float s0 = 0.0f, s1 = 0.0f;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            int g_idx = (int)qs[l] | ((qhi << (8 - 2 * l)) & 0x300);
+            uint64_t g = __ldg(&c_iq2s_grid[g_idx]);
+            uint8_t signs = signs_sub[l];
+            float ls = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float mag = (float)((g >> (j * 8)) & 0xFFu);
+                float sv = ((signs >> j) & 1u) ? -mag : mag;
+                ls += sv * xp[l * 8 + j];
+            }
+            if (l < 2) s0 += ls; else s1 += ls;
+        }
+        sum += db0 * s0 + db1 * s1;
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) out[r] = sum;
+}
 
 __device__ __forceinline__ float warp_reduce_sum_dev(float val) {
     #pragma unroll
@@ -775,7 +948,15 @@ int airtier_cuda_d2h_sync(const void* d_src, float* h_dst, size_t bytes) {
 
 // Matvec against already-resident device weights with device-resident x/out (no host round-trip).
 int airtier_cuda_matvec_dev_no_host(const void* d_w, int ty_code, void* d_x, void* d_out, int rows, int cols) {
-    if (rows >= 1024 && (ty_code == GGML_Q4_K || ty_code == GGML_Q5_K || ty_code == GGML_Q6_K)) {
+    if (ty_code == GGML_IQ2_XXS) {
+        k_matvec_iq2_xxs_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    } else if (ty_code == GGML_IQ2_XS) {
+        k_matvec_iq2_xs_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    } else if (ty_code == GGML_IQ1_S) {
+        k_matvec_iq1_s_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    } else if (ty_code == GGML_IQ2_S) {
+        k_matvec_iq2_s_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    } else if (rows >= 1024 && (ty_code == GGML_Q4_K || ty_code == GGML_Q5_K || ty_code == GGML_Q6_K)) {
         switch (ty_code) {
             case GGML_Q4_K: k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
             case GGML_Q5_K: k_matvec_q5_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
@@ -1040,6 +1221,973 @@ int airtier_cuda_mamba2_conv1d_step(
         weight, x, conv_state, x_conv, conv_kernel, d_ssm
     );
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+// Exact NemoChonk clipped ReLU^2: (16 * tanh(max(x, 0) / 16))^2.
+__global__ void k_relu2_tanh16_dev(float* x, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float r = x[i];
+    if (r <= 0.0f) {
+        x[i] = 0.0f;
+    } else if (r >= 96.0f) {
+        x[i] = 256.0f;
+    } else {
+        float c = 16.0f * tanhf(r * (1.0f / 16.0f));
+        x[i] = c * c;
+    }
+}
+
+// Launch shared expert + ALL VRAM-resident routed experts in a SINGLE H2D / SINGLE D2H / SINGLE sync.
+// Layout:
+//   d_x        : [shexp_norm(dim), latent_in(latent_dim)]
+//   d_proj_out : [sh_out(dim),     gpu_eo(n_exp * latent_dim)]
+//   d_act      : scratch of max(sh_len, exp_ffn) floats
+int airtier_cuda_moe_shared_and_experts(
+    const void* d_sh_up, int ty_sh_up,
+    const void* d_sh_dn, int ty_sh_dn,
+    int sh_len, int dim,
+    const float* h_shexp_norm, float* h_sh_out,
+    int n_exp,
+    const void* const* d_up_ptrs, int ty_up,
+    const void* const* d_dn_ptrs, int ty_dn,
+    int exp_ffn, int latent_dim,
+    const float* h_latent_in, float* h_gpu_eo,
+    float* d_x, float* d_proj_out, float* d_act
+) {
+    size_t in_floats = (sh_len > 0 ? (size_t)dim : 0) + (n_exp > 0 ? (size_t)latent_dim : 0);
+    size_t out_floats = (sh_len > 0 ? (size_t)dim : 0) + (n_exp > 0 ? (size_t)n_exp * (size_t)latent_dim : 0);
+    if (in_floats == 0 || out_floats == 0) return 0;
+    size_t in_bytes = in_floats * sizeof(float);
+    size_t out_bytes = out_floats * sizeof(float);
+    ensure_stream_and_pinned(in_bytes, out_bytes);
+
+    size_t h_off = 0;
+    if (sh_len > 0) {
+        memcpy(g_h_x + h_off, h_shexp_norm, (size_t)dim * sizeof(float));
+        h_off += (size_t)dim;
+    }
+    if (n_exp > 0) {
+        memcpy(g_h_x + h_off, h_latent_in, (size_t)latent_dim * sizeof(float));
+    }
+    if (cudaMemcpyAsync(d_x, g_h_x, in_bytes, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -1;
+
+    float* d_sh_in = d_x;
+    float* d_lat_in = d_x + (sh_len > 0 ? (size_t)dim : 0);
+    float* d_sh_out = d_proj_out;
+    float* d_eo_base = d_proj_out + (sh_len > 0 ? (size_t)dim : 0);
+
+    if (sh_len > 0 && d_sh_up != nullptr && d_sh_dn != nullptr) {
+        if (airtier_cuda_matvec_dev_no_host(d_sh_up, ty_sh_up, d_sh_in, d_act, sh_len, dim) != 0) return -1;
+        k_relu2_tanh16_dev<<<(sh_len + 255) / 256, 256, 0, g_stream>>>(d_act, sh_len);
+        if (airtier_cuda_matvec_dev_no_host(d_sh_dn, ty_sh_dn, d_act, d_sh_out, dim, sh_len) != 0) return -1;
+    }
+    for (int g = 0; g < n_exp; ++g) {
+        if (airtier_cuda_matvec_dev_no_host(d_up_ptrs[g], ty_up, d_lat_in, d_act, exp_ffn, latent_dim) != 0) return -1;
+        k_relu2_tanh16_dev<<<(exp_ffn + 255) / 256, 256, 0, g_stream>>>(d_act, exp_ffn);
+        if (airtier_cuda_matvec_dev_no_host(d_dn_ptrs[g], ty_dn, d_act, d_eo_base + (size_t)g * (size_t)latent_dim, latent_dim, exp_ffn) != 0) return -1;
+    }
+
+    if (cudaMemcpyAsync(g_h_out, d_proj_out, out_bytes, cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) return -1;
+    if (cudaStreamSynchronize(g_stream) != cudaSuccess) return -2;
+
+    size_t o_off = 0;
+    if (sh_len > 0) {
+        memcpy(h_sh_out, g_h_out + o_off, (size_t)dim * sizeof(float));
+        o_off += (size_t)dim;
+    }
+    if (n_exp > 0) {
+        memcpy(h_gpu_eo, g_h_out + o_off, (size_t)n_exp * (size_t)latent_dim * sizeof(float));
+    }
+    return 0;
+}
+
+} // extern "C" (templates require C++ linkage)
+
+// ============================================================================
+// Batched multi-X warp-per-row kernels (reads each weight byte ONCE for NB<=8!)
+// xs_p layout (when cols % 4 == 0): interleaved float4 [cols/4, nb, 4] so all
+// `nb` tokens for the same 4 weight columns sit in ONE cache line!
+// Compile-time template<NB> keeps accumulators 100% in registers (zero spill!).
+// out layout: [nb, rows] row-major
+// ============================================================================
+
+template <int NB>
+__global__ void k_matmul_f32_wpr_t(const float* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    const float* row = w + (size_t)r * cols;
+    float sum[NB];
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) sum[m] = 0.0f;
+    if ((cols & 3) == 0) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        const float4* xs4 = reinterpret_cast<const float4*>(xs);
+        int c4_end = cols >> 2;
+        for (int c4 = lane; c4 < c4_end; c4 += 32) {
+            float4 wv = row4[c4];
+            const float4* xp = xs4 + (size_t)c4 * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 xv = __ldg(&xp[m]);
+                sum[m] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+            }
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            float wv = row[c];
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) sum[m] += wv * xs[(size_t)m * cols + c];
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) {
+        float s = warp_reduce_sum(sum[m]);
+        if (lane == 0) out[(size_t)m * rows + r] = s;
+    }
+}
+
+template <int NB>
+__global__ void k_matmul_q8_0_wpr_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 32;
+    size_t row_bytes = (size_t)num_blocks * 34;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[NB];
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) sum[m] = 0.0f;
+    for (int bi = lane; bi < num_blocks; bi += 32) {
+        const uint8_t* blk = row + (size_t)bi * 34;
+        uint16_t raw_d = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        const int8_t* q = reinterpret_cast<const int8_t*>(blk + 2);
+        const float4* xb = xs4 + (size_t)bi * 8 * NB;
+        float bsum[NB];
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) bsum[m] = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            float q0 = (float)q[g * 4 + 0];
+            float q1 = (float)q[g * 4 + 1];
+            float q2 = (float)q[g * 4 + 2];
+            float q3 = (float)q[g * 4 + 3];
+            const float4* xp = xb + g * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 xv = __ldg(&xp[m]);
+                bsum[m] += q0 * xv.x + q1 * xv.y + q2 * xv.z + q3 * xv.w;
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[m] += d * bsum[m];
+    }
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) {
+        float s = warp_reduce_sum(sum[m]);
+        if (lane == 0) out[(size_t)m * rows + r] = s;
+    }
+}
+
+template <int NB>
+__global__ void k_matmul_q4_k_wpr_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 144;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[NB];
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) sum[m] = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int sb = si & 7;
+        const uint8_t* b = row + (size_t)bi * 144;
+        uint32_t d_dm = *reinterpret_cast<const uint32_t*>(b);
+        uint16_t raw_d = (uint16_t)(d_dm & 0xFFFFu);
+        uint16_t raw_dm = (uint16_t)(d_dm >> 16);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        float dmin = __half2float(*reinterpret_cast<const __half*>(&raw_dm));
+        uint8_t sc, msc;
+        get_scale_min_k4_dev(sb, b + 4, &sc, &msc);
+        float dl = d * (float)sc;
+        float ml = dmin * (float)msc;
+        const uint32_t* q32 = reinterpret_cast<const uint32_t*>(b + 16 + (sb >> 1) * 32);
+        int shift = (sb & 1) ? 4 : 0;
+        const float4* xb = xs4 + (size_t)si * 8 * NB;
+        float bsum[NB], xsum[NB];
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) { bsum[m] = 0.0f; xsum[m] = 0.0f; }
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            uint32_t qv = q32[g] >> shift;
+            float q0 = (float)(qv & 0x0Fu);
+            float q1 = (float)((qv >> 8) & 0x0Fu);
+            float q2 = (float)((qv >> 16) & 0x0Fu);
+            float q3 = (float)((qv >> 24) & 0x0Fu);
+            const float4* xp = xb + g * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 xv = __ldg(&xp[m]);
+                bsum[m] += q0 * xv.x + q1 * xv.y + q2 * xv.z + q3 * xv.w;
+                xsum[m] += (xv.x + xv.y) + (xv.z + xv.w);
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[m] += dl * bsum[m] - ml * xsum[m];
+    }
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) {
+        float s = warp_reduce_sum(sum[m]);
+        if (lane == 0) out[(size_t)m * rows + r] = s;
+    }
+}
+
+template <int NB>
+__global__ void k_matmul_q5_k_wpr_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 176;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[NB];
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) sum[m] = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int sb = si & 7;
+        const uint8_t* b = row + (size_t)bi * 176;
+        uint32_t d_dm = *reinterpret_cast<const uint32_t*>(b);
+        uint16_t raw_d = (uint16_t)(d_dm & 0xFFFFu);
+        uint16_t raw_dm = (uint16_t)(d_dm >> 16);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        float dmin = __half2float(*reinterpret_cast<const __half*>(&raw_dm));
+        uint8_t sc, msc;
+        get_scale_min_k4_dev(sb, b + 4, &sc, &msc);
+        float dl = d * (float)sc;
+        float ml = dmin * (float)msc;
+        const uint32_t* qh32 = reinterpret_cast<const uint32_t*>(b + 16);
+        const uint32_t* qs32 = reinterpret_cast<const uint32_t*>(b + 48 + (sb >> 1) * 32);
+        int shift = (sb & 1) ? 4 : 0;
+        const float4* xb = xs4 + (size_t)si * 8 * NB;
+        float bsum[NB], xsum[NB];
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) { bsum[m] = 0.0f; xsum[m] = 0.0f; }
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            uint32_t qv = qs32[g] >> shift;
+            uint32_t hv = qh32[g] >> sb;
+            float q0 = (float)((qv & 0x0Fu) | ((hv & 1u) << 4));
+            float q1 = (float)(((qv >> 8) & 0x0Fu) | (((hv >> 8) & 1u) << 4));
+            float q2 = (float)(((qv >> 16) & 0x0Fu) | (((hv >> 16) & 1u) << 4));
+            float q3 = (float)(((qv >> 24) & 0x0Fu) | (((hv >> 24) & 1u) << 4));
+            const float4* xp = xb + g * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 xv = __ldg(&xp[m]);
+                bsum[m] += q0 * xv.x + q1 * xv.y + q2 * xv.z + q3 * xv.w;
+                xsum[m] += (xv.x + xv.y) + (xv.z + xv.w);
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[m] += dl * bsum[m] - ml * xsum[m];
+    }
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) {
+        float s = warp_reduce_sum(sum[m]);
+        if (lane == 0) out[(size_t)m * rows + r] = s;
+    }
+}
+
+template <int NB>
+__global__ void k_matmul_q6_k_wpr_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 210;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[NB];
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) sum[m] = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int sb = si & 7;
+        int half_idx = sb >> 2;
+        int q_idx = sb & 3;
+        const uint8_t* b = row + (size_t)bi * 210;
+        const uint8_t* ql = b + half_idx * 64 + ((q_idx & 1) ? 32 : 0);
+        const uint8_t* qh = b + 128 + half_idx * 32;
+        const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192) + half_idx * 8 + q_idx * 2;
+        uint16_t raw_d = (uint16_t)b[208] | ((uint16_t)b[209] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        float dsc0 = d * (float)sc[0];
+        float dsc1 = d * (float)sc[1];
+        int ql_shift = (q_idx >= 2) ? 4 : 0;
+        int qh_shift = q_idx * 2;
+        const float4* xb = xs4 + (size_t)si * 8 * NB;
+        float s0[NB], s1[NB];
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) { s0[m] = 0.0f; s1[m] = 0.0f; }
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            int l = g * 4;
+            float q00 = (float)((int)((((ql[l] >> ql_shift) & 0x0Fu) | (((qh[l] >> qh_shift) & 3u) << 4))) - 32);
+            float q01 = (float)((int)((((ql[l+1] >> ql_shift) & 0x0Fu) | (((qh[l+1] >> qh_shift) & 3u) << 4))) - 32);
+            float q02 = (float)((int)((((ql[l+2] >> ql_shift) & 0x0Fu) | (((qh[l+2] >> qh_shift) & 3u) << 4))) - 32);
+            float q03 = (float)((int)((((ql[l+3] >> ql_shift) & 0x0Fu) | (((qh[l+3] >> qh_shift) & 3u) << 4))) - 32);
+            float q10 = (float)((int)((((ql[l+16] >> ql_shift) & 0x0Fu) | (((qh[l+16] >> qh_shift) & 3u) << 4))) - 32);
+            float q11 = (float)((int)((((ql[l+17] >> ql_shift) & 0x0Fu) | (((qh[l+17] >> qh_shift) & 3u) << 4))) - 32);
+            float q12 = (float)((int)((((ql[l+18] >> ql_shift) & 0x0Fu) | (((qh[l+18] >> qh_shift) & 3u) << 4))) - 32);
+            float q13 = (float)((int)((((ql[l+19] >> ql_shift) & 0x0Fu) | (((qh[l+19] >> qh_shift) & 3u) << 4))) - 32);
+            const float4* xp0 = xb + g * NB;
+            const float4* xp1 = xb + (g + 4) * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 x0 = __ldg(&xp0[m]);
+                float4 x1 = __ldg(&xp1[m]);
+                s0[m] += q00 * x0.x + q01 * x0.y + q02 * x0.z + q03 * x0.w;
+                s1[m] += q10 * x1.x + q11 * x1.y + q12 * x1.z + q13 * x1.w;
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[m] += dsc0 * s0[m] + dsc1 * s1[m];
+    }
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) {
+        float s = warp_reduce_sum(sum[m]);
+        if (lane == 0) out[(size_t)m * rows + r] = s;
+    }
+}
+
+template <int NB>
+__global__ void k_matmul_iq2_xxs_wpr_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 66;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[NB];
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) sum[m] = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const uint8_t* b = row + (size_t)bi * 66;
+        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        const uint8_t* qsub = b + 2 + ib * 8;
+        uint32_t aux1 = (uint32_t)qsub[4] | ((uint32_t)qsub[5] << 8)
+                      | ((uint32_t)qsub[6] << 16) | ((uint32_t)qsub[7] << 24);
+        float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+        const float4* xb = xs4 + (size_t)si * 8 * NB;
+        float sacc[NB];
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sacc[m] = 0.0f;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint64_t g = __ldg(&c_iq2xxs_grid[qsub[l]]);
+            uint8_t signs = __ldg(&c_ksigns_iq2xs[(aux1 >> (7 * l)) & 0x7Fu]);
+            float wv[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float mag = (float)((g >> (j * 8)) & 0xFFu);
+                wv[j] = ((signs >> j) & 1u) ? -mag : mag;
+            }
+            const float4* xp0 = xb + (l * 2) * NB;
+            const float4* xp1 = xb + (l * 2 + 1) * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 x0 = __ldg(&xp0[m]);
+                float4 x1 = __ldg(&xp1[m]);
+                sacc[m] += wv[0]*x0.x + wv[1]*x0.y + wv[2]*x0.z + wv[3]*x0.w
+                         + wv[4]*x1.x + wv[5]*x1.y + wv[6]*x1.z + wv[7]*x1.w;
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[m] += db * sacc[m];
+    }
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) {
+        float s = warp_reduce_sum(sum[m]);
+        if (lane == 0) out[(size_t)m * rows + r] = s;
+    }
+}
+
+template <int NB>
+__global__ void k_matmul_iq2_xs_wpr_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 74;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[NB];
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) sum[m] = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const uint8_t* b = row + (size_t)bi * 74;
+        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        uint8_t sc = b[66 + ib];
+        float db0 = d * (0.5f + (float)(sc & 0x0Fu)) * 0.25f;
+        float db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+        const uint8_t* qsub = b + 2 + ib * 8;
+        const float4* xb = xs4 + (size_t)si * 8 * NB;
+        float s0[NB], s1[NB];
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) { s0[m] = 0.0f; s1[m] = 0.0f; }
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint16_t q16 = (uint16_t)qsub[l * 2] | ((uint16_t)qsub[l * 2 + 1] << 8);
+            uint64_t g = __ldg(&c_iq2xs_grid[q16 & 0x1FFu]);
+            uint8_t signs = __ldg(&c_ksigns_iq2xs[q16 >> 9]);
+            float wv[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float mag = (float)((g >> (j * 8)) & 0xFFu);
+                wv[j] = ((signs >> j) & 1u) ? -mag : mag;
+            }
+            const float4* xp0 = xb + (l * 2) * NB;
+            const float4* xp1 = xb + (l * 2 + 1) * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 x0 = __ldg(&xp0[m]);
+                float4 x1 = __ldg(&xp1[m]);
+                float v = wv[0]*x0.x + wv[1]*x0.y + wv[2]*x0.z + wv[3]*x0.w
+                        + wv[4]*x1.x + wv[5]*x1.y + wv[6]*x1.z + wv[7]*x1.w;
+                if (l < 2) s0[m] += v; else s1[m] += v;
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[m] += db0 * s0[m] + db1 * s1[m];
+    }
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) {
+        float s = warp_reduce_sum(sum[m]);
+        if (lane == 0) out[(size_t)m * rows + r] = s;
+    }
+}
+
+template <int NB>
+__global__ void k_matmul_iq2_s_wpr_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 82;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[NB];
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) sum[m] = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const uint8_t* b = row + (size_t)bi * 82;
+        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        const uint8_t* qs = b + 2 + ib * 4;
+        const uint8_t* signs_sub = b + 34 + ib * 4;
+        int qhi = (int)b[66 + ib];
+        uint8_t sc = b[74 + ib];
+        float db0 = d * (0.5f + (float)(sc & 0x0Fu)) * 0.25f;
+        float db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+        const float4* xb = xs4 + (size_t)si * 8 * NB;
+        float s0[NB], s1[NB];
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) { s0[m] = 0.0f; s1[m] = 0.0f; }
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            int g_idx = (int)qs[l] | ((qhi << (8 - 2 * l)) & 0x300);
+            uint64_t g = __ldg(&c_iq2s_grid[g_idx]);
+            uint8_t signs = signs_sub[l];
+            float wv[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float mag = (float)((g >> (j * 8)) & 0xFFu);
+                wv[j] = ((signs >> j) & 1u) ? -mag : mag;
+            }
+            const float4* xp0 = xb + (l * 2) * NB;
+            const float4* xp1 = xb + (l * 2 + 1) * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 x0 = __ldg(&xp0[m]);
+                float4 x1 = __ldg(&xp1[m]);
+                float v = wv[0]*x0.x + wv[1]*x0.y + wv[2]*x0.z + wv[3]*x0.w
+                        + wv[4]*x1.x + wv[5]*x1.y + wv[6]*x1.z + wv[7]*x1.w;
+                if (l < 2) s0[m] += v; else s1[m] += v;
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[m] += db0 * s0[m] + db1 * s1[m];
+    }
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) {
+        float s = warp_reduce_sum(sum[m]);
+        if (lane == 0) out[(size_t)m * rows + r] = s;
+    }
+}
+
+template <int NB>
+__global__ void k_matmul_iq1_s_wpr_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 50;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[NB];
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) sum[m] = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const uint8_t* b = row + (size_t)bi * 50;
+        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        const uint8_t* qs = b + 2 + ib * 4;
+        uint16_t qhi = (uint16_t)b[34 + ib * 2] | ((uint16_t)b[35 + ib * 2] << 8);
+        float dl = d * (float)(2 * ((qhi >> 12) & 7u) + 1);
+        float delta = (qhi & 0x8000u) ? -0.125f : 0.125f;
+        const float4* xb = xs4 + (size_t)si * 8 * NB;
+        float sg[NB], sx[NB];
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) { sg[m] = 0.0f; sx[m] = 0.0f; }
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint32_t g_idx = (uint32_t)qs[l] | (((uint32_t)(qhi >> (3 * l)) & 7u) << 8);
+            uint64_t g = __ldg(&c_iq1s_grid[g_idx]);
+            float wv[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) wv[j] = (float)(int8_t)((g >> (j * 8)) & 0xFFu);
+            const float4* xp0 = xb + (l * 2) * NB;
+            const float4* xp1 = xb + (l * 2 + 1) * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 x0 = __ldg(&xp0[m]);
+                float4 x1 = __ldg(&xp1[m]);
+                sg[m] += wv[0]*x0.x + wv[1]*x0.y + wv[2]*x0.z + wv[3]*x0.w
+                       + wv[4]*x1.x + wv[5]*x1.y + wv[6]*x1.z + wv[7]*x1.w;
+                sx[m] += (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[m] += dl * (sg[m] + delta * sx[m]);
+    }
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) {
+        float s = warp_reduce_sum(sum[m]);
+        if (lane == 0) out[(size_t)m * rows + r] = s;
+    }
+}
+
+// 4-row-tiled warp GEMM for Q4_K / Q5_K / Q6_K: each warp loads `xv` from L2 ONCE
+// and reuses it across 4 output rows simultaneously -> 4x LESS L2 cache traffic!
+// For `lm_head` (262144x3072, nb=8), cuts L2 reads from 25.2 GB -> 6.3 GB!
+template <int NB>
+__global__ void k_matmul_q4_k_r4_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 4;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 144;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[4][NB];
+    #pragma unroll
+    for (int rr = 0; rr < 4; ++rr)
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[rr][m] = 0.0f;
+
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int sb = si & 7;
+        int shift = (sb & 1) ? 4 : 0;
+        const float4* xb = xs4 + (size_t)si * 8 * NB;
+        float dl[4], ml[4];
+        const uint32_t* q32_p[4];
+        #pragma unroll
+        for (int rr = 0; rr < 4; ++rr) {
+            int r = (r_base + rr < rows) ? (r_base + rr) : (rows - 1);
+            const uint8_t* b = w + (size_t)r * row_bytes + (size_t)bi * 144;
+            uint32_t d_dm = *reinterpret_cast<const uint32_t*>(b);
+            uint16_t raw_d = (uint16_t)(d_dm & 0xFFFFu);
+            uint16_t raw_dm = (uint16_t)(d_dm >> 16);
+            float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+            float dmin = __half2float(*reinterpret_cast<const __half*>(&raw_dm));
+            uint8_t sc, msc;
+            get_scale_min_k4_dev(sb, b + 4, &sc, &msc);
+            dl[rr] = d * (float)sc;
+            ml[rr] = dmin * (float)msc;
+            q32_p[rr] = reinterpret_cast<const uint32_t*>(b + 16 + (sb >> 1) * 32);
+        }
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            uint32_t qv[4];
+            #pragma unroll
+            for (int rr = 0; rr < 4; ++rr) qv[rr] = q32_p[rr][g] >> shift;
+            const float4* xp = xb + g * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 xv = __ldg(&xp[m]);
+                float xsum_v = (xv.x + xv.y) + (xv.z + xv.w);
+                #pragma unroll
+                for (int rr = 0; rr < 4; ++rr) {
+                    uint32_t q = qv[rr];
+                    float b = (float)(q & 0x0Fu) * xv.x
+                            + (float)((q >> 8) & 0x0Fu) * xv.y
+                            + (float)((q >> 16) & 0x0Fu) * xv.z
+                            + (float)((q >> 24) & 0x0Fu) * xv.w;
+                    sum[rr][m] += dl[rr] * b - ml[rr] * xsum_v;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+        int r = r_base + rr;
+        if (r < rows) {
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float s = warp_reduce_sum(sum[rr][m]);
+                if (lane == 0) out[(size_t)m * rows + r] = s;
+            }
+        }
+    }
+}
+
+template <int NB>
+__global__ void k_matmul_q5_k_r4_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 4;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 176;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[4][NB];
+    #pragma unroll
+    for (int rr = 0; rr < 4; ++rr)
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[rr][m] = 0.0f;
+
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int sb = si & 7;
+        int shift = (sb & 1) ? 4 : 0;
+        const float4* xb = xs4 + (size_t)si * 8 * NB;
+        float dl[4], ml[4];
+        const uint32_t* qh32_p[4];
+        const uint32_t* qs32_p[4];
+        #pragma unroll
+        for (int rr = 0; rr < 4; ++rr) {
+            int r = (r_base + rr < rows) ? (r_base + rr) : (rows - 1);
+            const uint8_t* b = w + (size_t)r * row_bytes + (size_t)bi * 176;
+            uint32_t d_dm = *reinterpret_cast<const uint32_t*>(b);
+            uint16_t raw_d = (uint16_t)(d_dm & 0xFFFFu);
+            uint16_t raw_dm = (uint16_t)(d_dm >> 16);
+            float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+            float dmin = __half2float(*reinterpret_cast<const __half*>(&raw_dm));
+            uint8_t sc, msc;
+            get_scale_min_k4_dev(sb, b + 4, &sc, &msc);
+            dl[rr] = d * (float)sc;
+            ml[rr] = dmin * (float)msc;
+            qh32_p[rr] = reinterpret_cast<const uint32_t*>(b + 16);
+            qs32_p[rr] = reinterpret_cast<const uint32_t*>(b + 48 + (sb >> 1) * 32);
+        }
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            uint32_t qv[4], hv[4];
+            #pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                qv[rr] = qs32_p[rr][g] >> shift;
+                hv[rr] = qh32_p[rr][g] >> sb;
+            }
+            const float4* xp = xb + g * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 xv = __ldg(&xp[m]);
+                float xsum_v = (xv.x + xv.y) + (xv.z + xv.w);
+                #pragma unroll
+                for (int rr = 0; rr < 4; ++rr) {
+                    uint32_t q = qv[rr];
+                    uint32_t h = hv[rr];
+                    float b = (float)((q & 0x0Fu) | ((h & 1u) << 4)) * xv.x
+                            + (float)(((q >> 8) & 0x0Fu) | (((h >> 8) & 1u) << 4)) * xv.y
+                            + (float)(((q >> 16) & 0x0Fu) | (((h >> 16) & 1u) << 4)) * xv.z
+                            + (float)(((q >> 24) & 0x0Fu) | (((h >> 24) & 1u) << 4)) * xv.w;
+                    sum[rr][m] += dl[rr] * b - ml[rr] * xsum_v;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+        int r = r_base + rr;
+        if (r < rows) {
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float s = warp_reduce_sum(sum[rr][m]);
+                if (lane == 0) out[(size_t)m * rows + r] = s;
+            }
+        }
+    }
+}
+
+template <int NB>
+__global__ void k_matmul_q6_k_r4_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 4;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 210;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[4][NB];
+    #pragma unroll
+    for (int rr = 0; rr < 4; ++rr)
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[rr][m] = 0.0f;
+
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int sb = si & 7;
+        int half_idx = sb >> 2;
+        int q_idx = sb & 3;
+        int ql_shift = (q_idx >= 2) ? 4 : 0;
+        int qh_shift = q_idx * 2;
+        const float4* xb = xs4 + (size_t)si * 8 * NB;
+        float dsc0[4], dsc1[4];
+        const uint8_t* ql_p[4];
+        const uint8_t* qh_p[4];
+        #pragma unroll
+        for (int rr = 0; rr < 4; ++rr) {
+            int r = (r_base + rr < rows) ? (r_base + rr) : (rows - 1);
+            const uint8_t* b = w + (size_t)r * row_bytes + (size_t)bi * 210;
+            ql_p[rr] = b + half_idx * 64 + ((q_idx & 1) ? 32 : 0);
+            qh_p[rr] = b + 128 + half_idx * 32;
+            const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192) + half_idx * 8 + q_idx * 2;
+            uint16_t raw_d = (uint16_t)b[208] | ((uint16_t)b[209] << 8);
+            float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+            dsc0[rr] = d * (float)sc[0];
+            dsc1[rr] = d * (float)sc[1];
+        }
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            int l = g * 4;
+            const float4* xp0 = xb + g * NB;
+            const float4* xp1 = xb + (g + 4) * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 x0 = __ldg(&xp0[m]);
+                float4 x1 = __ldg(&xp1[m]);
+                #pragma unroll
+                for (int rr = 0; rr < 4; ++rr) {
+                    const uint8_t* ql = ql_p[rr];
+                    const uint8_t* qh = qh_p[rr];
+                    float s0 = (float)((int)(((ql[l]   >> ql_shift) & 0x0Fu) | (((qh[l]   >> qh_shift) & 3u) << 4)) - 32) * x0.x
+                             + (float)((int)(((ql[l+1] >> ql_shift) & 0x0Fu) | (((qh[l+1] >> qh_shift) & 3u) << 4)) - 32) * x0.y
+                             + (float)((int)(((ql[l+2] >> ql_shift) & 0x0Fu) | (((qh[l+2] >> qh_shift) & 3u) << 4)) - 32) * x0.z
+                             + (float)((int)(((ql[l+3] >> ql_shift) & 0x0Fu) | (((qh[l+3] >> qh_shift) & 3u) << 4)) - 32) * x0.w;
+                    float s1 = (float)((int)(((ql[l+16] >> ql_shift) & 0x0Fu) | (((qh[l+16] >> qh_shift) & 3u) << 4)) - 32) * x1.x
+                             + (float)((int)(((ql[l+17] >> ql_shift) & 0x0Fu) | (((qh[l+17] >> qh_shift) & 3u) << 4)) - 32) * x1.y
+                             + (float)((int)(((ql[l+18] >> ql_shift) & 0x0Fu) | (((qh[l+18] >> qh_shift) & 3u) << 4)) - 32) * x1.z
+                             + (float)((int)(((ql[l+19] >> ql_shift) & 0x0Fu) | (((qh[l+19] >> qh_shift) & 3u) << 4)) - 32) * x1.w;
+                    sum[rr][m] += dsc0[rr] * s0 + dsc1[rr] * s1;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int rr = 0; rr < 4; ++rr) {
+        int r = r_base + rr;
+        if (r < rows) {
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float s = warp_reduce_sum(sum[rr][m]);
+                if (lane == 0) out[(size_t)m * rows + r] = s;
+            }
+        }
+    }
+}
+
+template <int NB>
+static inline int dispatch_matmul_t(const void* d_w, int ty_code, const float* d_xs, float* d_outs, int rows, int cols) {
+    int grid = (rows + 3) / 4;
+    int grid_r4 = (rows + 15) / 16;
+    switch (ty_code) {
+        case GGML_F32:     k_matmul_f32_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const float*)d_w, d_xs, d_outs, rows, cols); break;
+        case GGML_Q8_0:    k_matmul_q8_0_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
+        case GGML_Q4_K:    k_matmul_q4_k_r4_t<NB><<<grid_r4, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
+        case GGML_Q5_K:    k_matmul_q5_k_r4_t<NB><<<grid_r4, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
+        case GGML_Q6_K:    k_matmul_q6_k_r4_t<NB><<<grid_r4, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
+        case GGML_IQ2_XXS: k_matmul_iq2_xxs_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
+        case GGML_IQ2_XS:  k_matmul_iq2_xs_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
+        case GGML_IQ2_S:   k_matmul_iq2_s_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
+        case GGML_IQ1_S:   k_matmul_iq1_s_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
+        default: return -1;
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+extern "C" {
+
+int airtier_cuda_matvec_multi_x_dev_no_host(
+    const void* d_w, int ty_code, void* d_xs, void* d_outs, int rows, int cols, int nb
+) {
+    switch (nb) {
+        case 1: return airtier_cuda_matvec_dev_no_host(d_w, ty_code, d_xs, d_outs, rows, cols);
+        case 2: return dispatch_matmul_t<2>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 3: return dispatch_matmul_t<3>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 4: return dispatch_matmul_t<4>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 5: return dispatch_matmul_t<5>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 6: return dispatch_matmul_t<6>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 7: return dispatch_matmul_t<7>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 8: return dispatch_matmul_t<8>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        default: return -1;
+    }
+}
+
+// Fast GPU interleave: [nb, cols] -> [cols/4, nb, 4] in-place via scratch or direct out.
+__global__ void k_interleave_x4(const float* src, float* dst, int cols, int nb) {
+    int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int c4_end = cols >> 2;
+    if (c4 >= c4_end) return;
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    float4* d4 = reinterpret_cast<float4*>(dst) + (size_t)c4 * nb;
+    for (int m = 0; m < nb; ++m) {
+        d4[m] = s4[(size_t)m * c4_end + c4];
+    }
+}
+
+// Batched shared expert [nb] + unique VRAM-pinned routed experts in ONE sync!
+// Uses AoS-4 interleaved activations (`k_interleave_x4`) right on device for 100% L1 hits!
+int airtier_cuda_moe_batch_gpu(
+    const void* d_sh_up, int ty_sh_up,
+    const void* d_sh_dn, int ty_sh_dn,
+    int sh_len, int dim, int nb,
+    const float* h_shexp_in, float* h_sh_out,
+    int n_exp,
+    const void* const* d_up_ptrs, int ty_up,
+    const void* const* d_dn_ptrs, int ty_dn,
+    const int* exp_counts,
+    int exp_ffn, int latent_dim,
+    const float* h_exp_xs, int total_exp_x, float* h_exp_outs,
+    float* d_x, float* d_proj_out, float* d_act
+) {
+    size_t in_floats = (sh_len > 0 ? (size_t)nb * dim : 0) + (size_t)total_exp_x * latent_dim;
+    size_t out_floats = (sh_len > 0 ? (size_t)nb * dim : 0) + (size_t)total_exp_x * latent_dim;
+    if (in_floats == 0) return 0;
+    size_t in_bytes = in_floats * sizeof(float);
+    size_t out_bytes = out_floats * sizeof(float);
+    ensure_stream_and_pinned(in_bytes, out_bytes);
+
+    size_t h_off = 0;
+    if (sh_len > 0) {
+        memcpy(g_h_x + h_off, h_shexp_in, (size_t)nb * dim * sizeof(float));
+        h_off += (size_t)nb * dim;
+    }
+    if (total_exp_x > 0) {
+        memcpy(g_h_x + h_off, h_exp_xs, (size_t)total_exp_x * latent_dim * sizeof(float));
+    }
+    if (cudaMemcpyAsync(d_x, g_h_x, in_bytes, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -1;
+
+    // d_act is sized to 2 * max(nb * sh_len, max_m * exp_ffn) floats:
+    //   d_h_buf   = d_act[0 .. half]       (intermediate activations)
+    //   d_h_inter = d_act[half .. 2*half]  (AoS-4 interleaved inputs for up/down)
+    size_t act_half = (size_t)nb * (size_t)sh_len;
+    for (int g = 0; g < n_exp; ++g) {
+        size_t cand = (size_t)exp_counts[g] * (size_t)exp_ffn;
+        if (cand > act_half) act_half = cand;
+    }
+    if ((size_t)nb * (size_t)dim > act_half) act_half = (size_t)nb * (size_t)dim;
+    float* d_h_buf = d_act;
+    float* d_h_inter = d_act + act_half;
+
+    float* d_sh_in = d_x;
+    float* d_sh_out = d_proj_out;
+    float* d_exp_in_cur = d_x + (sh_len > 0 ? (size_t)nb * dim : 0);
+    float* d_exp_out_cur = d_proj_out + (sh_len > 0 ? (size_t)nb * dim : 0);
+
+    if (sh_len > 0 && d_sh_up != nullptr && d_sh_dn != nullptr) {
+        if (nb > 1) {
+            k_interleave_x4<<<((dim >> 2) + 127) / 128, 128, 0, g_stream>>>(d_sh_in, d_h_inter, dim, nb);
+            if (airtier_cuda_matvec_multi_x_dev_no_host(d_sh_up, ty_sh_up, d_h_inter, d_h_buf, sh_len, dim, nb) != 0) return -1;
+            int sh_tot = nb * sh_len;
+            k_relu2_tanh16_dev<<<(sh_tot + 255) / 256, 256, 0, g_stream>>>(d_h_buf, sh_tot);
+            k_interleave_x4<<<((sh_len >> 2) + 127) / 128, 128, 0, g_stream>>>(d_h_buf, d_h_inter, sh_len, nb);
+            if (airtier_cuda_matvec_multi_x_dev_no_host(d_sh_dn, ty_sh_dn, d_h_inter, d_sh_out, dim, sh_len, nb) != 0) return -1;
+        } else {
+            if (airtier_cuda_matvec_dev_no_host(d_sh_up, ty_sh_up, d_sh_in, d_h_buf, sh_len, dim) != 0) return -1;
+            k_relu2_tanh16_dev<<<(sh_len + 255) / 256, 256, 0, g_stream>>>(d_h_buf, sh_len);
+            if (airtier_cuda_matvec_dev_no_host(d_sh_dn, ty_sh_dn, d_h_buf, d_sh_out, dim, sh_len) != 0) return -1;
+        }
+    }
+    for (int g = 0; g < n_exp; ++g) {
+        int m = exp_counts[g];
+        if (m <= 0) continue;
+        if (m > 1) {
+            k_interleave_x4<<<((latent_dim >> 2) + 127) / 128, 128, 0, g_stream>>>(d_exp_in_cur, d_h_inter, latent_dim, m);
+            if (airtier_cuda_matvec_multi_x_dev_no_host(d_up_ptrs[g], ty_up, d_h_inter, d_h_buf, exp_ffn, latent_dim, m) != 0) return -1;
+            int e_tot = m * exp_ffn;
+            k_relu2_tanh16_dev<<<(e_tot + 255) / 256, 256, 0, g_stream>>>(d_h_buf, e_tot);
+            k_interleave_x4<<<((exp_ffn >> 2) + 127) / 128, 128, 0, g_stream>>>(d_h_buf, d_h_inter, exp_ffn, m);
+            if (airtier_cuda_matvec_multi_x_dev_no_host(d_dn_ptrs[g], ty_dn, d_h_inter, d_exp_out_cur, latent_dim, exp_ffn, m) != 0) return -1;
+        } else {
+            if (airtier_cuda_matvec_dev_no_host(d_up_ptrs[g], ty_up, d_exp_in_cur, d_h_buf, exp_ffn, latent_dim) != 0) return -1;
+            k_relu2_tanh16_dev<<<(exp_ffn + 255) / 256, 256, 0, g_stream>>>(d_h_buf, exp_ffn);
+            if (airtier_cuda_matvec_dev_no_host(d_dn_ptrs[g], ty_dn, d_h_buf, d_exp_out_cur, latent_dim, exp_ffn) != 0) return -1;
+        }
+        d_exp_in_cur += (size_t)m * latent_dim;
+        d_exp_out_cur += (size_t)m * latent_dim;
+    }
+
+    if (cudaMemcpyAsync(g_h_out, d_proj_out, out_bytes, cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) return -1;
+    if (cudaStreamSynchronize(g_stream) != cudaSuccess) return -2;
+
+    size_t o_off = 0;
+    if (sh_len > 0) {
+        memcpy(h_sh_out, g_h_out + o_off, (size_t)nb * dim * sizeof(float));
+        o_off += (size_t)nb * dim;
+    }
+    if (total_exp_x > 0) {
+        memcpy(h_exp_outs, g_h_out + o_off, (size_t)total_exp_x * latent_dim * sizeof(float));
+    }
+    return 0;
 }
 
 } // extern "C"

@@ -14,6 +14,10 @@ fn ggml_to_cuda_ty(ty: GgmlType) -> Option<i32> {
         GgmlType::Q5K => Some(3),
         GgmlType::Q6K => Some(4),
         GgmlType::Q2_0 => Some(5),
+        GgmlType::IQ2XXS => Some(6),
+        GgmlType::IQ2XS => Some(7),
+        GgmlType::IQ1S => Some(8),
+        GgmlType::IQ2S => Some(9),
         _ => None,
     }
 }
@@ -118,6 +122,35 @@ unsafe extern "C" {
         weight: *const f32, x: *const f32,
         conv_state: *mut f32, x_conv: *mut f32,
         conv_kernel: i32, d_ssm: i32,
+    ) -> i32;
+    fn airtier_cuda_moe_shared_and_experts(
+        d_sh_up: *const c_void, ty_sh_up: i32,
+        d_sh_dn: *const c_void, ty_sh_dn: i32,
+        sh_len: i32, dim: i32,
+        h_shexp_norm: *const f32, h_sh_out: *mut f32,
+        n_exp: i32,
+        d_up_ptrs: *const *const c_void, ty_up: i32,
+        d_dn_ptrs: *const *const c_void, ty_dn: i32,
+        exp_ffn: i32, latent_dim: i32,
+        h_latent_in: *const f32, h_gpu_eo: *mut f32,
+        d_x: *mut f32, d_proj_out: *mut f32, d_act: *mut f32,
+    ) -> i32;
+    fn airtier_cuda_matvec_multi_x_dev_no_host(
+        d_w: *const c_void, ty_code: i32, d_xs: *mut c_void, d_outs: *mut c_void,
+        rows: i32, cols: i32, nb: i32,
+    ) -> i32;
+    fn airtier_cuda_moe_batch_gpu(
+        d_sh_up: *const c_void, ty_sh_up: i32,
+        d_sh_dn: *const c_void, ty_sh_dn: i32,
+        sh_len: i32, dim: i32, nb: i32,
+        h_shexp_in: *const f32, h_sh_out: *mut f32,
+        n_exp: i32,
+        d_up_ptrs: *const *const c_void, ty_up: i32,
+        d_dn_ptrs: *const *const c_void, ty_dn: i32,
+        exp_counts: *const i32,
+        exp_ffn: i32, latent_dim: i32,
+        h_exp_xs: *const f32, total_exp_x: i32, h_exp_outs: *mut f32,
+        d_x: *mut f32, d_proj_out: *mut f32, d_act: *mut f32,
     ) -> i32;
 }
 
@@ -330,9 +363,20 @@ impl ComputeBackend for CudaBackend {
 
         let supported = matches!(
             weight_type,
-            GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+            GgmlType::F32
+                | GgmlType::Q8_0
+                | GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::IQ2XXS
+                | GgmlType::IQ2XS
+                | GgmlType::IQ1S
+                | GgmlType::IQ2S
         ) && (weight_type != GgmlType::Q8_0 || cols % 32 == 0)
-            && (!matches!(weight_type, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) || cols % 256 == 0);
+            && (!matches!(
+                weight_type,
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S
+            ) || cols % 256 == 0);
 
         if supported {
             if let Ok(_stream_guard) = GLOBAL_STREAM_LOCK.lock() {
@@ -340,6 +384,24 @@ impl ComputeBackend for CudaBackend {
                     if let Some(d_w) = cache.get_or_upload(weight) {
                         if let Some((d_x, d_out)) = cache.ensure_scratch(cols * 4, rows * 4) {
                             let rc = match weight_type {
+                                GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S => {
+                                    let Some(ty_code) = ggml_to_cuda_ty(weight_type) else {
+                                        return self.fallback.matvec(weight, weight_type, rows, cols, x, out);
+                                    };
+                                    let h2d = unsafe { airtier_cuda_h2d_async(d_x, x.as_ptr(), cols * 4) };
+                                    if h2d != 0 {
+                                        -1
+                                    } else {
+                                        let krc = unsafe {
+                                            airtier_cuda_matvec_dev_no_host(d_w, ty_code, d_x, d_out, rows as i32, cols as i32)
+                                        };
+                                        if krc != 0 {
+                                            -1
+                                        } else {
+                                            unsafe { airtier_cuda_d2h_sync(d_out, out.as_mut_ptr(), rows * 4) }
+                                        }
+                                    }
+                                }
                                 GgmlType::F32 => unsafe {
                                     airtier_cuda_matvec_f32_dev(
                                         d_w,
@@ -705,6 +767,69 @@ impl ComputeBackend for CudaBackend {
         }
     }
 
+    fn try_matvec_cached(
+        &self,
+        weight: &[u8],
+        weight_type: GgmlType,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_matvec_cached(self, weight, weight_type, rows, cols, x, out)
+    }
+
+    fn cache_weight_if_fits(&self, weight: &[u8]) -> bool {
+        CudaBackend::cache_weight_if_fits(self, weight)
+    }
+
+    fn remaining_vram_bytes(&self) -> usize {
+        CudaBackend::remaining_vram_bytes(self)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_moe_shared_and_experts(
+        &self,
+        shared: Option<(&[u8], GgmlType, &[u8], GgmlType, usize, &[f32], &mut [f32])>,
+        experts: &[(&[u8], &[u8])],
+        ty_up: GgmlType,
+        ty_dn: GgmlType,
+        exp_ffn: usize,
+        latent_dim: usize,
+        latent_in: &[f32],
+        gpu_eo_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_moe_shared_and_experts(
+            self, shared, experts, ty_up, ty_dn, exp_ffn, latent_dim, latent_in, gpu_eo_out,
+        )
+    }
+
+    fn matvec_batch_same_xs(
+        &self,
+        xs: &[&[f32]],
+        ops: &mut [(&[u8], GgmlType, usize, &mut [f32])],
+    ) -> Result<(), BackendError> {
+        CudaBackend::matvec_batch_same_xs(self, xs, ops)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_moe_batch_gpu(
+        &self,
+        shared: Option<(&[u8], GgmlType, &[u8], GgmlType, usize, usize, &[f32], &mut [f32])>,
+        experts: &[(&[u8], &[u8], usize)],
+        ty_up: GgmlType,
+        ty_dn: GgmlType,
+        exp_ffn: usize,
+        latent_dim: usize,
+        exp_xs: &[f32],
+        total_exp_x: usize,
+        exp_outs: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_moe_batch_gpu(
+            self, shared, experts, ty_up, ty_dn, exp_ffn, latent_dim, exp_xs, total_exp_x, exp_outs,
+        )
+    }
+
     fn fused_layer_forward_dev(
         &self,
         layer: usize,
@@ -734,6 +859,434 @@ impl CudaBackend {
 
     pub fn budget_bytes_for_log(&self) -> usize {
         self.cache.lock().map(|c| c.budget_bytes).unwrap_or(0)
+    }
+
+    /// Returns true if `weight` is already resident in VRAM (never uploads or evicts).
+    pub fn has_resident(&self, weight: &[u8]) -> bool {
+        if let Ok(cache) = self.cache.lock() {
+            return cache.weights.contains_key(&(weight.as_ptr() as usize));
+        }
+        false
+    }
+
+    /// Free VRAM budget remaining in bytes inside `self.cache`.
+    pub fn remaining_vram_bytes(&self) -> usize {
+        if let Ok(cache) = self.cache.lock() {
+            return cache.budget_bytes.saturating_sub(cache.used_bytes);
+        }
+        0
+    }
+
+    /// Execute shared expert + ALL VRAM-resident routed experts in a single H2D/D2H/sync batch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_moe_shared_and_experts(
+        &self,
+        shared: Option<(&[u8], GgmlType, &[u8], GgmlType, usize, &[f32], &mut [f32])>,
+        experts: &[(&[u8], &[u8])],
+        ty_up: GgmlType,
+        ty_dn: GgmlType,
+        exp_ffn: usize,
+        latent_dim: usize,
+        latent_in: &[f32],
+        gpu_eo_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        let valid_cols = |ty: GgmlType, cols: usize| -> bool {
+            !(ty == GgmlType::Q8_0 && cols % 32 != 0)
+                && !(matches!(
+                    ty,
+                    GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S
+                ) && cols % 256 != 0)
+        };
+        let n_exp = experts.len();
+        let (ty_up_c, ty_dn_c) = if n_exp > 0 {
+            if !valid_cols(ty_up, latent_dim) || !valid_cols(ty_dn, exp_ffn) {
+                return None;
+            }
+            (ggml_to_cuda_ty(ty_up)?, ggml_to_cuda_ty(ty_dn)?)
+        } else {
+            (0, 0)
+        };
+
+        let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
+        let mut cache = self.cache.lock().ok()?;
+
+        let (d_sh_up, ty_su, d_sh_dn, ty_sd, sh_len, dim, h_sh_in, h_sh_out) =
+            if let Some((su, sut, sd, sdt, sl, sin, sout)) = shared {
+                let d_dim = sin.len();
+                if !valid_cols(sut, d_dim) || !valid_cols(sdt, sl) {
+                    return None;
+                }
+                let sut_c = ggml_to_cuda_ty(sut)?;
+                let sdt_c = ggml_to_cuda_ty(sdt)?;
+                let p_su = cache.get_or_upload(su)?;
+                let p_sd = cache.get_or_upload(sd)?;
+                (p_su, sut_c, p_sd, sdt_c, sl, d_dim, sin.as_ptr(), sout.as_mut_ptr())
+            } else {
+                (std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0, 0, std::ptr::null(), std::ptr::null_mut())
+            };
+
+        let mut d_up_ptrs: Vec<*const c_void> = Vec::with_capacity(n_exp);
+        let mut d_dn_ptrs: Vec<*const c_void> = Vec::with_capacity(n_exp);
+        for &(u_s, d_s) in experts {
+            let (du, ulen) = cache.weights.get(&(u_s.as_ptr() as usize))?;
+            if *ulen != u_s.len() {
+                return None;
+            }
+            let (dd, dlen) = cache.weights.get(&(d_s.as_ptr() as usize))?;
+            if *dlen != d_s.len() {
+                return None;
+            }
+            d_up_ptrs.push(du.0);
+            d_dn_ptrs.push(dd.0);
+        }
+
+        let in_bytes = ((if sh_len > 0 { dim } else { 0 }) + (if n_exp > 0 { latent_dim } else { 0 })) * 4;
+        let out_bytes = ((if sh_len > 0 { dim } else { 0 }) + (if n_exp > 0 { n_exp * latent_dim } else { 0 })) * 4;
+        let act_bytes = sh_len.max(exp_ffn).max(1) * 4;
+        let (d_x, d_out) = cache.ensure_scratch(in_bytes, out_bytes)?;
+        let act_ok = cache.d_act.as_ref().is_some_and(|(_, cap)| *cap >= act_bytes);
+        if !act_ok {
+            if let Some((old, _)) = cache.d_act.take() {
+                unsafe { airtier_cuda_free(old.0) };
+            }
+            let ptr = unsafe { airtier_cuda_alloc(act_bytes) };
+            if ptr.is_null() {
+                return None;
+            }
+            cache.d_act = Some((DevPtr(ptr), act_bytes));
+        }
+        let d_act = cache.d_act.as_ref()?.0.0;
+
+        let rc = unsafe {
+            airtier_cuda_moe_shared_and_experts(
+                d_sh_up,
+                ty_su,
+                d_sh_dn,
+                ty_sd,
+                sh_len as i32,
+                dim as i32,
+                h_sh_in,
+                h_sh_out,
+                n_exp as i32,
+                d_up_ptrs.as_ptr(),
+                ty_up_c,
+                d_dn_ptrs.as_ptr(),
+                ty_dn_c,
+                exp_ffn as i32,
+                latent_dim as i32,
+                latent_in.as_ptr(),
+                gpu_eo_out.as_mut_ptr(),
+                d_x as *mut f32,
+                d_out as *mut f32,
+                d_act as *mut f32,
+            )
+        };
+        if rc == 0 {
+            Some(Ok(()))
+        } else {
+            Some(Err(BackendError::CudaUnavailable))
+        }
+    }
+
+    /// Batched multi-X projections sharing `xs` (`nb <= 8`): packs all `xs` in one H2D,
+    /// launches each op reading its weight matrix ONCE from VRAM, and copies all outputs in one D2H.
+    /// Each op's flat output slice has length `nb * rows` (`[b * rows + r]`).
+    pub fn matvec_batch_same_xs(
+        &self,
+        xs: &[&[f32]],
+        ops: &mut [(&[u8], GgmlType, usize, &mut [f32])],
+    ) -> Result<(), BackendError> {
+        let nb = xs.len();
+        if nb == 0 || ops.is_empty() {
+            return Ok(());
+        }
+        if nb == 1 {
+            return self.matvec_batch_same_x(xs[0], ops);
+        }
+        if nb > 8 {
+            let mut off = 0;
+            while off < nb {
+                let end = (off + 8).min(nb);
+                let chunk_nb = end - off;
+                let mut sub_outs: Vec<Vec<f32>> = ops.iter().map(|(_, _, r, _)| vec![0.0f32; chunk_nb * *r]).collect();
+                let mut sub_ops: Vec<(&[u8], GgmlType, usize, &mut [f32])> = ops
+                    .iter()
+                    .zip(sub_outs.iter_mut())
+                    .map(|((w, ty, r, _), o)| (*w, *ty, *r, o.as_mut_slice()))
+                    .collect();
+                self.matvec_batch_same_xs(&xs[off..end], &mut sub_ops)?;
+                for ((_, _, r, dst), src) in ops.iter_mut().zip(sub_outs.iter()) {
+                    dst[off * *r..end * *r].copy_from_slice(src);
+                }
+                off = end;
+            }
+            return Ok(());
+        }
+        let cols = xs[0].len();
+        let mut total_rows = 0usize;
+        let mut all_cuda = true;
+        for (weight, ty, rows, out) in ops.iter() {
+            if out.len() != nb * *rows {
+                return Err(BackendError::ShapeMismatch {
+                    expected: nb * *rows,
+                    got: out.len(),
+                });
+            }
+            let _ = crate::validated_row_bytes(*ty, *rows, cols, weight, xs[0], &out[..*rows])?;
+            let ok = ggml_to_cuda_ty(*ty).is_some()
+                && (*ty != GgmlType::Q8_0 || cols % 32 == 0)
+                && (!matches!(
+                    *ty,
+                    GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
+                ) || cols % 256 == 0);
+            if !ok {
+                all_cuda = false;
+            }
+            total_rows += *rows;
+        }
+        if all_cuda {
+            if let Ok(_stream_guard) = GLOBAL_STREAM_LOCK.lock() {
+                if let Ok(mut cache) = self.cache.lock() {
+                    let mut d_ws: Vec<(*mut c_void, i32, usize)> = Vec::with_capacity(ops.len());
+                    let mut ready = true;
+                    for (weight, ty, rows, _) in ops.iter() {
+                        let Some(ty_code) = ggml_to_cuda_ty(*ty) else {
+                            ready = false;
+                            break;
+                        };
+                        let Some(d_w) = cache.get_or_upload(weight) else {
+                            ready = false;
+                            break;
+                        };
+                        d_ws.push((d_w, ty_code, *rows));
+                    }
+                    if ready {
+                        let in_bytes = nb * cols * 4;
+                        let out_bytes = nb * total_rows * 4;
+                        if let Some((d_xs, d_outs)) = cache.ensure_scratch(in_bytes, out_bytes) {
+                            let mut xs_flat = vec![0.0f32; nb * cols];
+                            if cols % 4 == 0 {
+                                // AoS-4 interleave `[cols/4, nb, 4]` so all `nb` tokens share 1 cache line!
+                                let c4_end = cols / 4;
+                                for c4 in 0..c4_end {
+                                    let base = c4 * 4;
+                                    for m in 0..nb {
+                                        let dst = (c4 * nb + m) * 4;
+                                        xs_flat[dst..dst + 4].copy_from_slice(&xs[m][base..base + 4]);
+                                    }
+                                }
+                            } else {
+                                for m in 0..nb {
+                                    xs_flat[m * cols..(m + 1) * cols].copy_from_slice(xs[m]);
+                                }
+                            }
+                            if unsafe { airtier_cuda_h2d_async(d_xs, xs_flat.as_ptr(), in_bytes) } == 0 {
+                                let mut out_off_bytes = 0usize;
+                                let mut launch_ok = true;
+                                for &(d_w, ty_code, rows) in &d_ws {
+                                    let d_dst = unsafe { (d_outs as *mut u8).add(out_off_bytes) as *mut c_void };
+                                    if unsafe {
+                                        airtier_cuda_matvec_multi_x_dev_no_host(
+                                            d_w, ty_code, d_xs, d_dst, rows as i32, cols as i32, nb as i32,
+                                        )
+                                    } != 0
+                                    {
+                                        launch_ok = false;
+                                        break;
+                                    }
+                                    out_off_bytes += nb * rows * 4;
+                                }
+                                if launch_ok {
+                                    let mut packed = vec![0.0f32; nb * total_rows];
+                                    if unsafe { airtier_cuda_d2h_sync(d_outs, packed.as_mut_ptr(), out_bytes) } == 0 {
+                                        let mut cursor = 0usize;
+                                        for (_, _, rows, out) in ops.iter_mut() {
+                                            let seg = nb * *rows;
+                                            out.copy_from_slice(&packed[cursor..cursor + seg]);
+                                            cursor += seg;
+                                        }
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: use parallel `CpuBackend::matvec` (for unsupported types like `IQ2_M`)
+        // or weight-reusing `matvec_multi_x_serial` for IQ2_*/IQ1_S.
+        let cpu = CpuBackend::new();
+        for (weight, ty, rows, out) in ops.iter_mut() {
+            if matches!(*ty, GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S) {
+                let mut tmp_outs: Vec<Vec<f32>> = (0..nb).map(|_| vec![0.0f32; *rows]).collect();
+                let mut out_refs: Vec<&mut [f32]> = tmp_outs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                crate::matvec_multi_x_serial(weight, *ty, *rows, cols, xs, &mut out_refs)?;
+                for b in 0..nb {
+                    out[b * *rows..(b + 1) * *rows].copy_from_slice(&tmp_outs[b]);
+                }
+            } else {
+                for b in 0..nb {
+                    cpu.matvec(weight, *ty, *rows, cols, xs[b], &mut out[b * *rows..(b + 1) * *rows])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Batched shared expert `[nb]` + deduplicated VRAM-pinned routed experts in ONE sync!
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_moe_batch_gpu(
+        &self,
+        shared: Option<(&[u8], GgmlType, &[u8], GgmlType, usize, usize, &[f32], &mut [f32])>,
+        experts: &[(&[u8], &[u8], usize)],
+        ty_up: GgmlType,
+        ty_dn: GgmlType,
+        exp_ffn: usize,
+        latent_dim: usize,
+        exp_xs: &[f32],
+        total_exp_x: usize,
+        exp_outs: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        let valid_cols = |ty: GgmlType, cols: usize| -> bool {
+            !(ty == GgmlType::Q8_0 && cols % 32 != 0)
+                && !(matches!(
+                    ty,
+                    GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
+                ) && cols % 256 != 0)
+        };
+        let n_exp = experts.len();
+        let (ty_up_c, ty_dn_c) = if n_exp > 0 {
+            if !valid_cols(ty_up, latent_dim) || !valid_cols(ty_dn, exp_ffn) {
+                return None;
+            }
+            (ggml_to_cuda_ty(ty_up)?, ggml_to_cuda_ty(ty_dn)?)
+        } else {
+            (0, 0)
+        };
+        let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
+        let mut cache = self.cache.lock().ok()?;
+
+        let (d_sh_up, ty_su, d_sh_dn, ty_sd, sh_len, dim, nb, h_sh_in, h_sh_out) =
+            if let Some((su, sut, sd, sdt, sl, nb_v, sin, sout)) = shared {
+                let d_dim = sin.len() / nb_v.max(1);
+                if nb_v > 8 || !valid_cols(sut, d_dim) || !valid_cols(sdt, sl) {
+                    return None;
+                }
+                let sut_c = ggml_to_cuda_ty(sut)?;
+                let sdt_c = ggml_to_cuda_ty(sdt)?;
+                let p_su = cache.get_or_upload(su)?;
+                let p_sd = cache.get_or_upload(sd)?;
+                (p_su, sut_c, p_sd, sdt_c, sl, d_dim, nb_v, sin.as_ptr(), sout.as_mut_ptr())
+            } else {
+                (std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0, 0, 0, std::ptr::null(), std::ptr::null_mut())
+            };
+
+        let mut d_up_ptrs: Vec<*const c_void> = Vec::with_capacity(n_exp);
+        let mut d_dn_ptrs: Vec<*const c_void> = Vec::with_capacity(n_exp);
+        let mut counts: Vec<i32> = Vec::with_capacity(n_exp);
+        let mut max_m = 1usize;
+        for &(u_s, d_s, m) in experts {
+            if m > 8 {
+                return None;
+            }
+            max_m = max_m.max(m);
+            let (du, ulen) = cache.weights.get(&(u_s.as_ptr() as usize))?;
+            if *ulen != u_s.len() {
+                return None;
+            }
+            let (dd, dlen) = cache.weights.get(&(d_s.as_ptr() as usize))?;
+            if *dlen != d_s.len() {
+                return None;
+            }
+            d_up_ptrs.push(du.0);
+            d_dn_ptrs.push(dd.0);
+            counts.push(m as i32);
+        }
+
+        let in_bytes = ((if sh_len > 0 { nb * dim } else { 0 }) + total_exp_x * latent_dim) * 4;
+        let out_bytes = ((if sh_len > 0 { nb * dim } else { 0 }) + total_exp_x * latent_dim) * 4;
+        let act_bytes = (nb * sh_len).max(max_m * exp_ffn).max(nb * dim).max(1) * 2 * 4;
+        let (d_x, d_out) = cache.ensure_scratch(in_bytes, out_bytes)?;
+        let act_ok = cache.d_act.as_ref().is_some_and(|(_, cap)| *cap >= act_bytes);
+        if !act_ok {
+            if let Some((old, _)) = cache.d_act.take() {
+                unsafe { airtier_cuda_free(old.0) };
+            }
+            let ptr = unsafe { airtier_cuda_alloc(act_bytes) };
+            if ptr.is_null() {
+                return None;
+            }
+            cache.d_act = Some((DevPtr(ptr), act_bytes));
+        }
+        let d_act = cache.d_act.as_ref()?.0.0;
+
+        let rc = unsafe {
+            airtier_cuda_moe_batch_gpu(
+                d_sh_up, ty_su, d_sh_dn, ty_sd, sh_len as i32, dim as i32, nb as i32, h_sh_in, h_sh_out,
+                n_exp as i32, d_up_ptrs.as_ptr(), ty_up_c, d_dn_ptrs.as_ptr(), ty_dn_c, counts.as_ptr(),
+                exp_ffn as i32, latent_dim as i32, exp_xs.as_ptr(), total_exp_x as i32, exp_outs.as_mut_ptr(),
+                d_x as *mut f32, d_out as *mut f32, d_act as *mut f32,
+            )
+        };
+        if rc == 0 {
+            Some(Ok(()))
+        } else {
+            Some(Err(BackendError::CudaUnavailable))
+        }
+    }
+
+    /// Try to execute `matvec` on GPU ONLY if `weight` is already cached in VRAM (never stalls on upload).
+    pub fn try_matvec_cached(
+        &self,
+        weight: &[u8],
+        weight_type: GgmlType,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        let ty_code = ggml_to_cuda_ty(weight_type)?;
+        if (weight_type == GgmlType::Q8_0 && cols % 32 != 0)
+            || (matches!(
+                weight_type,
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S
+            ) && cols % 256 != 0)
+        {
+            return None;
+        }
+        let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
+        let mut cache = self.cache.lock().ok()?;
+        let (d_w, len) = cache.weights.get(&(weight.as_ptr() as usize))?;
+        if *len != weight.len() {
+            return None;
+        }
+        let d_w_ptr = d_w.0;
+        let (d_x, d_out) = cache.ensure_scratch(cols * 4, rows * 4)?;
+        if unsafe { airtier_cuda_h2d_async(d_x, x.as_ptr(), cols * 4) } != 0 {
+            return Some(Err(BackendError::CudaUnavailable));
+        }
+        if unsafe { airtier_cuda_matvec_dev_no_host(d_w_ptr, ty_code, d_x, d_out, rows as i32, cols as i32) } != 0 {
+            return Some(Err(BackendError::CudaUnavailable));
+        }
+        if unsafe { airtier_cuda_d2h_sync(d_out, out.as_mut_ptr(), rows * 4) } != 0 {
+            return Some(Err(BackendError::CudaUnavailable));
+        }
+        Some(Ok(()))
+    }
+
+    /// Upload `weight` into VRAM if budget permits (returns true if now resident).
+    pub fn cache_weight_if_fits(&self, weight: &[u8]) -> bool {
+        if let Ok(mut cache) = self.cache.lock() {
+            let key = weight.as_ptr() as usize;
+            if cache.weights.contains_key(&key) {
+                return true;
+            }
+            if cache.used_bytes + weight.len() <= cache.budget_bytes {
+                return cache.get_or_upload(weight).is_some();
+            }
+        }
+        false
     }
 
     pub fn free_vram_bytes() -> usize {

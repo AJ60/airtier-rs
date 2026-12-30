@@ -9,6 +9,7 @@ fn compile_cuda() {
     use std::process::Command;
 
     println!("cargo:rerun-if-changed=cuda/kernels.cu");
+    println!("cargo:rerun-if-changed=cuda/iq_tables.cuh");
     println!("cargo:rerun-if-changed=build.rs");
     // Re-run when the user overrides these so an env change is not silently ignored.
     println!("cargo:rerun-if-env-changed=AIRTIER_CUDA_ARCH");

@@ -261,6 +261,13 @@ pub struct LayerCache {
     pub has_moe_router: bool,
 }
 
+/// O(1) recurrent state snapshot used for exact speculative-decoding rollback.
+#[derive(Debug, Clone)]
+pub struct EngineSnapshot {
+    ssm_states: Vec<Vec<f32>>,
+    conv_states: Vec<Vec<f32>>,
+}
+
 /// Trait implemented by both `TransformerEngine` and `NemochonkEngine` so the CLI
 /// can drive generation generically regardless of architecture.
 pub trait ForwardEngine {
@@ -273,6 +280,43 @@ pub trait ForwardEngine {
     fn config(&self) -> &ModelConfig;
     fn kv_allocated_blocks(&self) -> usize {
         0
+    }
+    /// Save recurrent SSM/conv state before speculative draft verification.
+    fn snapshot_state(&self) -> Option<EngineSnapshot> {
+        None
+    }
+    /// Restore recurrent SSM/conv state after speculative draft rejection.
+    fn restore_state(&mut self, _snap: &EngineSnapshot) {}
+    /// Optional hot-expert VRAM cache hit stats `(hits, total, cached_pairs)`.
+    fn expert_vram_stats(&self) -> Option<(u64, u64, usize)> {
+        None
+    }
+    /// Restore recurrent state to step `step_idx` captured during the most recent
+    /// `forward_tokens_batch(..., save_states = true)` call (zero-alloc rollback!).
+    fn restore_batch_snap(&mut self, _step_idx: usize) -> bool {
+        false
+    }
+    /// Batched multi-token forward reading model weights ONCE per chunk (up to 8 tokens).
+    /// When `save_states` is true, returns `(logits_per_token, snap_after_each_token)` so
+    /// speculative verification can roll back on rejection with zero replay passes.
+    fn forward_tokens_batch(
+        &mut self,
+        block_table: &mut Vec<usize>,
+        token_ids: &[u32],
+        start_pos: usize,
+        save_states: bool,
+    ) -> Result<(Vec<Vec<f32>>, Vec<EngineSnapshot>), EngineError> {
+        let mut out_logits = Vec::with_capacity(token_ids.len());
+        let mut snaps = if save_states { Vec::with_capacity(token_ids.len()) } else { Vec::new() };
+        for (i, &tok) in token_ids.iter().enumerate() {
+            out_logits.push(self.forward_token(block_table, tok, start_pos + i)?);
+            if save_states {
+                if let Some(s) = self.snapshot_state() {
+                    snaps.push(s);
+                }
+            }
+        }
+        Ok((out_logits, snaps))
     }
 }
 
@@ -307,6 +351,48 @@ impl<'a, B: ComputeBackend> ForwardEngine for NemochonkEngine<'a, B> {
     }
     fn kv_allocated_blocks(&self) -> usize {
         self.kv_cache.allocated_blocks()
+    }
+    fn snapshot_state(&self) -> Option<EngineSnapshot> {
+        Some(EngineSnapshot {
+            ssm_states: self.ssm_states.clone(),
+            conv_states: self.conv_states.clone(),
+        })
+    }
+    fn restore_state(&mut self, snap: &EngineSnapshot) {
+        for (dst, src) in self.ssm_states.iter_mut().zip(snap.ssm_states.iter()) {
+            dst.copy_from_slice(src);
+        }
+        for (dst, src) in self.conv_states.iter_mut().zip(snap.conv_states.iter()) {
+            dst.copy_from_slice(src);
+        }
+    }
+    fn expert_vram_stats(&self) -> Option<(u64, u64, usize)> {
+        Some((self.exp_vram_hits, self.exp_vram_total, self.exp_vram_pinned))
+    }
+    fn restore_batch_snap(&mut self, step_idx: usize) -> bool {
+        if let Some(snap) = self.batch_snaps.get(step_idx) {
+            for (dst, src) in self.ssm_states.iter_mut().zip(snap.ssm_states.iter()) {
+                if dst.len() == src.len() {
+                    dst.copy_from_slice(src);
+                }
+            }
+            for (dst, src) in self.conv_states.iter_mut().zip(snap.conv_states.iter()) {
+                if dst.len() == src.len() {
+                    dst.copy_from_slice(src);
+                }
+            }
+            return true;
+        }
+        false
+    }
+    fn forward_tokens_batch(
+        &mut self,
+        block_table: &mut Vec<usize>,
+        token_ids: &[u32],
+        start_pos: usize,
+        save_states: bool,
+    ) -> Result<(Vec<Vec<f32>>, Vec<EngineSnapshot>), EngineError> {
+        NemochonkEngine::forward_tokens_batch(self, block_table, token_ids, start_pos, save_states)
     }
 }
 
@@ -835,6 +921,17 @@ pub struct NemochonkEngine<'a, B: ComputeBackend> {
     hc_head_read: Vec<f32>,
     output_norm_f32: Vec<f32>,
     gdp_norm_eps: f32,
+    /// Per-layer routed-expert hit counts for pinning hottest experts into spare VRAM.
+    expert_hits: Vec<Vec<u32>>,
+    /// Per-layer bitmap of routed experts currently pinned in VRAM (both up & down slices).
+    expert_pinned: Vec<Vec<bool>>,
+    exp_vram_hits: u64,
+    exp_vram_total: u64,
+    exp_vram_pinned: usize,
+    /// Enable pinning once the trunk & `output.weight` have finished uploading at pos == 0.
+    trunk_warmed: bool,
+    /// Reusable pre-allocated per-token snapshot buffers for zero-alloc speculative rollback.
+    batch_snaps: Vec<EngineSnapshot>,
 }
 
 impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
@@ -957,6 +1054,8 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         }
         let hc_head_read = tensor_f32_or_uniform(gguf, "hc_head_read.weight", n_hc);
         let output_norm_f32 = norm_or_ones("output_norm.weight", dim);
+        let expert_hits = vec![vec![0u32; n_exp]; nemo_cfg.n_layers];
+        let expert_pinned = vec![vec![false; n_exp]; nemo_cfg.n_layers];
 
         Ok(Self {
             gguf,
@@ -971,6 +1070,13 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             hc_head_read,
             output_norm_f32,
             gdp_norm_eps,
+            expert_hits,
+            expert_pinned,
+            exp_vram_hits: 0,
+            exp_vram_total: 0,
+            exp_vram_pinned: 0,
+            trunk_warmed: false,
+            batch_snaps: Vec::new(),
         })
     }
 
@@ -1085,11 +1191,12 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 }
                 NemochonkLayerKind::Mamba2Moe | NemochonkLayerKind::SparseMlaMoe => {
                     let t0 = if prof { Some(std::time::Instant::now()) } else { None };
-                    self.latent_moe_forward(layer, lf, &moe_norm_pre, &x_norm, &mut sub_out)?;
+                    self.latent_moe_forward(layer, &moe_norm_pre, &x_norm, &mut sub_out)?;
                     if let Some(t) = t0 { ms_moe += t.elapsed().as_secs_f64() * 1000.0; }
                 }
             }
 
+            let lf = &self.layer_f32[layer];
             hc_mix_and_write(&mut hc_streams, &lf.hc_ffn_mix, &lf.hc_ffn_write, &sub_out);
 
             if debug_nemo() && (layer <= 3 || layer == n_layers - 1) {
@@ -1113,6 +1220,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         };
         let mut logits = vec![0.0f32; vocab_size];
         self.backend_proj(lm_head_name, vocab_size, dim, &x_norm, &mut logits)?;
+        self.trunk_warmed = true;
         if let Some(t) = t_lm {
             let ms_lm = t.elapsed().as_secs_f64() * 1000.0;
             let ms_tot = t_total.elapsed().as_secs_f64() * 1000.0;
@@ -1123,10 +1231,504 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         Ok(logits)
     }
 
-    fn latent_moe_forward(
-        &self,
+    /// Batched multi-token forward for NemoChonk: reads every trunk, LM head, shared-expert,
+    /// and unique active routed-expert weight matrix ONCE across up to 8 tokens!
+    pub fn forward_tokens_batch(
+        &mut self,
+        block_table: &mut Vec<usize>,
+        token_ids: &[u32],
+        start_pos: usize,
+        save_states: bool,
+    ) -> Result<(Vec<Vec<f32>>, Vec<EngineSnapshot>), EngineError> {
+        if token_ids.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if token_ids.len() == 1 {
+            let l = self.forward_token(block_table, token_ids[0], start_pos)?;
+            let snaps = if save_states {
+                vec![EngineSnapshot {
+                    ssm_states: self.ssm_states.clone(),
+                    conv_states: self.conv_states.clone(),
+                }]
+            } else {
+                Vec::new()
+            };
+            return Ok((vec![l], snaps));
+        }
+        if token_ids.len() > 8 {
+            let mut all_logits = Vec::with_capacity(token_ids.len());
+            let mut all_snaps = if save_states { Vec::with_capacity(token_ids.len()) } else { Vec::new() };
+            let mut off = 0;
+            while off < token_ids.len() {
+                let end = (off + 8).min(token_ids.len());
+                let (l, s) = self.forward_tokens_batch(block_table, &token_ids[off..end], start_pos + off, save_states)?;
+                all_logits.extend(l);
+                all_snaps.extend(s);
+                off = end;
+            }
+            return Ok((all_logits, all_snaps));
+        }
+
+        let nb = token_ids.len();
+        let dim = self.config.dim;
+        let rms_norm_eps = self.config.rms_norm_eps;
+        let gdp_norm_eps = self.gdp_norm_eps;
+        let vocab_size = self.config.vocab_size;
+        let n_hc = self.nemo_cfg.hyper_connection_count.max(1);
+        let n_layers = self.nemo_cfg.n_layers;
+        let layer_kinds = self.nemo_cfg.layer_kinds.clone();
+
+        let mut hc_streams: Vec<Vec<Vec<f32>>> = Vec::with_capacity(nb);
+        for &tok in token_ids {
+            let mut emb = vec![0.0f32; dim];
+            self.load_embedding(tok, &mut emb)?;
+            hc_streams.push(vec![emb; n_hc]);
+        }
+
+        if save_states {
+            while self.batch_snaps.len() < nb {
+                self.batch_snaps.push(EngineSnapshot {
+                    ssm_states: self.ssm_states.iter().map(|v| vec![0.0f32; v.len()]).collect(),
+                    conv_states: self.conv_states.iter().map(|v| vec![0.0f32; v.len()]).collect(),
+                });
+            }
+        }
+
+        let mut x = vec![0.0f32; dim];
+        let mut x_norms: Vec<Vec<f32>> = (0..nb).map(|_| vec![0.0f32; dim]).collect();
+        let mut moe_norms: Vec<Vec<f32>> = (0..nb).map(|_| vec![0.0f32; dim]).collect();
+        let mut sub_outs: Vec<Vec<f32>> = (0..nb).map(|_| vec![0.0f32; dim]).collect();
+
+        let prof = profile_nemo();
+        let t_tot = std::time::Instant::now();
+        let (mut ms_gdp, mut ms_mqa, mut ms_dn, mut ms_moe) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+
+        for layer in 0..n_layers {
+            let lf = &self.layer_f32[layer];
+            let is_moe = matches!(
+                layer_kinds[layer],
+                NemochonkLayerKind::Mamba2Moe | NemochonkLayerKind::SparseMlaMoe
+            );
+            for b in 0..nb {
+                if is_moe {
+                    let mr = lf.hc_moe_read.as_deref().unwrap_or(&lf.hc_attn_read);
+                    hc_read_streams(&hc_streams[b], mr, &mut x);
+                    self.backend.rmsnorm(&x, &lf.pre_exp_norm, rms_norm_eps, &mut moe_norms[b])?;
+                }
+                hc_read_streams(&hc_streams[b], &lf.hc_attn_read, &mut x);
+                self.backend.rmsnorm(&x, &lf.attn_norm, rms_norm_eps, &mut x_norms[b])?;
+            }
+
+            match layer_kinds[layer] {
+                NemochonkLayerKind::Mamba2Dense | NemochonkLayerKind::Mamba2Moe => {
+                    let t0 = if prof { Some(std::time::Instant::now()) } else { None };
+                    let ssm_state = &mut self.ssm_states[layer];
+                    let conv_state = &mut self.conv_states[layer];
+                    gdp_ssm_forward_batch(
+                        &self.backend,
+                        self.gguf,
+                        &self.nemo_cfg,
+                        layer,
+                        &x_norms,
+                        &mut sub_outs,
+                        ssm_state,
+                        conv_state,
+                        lf,
+                        gdp_norm_eps,
+                        if save_states { Some(&mut self.batch_snaps[..nb]) } else { None },
+                    )?;
+                    if let Some(t) = t0 { ms_gdp += t.elapsed().as_secs_f64() * 1000.0; }
+                }
+                NemochonkLayerKind::SparseMlaDense | NemochonkLayerKind::SparseMlaMoe => {
+                    let t0 = if prof { Some(std::time::Instant::now()) } else { None };
+                    let kv_layer = self.attn_layer_map[layer].unwrap_or(0);
+                    nemo_mqa_attention_batch(
+                        &self.backend,
+                        self.gguf,
+                        &self.config,
+                        &mut self.kv_cache,
+                        layer,
+                        kv_layer,
+                        block_table,
+                        start_pos,
+                        &x_norms,
+                        &mut sub_outs,
+                    )?;
+                    if let Some(t) = t0 { ms_mqa += t.elapsed().as_secs_f64() * 1000.0; }
+                }
+            }
+
+            for b in 0..nb {
+                hc_mix_and_write(&mut hc_streams[b], &lf.hc_attn_mix, &lf.hc_attn_write, &sub_outs[b]);
+                hc_read_streams(&hc_streams[b], &lf.hc_ffn_read, &mut x);
+                self.backend.rmsnorm(&x, &lf.ffn_norm, rms_norm_eps, &mut x_norms[b])?;
+            }
+
+            match layer_kinds[layer] {
+                NemochonkLayerKind::Mamba2Dense | NemochonkLayerKind::SparseMlaDense => {
+                    let t0 = if prof { Some(std::time::Instant::now()) } else { None };
+                    let up_name = format!("blk.{layer}.ffn_up.weight");
+                    let dn_name = format!("blk.{layer}.ffn_down.weight");
+                    if let Some(up_info) = self.gguf.tensors.get(&up_name) {
+                        let ffn_len = up_info.dims[1] as usize;
+                        let up_b = self.gguf.tensor_bytes(&up_name).ok_or_else(|| EngineError::MissingTensor(up_name.clone()))?;
+                        let dn_i = self.gguf.tensors.get(&dn_name).ok_or_else(|| EngineError::MissingTensor(dn_name.clone()))?;
+                        let dn_b = self.gguf.tensor_bytes(&dn_name).ok_or_else(|| EngineError::MissingTensor(dn_name.clone()))?;
+                        let mut h_flat = vec![0.0f32; nb * ffn_len];
+                        {
+                            let xs: Vec<&[f32]> = x_norms.iter().map(|v| v.as_slice()).collect();
+                            let mut ops = [(up_b, up_info.ggml_type, ffn_len, h_flat.as_mut_slice())];
+                            self.backend.matvec_batch_same_xs(&xs, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
+                        }
+                        relu2_inplace(&mut h_flat);
+                        let mut out_flat = vec![0.0f32; nb * dim];
+                        {
+                            let hs: Vec<&[f32]> = h_flat.chunks_exact(ffn_len).collect();
+                            let mut ops = [(dn_b, dn_i.ggml_type, dim, out_flat.as_mut_slice())];
+                            self.backend.matvec_batch_same_xs(&hs, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
+                        }
+                        for b in 0..nb {
+                            sub_outs[b].copy_from_slice(&out_flat[b * dim..(b + 1) * dim]);
+                        }
+                    } else {
+                        continue;
+                    }
+                    if let Some(t) = t0 { ms_dn += t.elapsed().as_secs_f64() * 1000.0; }
+                }
+                NemochonkLayerKind::Mamba2Moe | NemochonkLayerKind::SparseMlaMoe => {
+                    let t0 = if prof { Some(std::time::Instant::now()) } else { None };
+                    self.latent_moe_forward_batch(layer, &moe_norms, &x_norms, &mut sub_outs)?;
+                    if let Some(t) = t0 { ms_moe += t.elapsed().as_secs_f64() * 1000.0; }
+                }
+            }
+
+            let lf = &self.layer_f32[layer];
+            for b in 0..nb {
+                hc_mix_and_write(&mut hc_streams[b], &lf.hc_ffn_mix, &lf.hc_ffn_write, &sub_outs[b]);
+            }
+        }
+
+        for b in 0..nb {
+            hc_read_streams(&hc_streams[b], &self.hc_head_read, &mut x);
+            self.backend.rmsnorm(&x, &self.output_norm_f32, rms_norm_eps, &mut x_norms[b])?;
+        }
+        let lm_head_name = if self.gguf.tensors.contains_key("output.weight") {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let lm_i = self.gguf.tensors.get(lm_head_name).ok_or_else(|| EngineError::MissingTensor(lm_head_name.to_string()))?;
+        let lm_b = self.gguf.tensor_bytes(lm_head_name).ok_or_else(|| EngineError::MissingTensor(lm_head_name.to_string()))?;
+        let t_lm = if prof { Some(std::time::Instant::now()) } else { None };
+        let mut logits_flat = vec![0.0f32; nb * vocab_size];
+        {
+            let xs: Vec<&[f32]> = x_norms.iter().map(|v| v.as_slice()).collect();
+            let mut ops = [(lm_b, lm_i.ggml_type, vocab_size, logits_flat.as_mut_slice())];
+            self.backend.matvec_batch_same_xs(&xs, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
+        self.trunk_warmed = true;
+        if let Some(t) = t_lm {
+            eprintln!(
+                "[nemo-batch nb={nb} pos={start_pos} snap={save_states}] total={:.1}ms ({:.1}ms/tok) | gdp={ms_gdp:.1} mqa={ms_mqa:.1} dense={ms_dn:.1} moe={ms_moe:.1} lm_head={:.1}",
+                t_tot.elapsed().as_secs_f64() * 1000.0,
+                t_tot.elapsed().as_secs_f64() * 1000.0 / nb as f64,
+                t.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        let out_logits: Vec<Vec<f32>> = logits_flat
+            .chunks_exact(vocab_size)
+            .map(|c| c.to_vec())
+            .collect();
+        Ok((out_logits, Vec::new()))
+    }
+
+    fn latent_moe_forward_batch(
+        &mut self,
         layer: usize,
-        lf: &NemoLayerF32,
+        moe_norms: &[Vec<f32>],
+        shexp_norms: &[Vec<f32>],
+        outs: &mut [Vec<f32>],
+    ) -> Result<(), EngineError> {
+        use rayon::prelude::*;
+
+        let nb = moe_norms.len();
+        let dim = self.config.dim;
+        let n_exp = self.nemo_cfg.expert_count.max(1);
+        let top_k = self.nemo_cfg.expert_used_count.min(n_exp).max(1);
+        let latent_dim = self.nemo_cfg.moe_latent_size.max(1);
+        let rms_eps = self.config.rms_norm_eps;
+        let w_scale = self.nemo_cfg.expert_weights_scale;
+
+        let gate_name = format!("blk.{layer}.ffn_gate_inp.weight");
+        let lat_dn_name = format!("blk.{layer}.ffn_latent_down.weight");
+        let lat_up_name = format!("blk.{layer}.ffn_latent_up.weight");
+        let mut router_flat = vec![0.0f32; nb * n_exp];
+        let mut latent_in_flat = vec![0.0f32; nb * latent_dim];
+        {
+            let gi = self.gguf.tensors.get(&gate_name).ok_or_else(|| EngineError::MissingTensor(gate_name.clone()))?;
+            let gb = self.gguf.tensor_bytes(&gate_name).ok_or_else(|| EngineError::MissingTensor(gate_name.clone()))?;
+            let li = self.gguf.tensors.get(&lat_dn_name).ok_or_else(|| EngineError::MissingTensor(lat_dn_name.clone()))?;
+            let lb = self.gguf.tensor_bytes(&lat_dn_name).ok_or_else(|| EngineError::MissingTensor(lat_dn_name.clone()))?;
+            let xs: Vec<&[f32]> = moe_norms.iter().map(|v| v.as_slice()).collect();
+            let mut ops: [(&[u8], GgmlType, usize, &mut [f32]); 2] = [
+                (gb, gi.ggml_type, n_exp, &mut router_flat),
+                (lb, li.ggml_type, latent_dim, &mut latent_in_flat),
+            ];
+            self.backend.matvec_batch_same_xs(&xs, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
+
+        let bias = &self.layer_f32[layer].exp_probs_b;
+        let routed_norm_w = self.layer_f32[layer].routed_norm.clone();
+        let mut weights_all: Vec<Vec<(usize, f32)>> = Vec::with_capacity(nb);
+        // Group unique active expert IDs across ALL `nb` tokens so each expert is read ONCE!
+        let mut eid_to_uses: std::collections::HashMap<usize, Vec<(usize, usize)>> = std::collections::HashMap::new();
+        for b in 0..nb {
+            let raw = &router_flat[b * n_exp..(b + 1) * n_exp];
+            let probs: Vec<f32> = raw.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+            let mut scored: Vec<(usize, f32)> = probs
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| (i, p + bias.get(i).copied().unwrap_or(0.0)))
+                .collect();
+            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            scored.truncate(top_k);
+            let mut wv: Vec<(usize, f32)> = scored.into_iter().map(|(idx, _)| (idx, probs[idx])).collect();
+            let w_sum: f32 = wv.iter().map(|&(_, w)| w).sum::<f32>().max(1e-6);
+            for (slot, (eid, w)) in wv.iter_mut().enumerate() {
+                *w = (*w / w_sum) * w_scale;
+                eid_to_uses.entry(*eid).or_default().push((b, slot));
+            }
+            weights_all.push(wv);
+        }
+
+        let up_name = format!("blk.{layer}.ffn_up_exps.weight");
+        let dn_name = format!("blk.{layer}.ffn_down_exps.weight");
+        let sh_up_name = format!("blk.{layer}.ffn_up_shexp.weight");
+        let sh_dn_name = format!("blk.{layer}.ffn_down_shexp.weight");
+        let sh_len = self.gguf.tensors.get(&sh_up_name).map(|t| t.dims[1] as usize).unwrap_or(0);
+        let (Some(ui), Some(di), Some(ub), Some(db)) = (
+            self.gguf.tensors.get(&up_name),
+            self.gguf.tensors.get(&dn_name),
+            self.gguf.tensor_bytes(&up_name),
+            self.gguf.tensor_bytes(&dn_name),
+        ) else {
+            return Ok(());
+        };
+        let exp_ffn = ui.dims[1] as usize;
+        let us = ub.len() / n_exp;
+        let ds = db.len() / n_exp;
+        let cuda_exp_ok = matches!(
+            ui.ggml_type,
+            GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+                | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
+        ) && matches!(
+            di.ggml_type,
+            GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+                | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
+        );
+
+        let mut gpu_items: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        let mut cpu_items: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        for (eid, uses) in eid_to_uses {
+            let n_uses = uses.len() as u64;
+            self.exp_vram_total += n_uses;
+            self.expert_hits[layer][eid] = self.expert_hits[layer][eid].saturating_add(n_uses as u32);
+            if self.expert_pinned[layer][eid] {
+                self.exp_vram_hits += n_uses;
+                gpu_items.push((eid, uses));
+            } else if self.trunk_warmed
+                && cuda_exp_ok
+                && self.expert_hits[layer][eid] >= 2
+                && self.backend.remaining_vram_bytes() >= us + ds
+                && self.backend.cache_weight_if_fits(&ub[eid * us..(eid + 1) * us])
+                && self.backend.cache_weight_if_fits(&db[eid * ds..(eid + 1) * ds])
+            {
+                self.expert_pinned[layer][eid] = true;
+                self.exp_vram_pinned += 1;
+                self.exp_vram_hits += n_uses;
+                gpu_items.push((eid, uses));
+            } else {
+                cpu_items.push((eid, uses));
+            }
+        }
+
+        let mut expert_buf = vec![0.0f32; nb * top_k * latent_dim];
+        let mut sh_in_flat = Vec::with_capacity(nb * dim);
+        for v in shexp_norms {
+            sh_in_flat.extend_from_slice(v);
+        }
+        let mut sh_out_flat = vec![0.0f32; nb * dim];
+
+        // Pack inputs for GPU-resident unique experts.
+        let mut gpu_exp_xs: Vec<f32> = Vec::new();
+        let mut gpu_meta: Vec<(&[u8], &[u8], usize)> = Vec::with_capacity(gpu_items.len());
+        let mut gpu_total_x = 0usize;
+        for (eid, uses) in &gpu_items {
+            for &(b, _slot) in uses {
+                gpu_exp_xs.extend_from_slice(&latent_in_flat[b * latent_dim..(b + 1) * latent_dim]);
+            }
+            gpu_meta.push((&ub[eid * us..(eid + 1) * us], &db[eid * ds..(eid + 1) * ds], uses.len()));
+            gpu_total_x += uses.len();
+        }
+        let mut gpu_exp_outs = vec![0.0f32; gpu_total_x * latent_dim];
+
+        // Overlap parallel CPU unique experts (each weight row read ONCE!) with batched GPU call!
+        let backend_ref = &self.backend;
+        let lat_in_ref = &latent_in_flat;
+        let sh_in_ref = &sh_in_flat;
+        let cpu_res: Vec<Vec<f32>> = std::thread::scope(|scope| {
+            let h_cpu = scope.spawn(|| {
+                cpu_items
+                    .par_iter()
+                    .map(|(eid, uses)| {
+                        let m = uses.len();
+                        let u_s = &ub[eid * us..(eid + 1) * us];
+                        let d_s = &db[eid * ds..(eid + 1) * ds];
+                        let xs: Vec<&[f32]> = uses
+                            .iter()
+                            .map(|&(b, _)| &lat_in_ref[b * latent_dim..(b + 1) * latent_dim])
+                            .collect();
+                        let mut hs: Vec<Vec<f32>> = (0..m).map(|_| vec![0.0f32; exp_ffn]).collect();
+                        {
+                            let mut h_refs: Vec<&mut [f32]> = hs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                            let _ = airtier_backend::matvec_multi_x_serial(u_s, ui.ggml_type, exp_ffn, latent_dim, &xs, &mut h_refs);
+                        }
+                        for h in &mut hs {
+                            relu2_inplace(h);
+                        }
+                        let h_xs: Vec<&[f32]> = hs.iter().map(|v| v.as_slice()).collect();
+                        let mut eo_vecs: Vec<Vec<f32>> = (0..m).map(|_| vec![0.0f32; latent_dim]).collect();
+                        {
+                            let mut o_refs: Vec<&mut [f32]> = eo_vecs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                            let _ = airtier_backend::matvec_multi_x_serial(d_s, di.ggml_type, latent_dim, exp_ffn, &h_xs, &mut o_refs);
+                        }
+                        let mut flat = Vec::with_capacity(m * latent_dim);
+                        for v in eo_vecs {
+                            flat.extend_from_slice(&v);
+                        }
+                        flat
+                    })
+                    .collect()
+            });
+
+            let shared_opt = if sh_len > 0 {
+                if let (Some(sh_ui), Some(sh_ub), Some(sh_di), Some(sh_db)) = (
+                    self.gguf.tensors.get(&sh_up_name),
+                    self.gguf.tensor_bytes(&sh_up_name),
+                    self.gguf.tensors.get(&sh_dn_name),
+                    self.gguf.tensor_bytes(&sh_dn_name),
+                ) {
+                    Some((sh_ub, sh_ui.ggml_type, sh_db, sh_di.ggml_type, sh_len, nb, sh_in_ref.as_slice(), sh_out_flat.as_mut_slice()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let fused_ok = matches!(
+                backend_ref.try_moe_batch_gpu(
+                    shared_opt,
+                    &gpu_meta,
+                    ui.ggml_type,
+                    di.ggml_type,
+                    exp_ffn,
+                    latent_dim,
+                    &gpu_exp_xs,
+                    gpu_total_x,
+                    &mut gpu_exp_outs,
+                ),
+                Some(Ok(()))
+            );
+            if !fused_ok {
+                if sh_len > 0 {
+                    if let (Some(sh_ui), Some(sh_ub), Some(sh_di), Some(sh_db)) = (
+                        self.gguf.tensors.get(&sh_up_name),
+                        self.gguf.tensor_bytes(&sh_up_name),
+                        self.gguf.tensors.get(&sh_dn_name),
+                        self.gguf.tensor_bytes(&sh_dn_name),
+                    ) {
+                        let xs: Vec<&[f32]> = sh_in_ref.chunks_exact(dim).collect();
+                        let mut h_flat = vec![0.0f32; nb * sh_len];
+                        let mut ops = [(sh_ub, sh_ui.ggml_type, sh_len, h_flat.as_mut_slice())];
+                        let _ = backend_ref.matvec_batch_same_xs(&xs, &mut ops);
+                        relu2_inplace(&mut h_flat);
+                        let hs: Vec<&[f32]> = h_flat.chunks_exact(sh_len).collect();
+                        let mut ops2 = [(sh_db, sh_di.ggml_type, dim, sh_out_flat.as_mut_slice())];
+                        let _ = backend_ref.matvec_batch_same_xs(&hs, &mut ops2);
+                    }
+                }
+                let mut g_off = 0usize;
+                for (eid, uses) in &gpu_items {
+                    let m = uses.len();
+                    let u_s = &ub[eid * us..(eid + 1) * us];
+                    let d_s = &db[eid * ds..(eid + 1) * ds];
+                    let xs: Vec<&[f32]> = uses.iter().map(|&(b, _)| &lat_in_ref[b * latent_dim..(b + 1) * latent_dim]).collect();
+                    let mut hs: Vec<Vec<f32>> = (0..m).map(|_| vec![0.0f32; exp_ffn]).collect();
+                    {
+                        let mut h_refs: Vec<&mut [f32]> = hs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                        let _ = airtier_backend::matvec_multi_x_serial(u_s, ui.ggml_type, exp_ffn, latent_dim, &xs, &mut h_refs);
+                    }
+                    for h in &mut hs { relu2_inplace(h); }
+                    let h_xs: Vec<&[f32]> = hs.iter().map(|v| v.as_slice()).collect();
+                    let mut eo_vecs: Vec<Vec<f32>> = (0..m).map(|_| vec![0.0f32; latent_dim]).collect();
+                    {
+                        let mut o_refs: Vec<&mut [f32]> = eo_vecs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                        let _ = airtier_backend::matvec_multi_x_serial(d_s, di.ggml_type, latent_dim, exp_ffn, &h_xs, &mut o_refs);
+                    }
+                    for (k, v) in eo_vecs.into_iter().enumerate() {
+                        gpu_exp_outs[(g_off + k) * latent_dim..(g_off + k + 1) * latent_dim].copy_from_slice(&v);
+                    }
+                    g_off += m;
+                }
+            }
+            h_cpu.join().unwrap_or_default()
+        });
+
+        for ((_, uses), flat) in cpu_items.iter().zip(cpu_res.iter()) {
+            for (k, &(b, slot)) in uses.iter().enumerate() {
+                expert_buf[(b * top_k + slot) * latent_dim..(b * top_k + slot + 1) * latent_dim]
+                    .copy_from_slice(&flat[k * latent_dim..(k + 1) * latent_dim]);
+            }
+        }
+        let mut g_off = 0usize;
+        for (_, uses) in &gpu_items {
+            for (k, &(b, slot)) in uses.iter().enumerate() {
+                expert_buf[(b * top_k + slot) * latent_dim..(b * top_k + slot + 1) * latent_dim]
+                    .copy_from_slice(&gpu_exp_outs[(g_off + k) * latent_dim..(g_off + k + 1) * latent_dim]);
+            }
+            g_off += uses.len();
+        }
+
+        let mut normed_all: Vec<Vec<f32>> = (0..nb).map(|_| vec![0.0f32; latent_dim]).collect();
+        for b in 0..nb {
+            let mut routed_lat = vec![0.0f32; latent_dim];
+            for (slot, &(_, w)) in weights_all[b].iter().enumerate() {
+                let eo = &expert_buf[(b * top_k + slot) * latent_dim..(b * top_k + slot + 1) * latent_dim];
+                for i in 0..latent_dim {
+                    routed_lat[i] += w * eo[i];
+                }
+            }
+            self.backend.rmsnorm(&routed_lat, &routed_norm_w, rms_eps, &mut normed_all[b])?;
+        }
+        let lui = self.gguf.tensors.get(&lat_up_name).ok_or_else(|| EngineError::MissingTensor(lat_up_name.clone()))?;
+        let lub = self.gguf.tensor_bytes(&lat_up_name).ok_or_else(|| EngineError::MissingTensor(lat_up_name.clone()))?;
+        let mut routed_out_flat = vec![0.0f32; nb * dim];
+        {
+            let xs: Vec<&[f32]> = normed_all.iter().map(|v| v.as_slice()).collect();
+            let mut ops = [(lub, lui.ggml_type, dim, routed_out_flat.as_mut_slice())];
+            self.backend.matvec_batch_same_xs(&xs, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
+        for b in 0..nb {
+            for i in 0..dim {
+                outs[b][i] = sh_out_flat[b * dim + i] + routed_out_flat[b * dim + i];
+            }
+        }
+        Ok(())
+    }
+
+    fn latent_moe_forward(
+        &mut self,
+        layer: usize,
         moe_norm: &[f32],
         shexp_norm: &[f32],
         out: &mut [f32],
@@ -1164,7 +1766,8 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             .iter()
             .map(|&v| 1.0 / (1.0 + (-v).exp()))
             .collect();
-        let bias = &lf.exp_probs_b;
+        let bias = &self.layer_f32[layer].exp_probs_b;
+        let routed_norm_w = self.layer_f32[layer].routed_norm.clone();
         let mut scored: Vec<(usize, f32)> = probs
             .iter()
             .enumerate()
@@ -1199,42 +1802,106 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let mut expert_buf = vec![0.0f32; top_k * latent_dim];
         let mut cpu_ms = 0.0f64;
         let mut gpu_ms = 0.0f64;
+
+        // Partition active routed experts into VRAM-resident (GPU) vs RAM/SSD (CPU).
+        let (Some(ui), Some(di), Some(ub), Some(db)) = (
+            self.gguf.tensors.get(&up_name),
+            self.gguf.tensors.get(&dn_name),
+            self.gguf.tensor_bytes(&up_name),
+            self.gguf.tensor_bytes(&dn_name),
+        ) else {
+            return Ok(());
+        };
+        let exp_ffn = ui.dims[1] as usize;
+        let us = ub.len() / n_exp;
+        let ds = db.len() / n_exp;
+
+        // Update hit counts and opportunistically pin hot experts (>=2 hits) into spare VRAM
+        // AFTER trunk + output.weight are fully resident (`trunk_warmed == true`).
+        let mut gpu_slots: Vec<(usize, usize)> = Vec::new();
+        let mut cpu_slots: Vec<(usize, usize)> = Vec::new();
+        for (slot, &(eid, _)) in weights.iter().enumerate() {
+            self.exp_vram_total += 1;
+            self.expert_hits[layer][eid] = self.expert_hits[layer][eid].saturating_add(1);
+            if self.expert_pinned[layer][eid] {
+                self.exp_vram_hits += 1;
+                gpu_slots.push((slot, eid));
+            } else {
+                if self.trunk_warmed
+                    && self.expert_hits[layer][eid] >= 2
+                    && matches!(
+                        ui.ggml_type,
+                        GgmlType::F32
+                            | GgmlType::Q8_0
+                            | GgmlType::Q4K
+                            | GgmlType::Q5K
+                            | GgmlType::Q6K
+                            | GgmlType::IQ2XXS
+                            | GgmlType::IQ2XS
+                            | GgmlType::IQ2S
+                            | GgmlType::IQ1S
+                    )
+                    && matches!(
+                        di.ggml_type,
+                        GgmlType::F32
+                            | GgmlType::Q8_0
+                            | GgmlType::Q4K
+                            | GgmlType::Q5K
+                            | GgmlType::Q6K
+                            | GgmlType::IQ2XXS
+                            | GgmlType::IQ2XS
+                            | GgmlType::IQ2S
+                            | GgmlType::IQ1S
+                    )
+                    && self.backend.remaining_vram_bytes() >= us + ds
+                {
+                    let u_s = &ub[eid * us..(eid + 1) * us];
+                    let d_s = &db[eid * ds..(eid + 1) * ds];
+                    if self.backend.cache_weight_if_fits(u_s)
+                        && self.backend.cache_weight_if_fits(d_s)
+                    {
+                        self.expert_pinned[layer][eid] = true;
+                        self.exp_vram_pinned += 1;
+                        self.exp_vram_hits += 1;
+                        gpu_slots.push((slot, eid));
+                        continue;
+                    }
+                }
+                cpu_slots.push((slot, eid));
+            }
+        }
+
+        // Borrow backend + read-only fields cleanly for parallel CPU+GPU overlap.
+        let backend_ref = &self.backend;
+        let mut gpu_eo_buf = vec![0.0f32; gpu_slots.len() * latent_dim];
         std::thread::scope(|scope| -> Result<(), EngineError> {
             let h_routed = scope.spawn(|| {
-                let tc = if prof { Some(std::time::Instant::now()) } else { None };
-                let (Some(ui), Some(di), Some(ub), Some(db)) = (
-                    self.gguf.tensors.get(&up_name),
-                    self.gguf.tensors.get(&dn_name),
-                    self.gguf.tensor_bytes(&up_name),
-                    self.gguf.tensor_bytes(&dn_name),
-                ) else {
+                if cpu_slots.is_empty() {
                     return 0.0;
-                };
-                let exp_ffn = ui.dims[1] as usize;
-                let us = ub.len() / n_exp;
-                let ds = db.len() / n_exp;
+                }
+                let tc = if prof { Some(std::time::Instant::now()) } else { None };
                 let (u_be, u_bb) = ui.ggml_type.block_layout();
                 let (d_be, d_bb) = di.ggml_type.block_layout();
                 let u_row_bytes = (latent_dim as u64 / u_be * u_bb) as usize;
                 let d_row_bytes = (exp_ffn as u64 / d_be * d_bb) as usize;
+                let n_cpu = cpu_slots.len();
 
-                // Load-balanced parallel MoE fan-out across ALL physical cores!
-                // Previously 10 atomic experts on 8 cores ran in ceil(10/8)=2 waves (37.5% idle).
-                // Splitting each expert's up (4096 rows) into 4 slices -> 40 tasks = 5/core (~100% util).
+                // Load-balanced parallel MoE fan-out across ALL CPU threads for non-VRAM experts.
                 let up_slices_per_exp = 4usize;
                 let up_chunk_rows = (exp_ffn + up_slices_per_exp - 1) / up_slices_per_exp;
-                let mut h_all = vec![0.0f32; top_k * exp_ffn];
+                let up_chunks_per_exp = (exp_ffn + up_chunk_rows - 1) / up_chunk_rows;
+                let mut h_all = vec![0.0f32; n_cpu * exp_ffn];
                 h_all
                     .par_chunks_mut(up_chunk_rows)
                     .enumerate()
                     .for_each(|(task_id, h_slice)| {
-                        let slot = task_id / ((exp_ffn + up_chunk_rows - 1) / up_chunk_rows);
-                        let sub = task_id % ((exp_ffn + up_chunk_rows - 1) / up_chunk_rows);
-                        if slot >= top_k { return; }
+                        let cidx = task_id / up_chunks_per_exp;
+                        let sub = task_id % up_chunks_per_exp;
+                        if cidx >= n_cpu { return; }
                         let row_start = sub * up_chunk_rows;
                         let rows = h_slice.len().min(exp_ffn.saturating_sub(row_start));
                         if rows == 0 { return; }
-                        let eid = weights[slot].0;
+                        let eid = cpu_slots[cidx].1;
                         let u_off = eid * us + row_start * u_row_bytes;
                         let u_s = &ub[u_off..u_off + rows * u_row_bytes];
                         let _ = airtier_backend::matvec_serial(
@@ -1248,24 +1915,24 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         relu2_inplace(&mut h_slice[..rows]);
                     });
 
-                // Down projection: split 768 rows into 4 slices/expert -> 40 balanced tasks.
                 let dn_slices_per_exp = 4usize;
                 let dn_chunk_rows = (latent_dim + dn_slices_per_exp - 1) / dn_slices_per_exp;
-                let chunks_per_exp = (latent_dim + dn_chunk_rows - 1) / dn_chunk_rows;
-                expert_buf
+                let dn_chunks_per_exp = (latent_dim + dn_chunk_rows - 1) / dn_chunk_rows;
+                let mut cpu_eo_buf = vec![0.0f32; n_cpu * latent_dim];
+                cpu_eo_buf
                     .par_chunks_mut(dn_chunk_rows)
                     .enumerate()
                     .for_each(|(task_id, eo_slice)| {
-                        let slot = task_id / chunks_per_exp;
-                        let sub = task_id % chunks_per_exp;
-                        if slot >= top_k { return; }
+                        let cidx = task_id / dn_chunks_per_exp;
+                        let sub = task_id % dn_chunks_per_exp;
+                        if cidx >= n_cpu { return; }
                         let row_start = sub * dn_chunk_rows;
                         let rows = eo_slice.len().min(latent_dim.saturating_sub(row_start));
                         if rows == 0 { return; }
-                        let eid = weights[slot].0;
+                        let eid = cpu_slots[cidx].1;
                         let d_off = eid * ds + row_start * d_row_bytes;
                         let d_s = &db[d_off..d_off + rows * d_row_bytes];
-                        let h_ref = &h_all[slot * exp_ffn..(slot + 1) * exp_ffn];
+                        let h_ref = &h_all[cidx * exp_ffn..(cidx + 1) * exp_ffn];
                         let _ = airtier_backend::matvec_serial(
                             d_s,
                             di.ggml_type,
@@ -1275,22 +1942,75 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                             &mut eo_slice[..rows],
                         );
                     });
+
+                for (cidx, &(slot, _)) in cpu_slots.iter().enumerate() {
+                    expert_buf[slot * latent_dim..(slot + 1) * latent_dim]
+                        .copy_from_slice(&cpu_eo_buf[cidx * latent_dim..(cidx + 1) * latent_dim]);
+                }
                 tc.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0)
             });
 
             let tg = if prof { Some(std::time::Instant::now()) } else { None };
-            if sh_len > 0 {
-                let mut h_sh = vec![0.0f32; sh_len];
-                self.backend_proj(&sh_up_name, sh_len, dim, shexp_norm, &mut h_sh)?;
-                relu2_inplace(&mut h_sh);
-                self.backend_proj(&sh_dn_name, dim, sh_len, &h_sh, out)?;
+            // Run shared expert + ALL VRAM-pinned hot routed experts in ONE fused GPU launch
+            // (1 H2D + 1 D2H + 1 sync instead of 10-20 syncs per layer!).
+            let gpu_pairs: Vec<(&[u8], &[u8])> = gpu_slots
+                .iter()
+                .map(|&(_slot, eid)| (&ub[eid * us..(eid + 1) * us], &db[eid * ds..(eid + 1) * ds]))
+                .collect();
+            let shared_opt = if sh_len > 0 {
+                let sh_ui = self.gguf.tensors.get(&sh_up_name).ok_or_else(|| EngineError::MissingTensor(sh_up_name.clone()))?;
+                let sh_ub = self.gguf.tensor_bytes(&sh_up_name).ok_or_else(|| EngineError::MissingTensor(sh_up_name.clone()))?;
+                let sh_di = self.gguf.tensors.get(&sh_dn_name).ok_or_else(|| EngineError::MissingTensor(sh_dn_name.clone()))?;
+                let sh_db = self.gguf.tensor_bytes(&sh_dn_name).ok_or_else(|| EngineError::MissingTensor(sh_dn_name.clone()))?;
+                Some((sh_ub, sh_ui.ggml_type, sh_db, sh_di.ggml_type, sh_len, shexp_norm, &mut *out))
             } else {
                 out.fill(0.0);
+                None
+            };
+            let fused_ok = matches!(
+                backend_ref.try_moe_shared_and_experts(
+                    shared_opt,
+                    &gpu_pairs,
+                    ui.ggml_type,
+                    di.ggml_type,
+                    exp_ffn,
+                    latent_dim,
+                    &latent_in,
+                    &mut gpu_eo_buf,
+                ),
+                Some(Ok(()))
+            );
+            if !fused_ok {
+                if sh_len > 0 {
+                    let mut h_sh = vec![0.0f32; sh_len];
+                    let sh_ui = self.gguf.tensors.get(&sh_up_name).ok_or_else(|| EngineError::MissingTensor(sh_up_name.clone()))?;
+                    let sh_ub = self.gguf.tensor_bytes(&sh_up_name).ok_or_else(|| EngineError::MissingTensor(sh_up_name.clone()))?;
+                    let sh_di = self.gguf.tensors.get(&sh_dn_name).ok_or_else(|| EngineError::MissingTensor(sh_dn_name.clone()))?;
+                    let sh_db = self.gguf.tensor_bytes(&sh_dn_name).ok_or_else(|| EngineError::MissingTensor(sh_dn_name.clone()))?;
+                    backend_ref.matvec(sh_ub, sh_ui.ggml_type, sh_len, dim, shexp_norm, &mut h_sh).map_err(|e| EngineError::Backend(e.to_string()))?;
+                    relu2_inplace(&mut h_sh);
+                    backend_ref.matvec(sh_db, sh_di.ggml_type, dim, sh_len, &h_sh, out).map_err(|e| EngineError::Backend(e.to_string()))?;
+                }
+                if !gpu_slots.is_empty() {
+                    let mut h_gpu = vec![0.0f32; exp_ffn];
+                    for (gidx, &(_slot, eid)) in gpu_slots.iter().enumerate() {
+                        let u_s = &ub[eid * us..(eid + 1) * us];
+                        let d_s = &db[eid * ds..(eid + 1) * ds];
+                        let eo = &mut gpu_eo_buf[gidx * latent_dim..(gidx + 1) * latent_dim];
+                        let _ = backend_ref.matvec(u_s, ui.ggml_type, exp_ffn, latent_dim, &latent_in, &mut h_gpu);
+                        relu2_inplace(&mut h_gpu);
+                        let _ = backend_ref.matvec(d_s, di.ggml_type, latent_dim, exp_ffn, &h_gpu, eo);
+                    }
+                }
             }
             gpu_ms = tg.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
             cpu_ms = h_routed.join().unwrap_or(0.0);
             Ok(())
         })?;
+        for (gidx, &(slot, _)) in gpu_slots.iter().enumerate() {
+            expert_buf[slot * latent_dim..(slot + 1) * latent_dim]
+                .copy_from_slice(&gpu_eo_buf[gidx * latent_dim..(gidx + 1) * latent_dim]);
+        }
         let t_m2 = if prof { Some(std::time::Instant::now()) } else { None };
 
         let mut routed_lat = vec![0.0f32; latent_dim];
@@ -1304,7 +2024,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         // 5. RMSNorm routed latent output and project back up (`latent_dim -> dim`).
         let mut routed_normed = vec![0.0f32; latent_dim];
         self.backend
-            .rmsnorm(&routed_lat, &lf.routed_norm, rms_eps, &mut routed_normed)?;
+            .rmsnorm(&routed_lat, &routed_norm_w, rms_eps, &mut routed_normed)?;
         let mut routed_out = vec![0.0f32; dim];
         self.backend_proj(&lat_up_name, dim, latent_dim, &routed_normed, &mut routed_out)?;
         for i in 0..dim {
@@ -1780,6 +2500,279 @@ fn nemo_mqa_attention<B: ComputeBackend>(
     }
 
     proj("attn_output.weight", dim, q_dim, &attn_out, out)
+}
+
+/// Batched Gated DeltaProduct SSM: reads all 6 projection weights + `attn_output` ONCE for `nb` tokens,
+/// runs the fast causal conv1d + Householder state update sequentially, and optionally snapshots
+/// per-token state for zero-replay speculative rollback.
+#[allow(clippy::too_many_arguments)]
+fn gdp_ssm_forward_batch<B: ComputeBackend>(
+    backend: &B,
+    gguf: &GgufFile,
+    nemo_cfg: &NemochonkConfig,
+    layer: usize,
+    x_norms: &[Vec<f32>],
+    x_outs: &mut [Vec<f32>],
+    ssm_state: &mut [f32],
+    conv_state: &mut [f32],
+    lf: &NemoLayerF32,
+    rms_norm_eps: f32,
+    mut step_snaps: Option<&mut [EngineSnapshot]>,
+) -> Result<(), EngineError> {
+    let nb = x_norms.len();
+    let dim = nemo_cfg.dim;
+    let n_heads = nemo_cfg.ssm_time_step_rank.max(1);
+    let k_dim = nemo_cfg.ssm_state_size.max(128);
+    let inner_dim = nemo_cfg.ssm_inner_size;
+    let v_dim = (inner_dim / n_heads).max(1);
+    let conv_k = nemo_cfg.ssm_conv_kernel.max(1);
+    let q_len = gguf.tensors.get(&format!("blk.{layer}.attn_q.weight")).map(|t| t.dims[1] as usize).unwrap_or(n_heads * k_dim);
+    let k_len = gguf.tensors.get(&format!("blk.{layer}.attn_k.weight")).map(|t| t.dims[1] as usize).unwrap_or(q_len);
+    let v_len = gguf.tensors.get(&format!("blk.{layer}.attn_v.weight")).map(|t| t.dims[1] as usize).unwrap_or(inner_dim);
+    let conv_ch = q_len + k_len + v_len;
+    let order = (k_len / (n_heads * k_dim)).max(1);
+    let beta_len = n_heads * order;
+
+    let mut q_flat = vec![0.0f32; nb * q_len];
+    let mut k_flat = vec![0.0f32; nb * k_len];
+    let mut v_flat = vec![0.0f32; nb * v_len];
+    let mut alpha_flat = vec![0.0f32; nb * n_heads];
+    let mut beta_flat = vec![0.0f32; nb * beta_len];
+    let mut gate_flat = vec![0.0f32; nb * inner_dim];
+    {
+        let fetch = |suffix: &str| -> Result<(&[u8], GgmlType), EngineError> {
+            let tn = format!("blk.{layer}.{suffix}");
+            let info = gguf.tensors.get(&tn).ok_or_else(|| EngineError::MissingTensor(tn.clone()))?;
+            let raw = gguf.tensor_bytes(&tn).ok_or_else(|| EngineError::MissingTensor(tn.clone()))?;
+            Ok((raw, info.ggml_type))
+        };
+        let (qb, qt) = fetch("attn_q.weight")?;
+        let (kb, kt) = fetch("attn_k.weight")?;
+        let (vb, vt) = fetch("attn_v.weight")?;
+        let (ab, at) = fetch("ssm_alpha.weight")?;
+        let (bb, bt) = fetch("ssm_beta.weight")?;
+        let (gb, gt) = fetch("attn_gate.weight")?;
+        let xs: Vec<&[f32]> = x_norms.iter().map(|v| v.as_slice()).collect();
+        let mut ops: [(&[u8], GgmlType, usize, &mut [f32]); 6] = [
+            (qb, qt, q_len, &mut q_flat),
+            (kb, kt, k_len, &mut k_flat),
+            (vb, vt, v_len, &mut v_flat),
+            (ab, at, n_heads, &mut alpha_flat),
+            (bb, bt, beta_len, &mut beta_flat),
+            (gb, gt, inner_dim, &mut gate_flat),
+        ];
+        backend.matvec_batch_same_xs(&xs, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
+    }
+
+    let conv_w = &lf.ssm_conv_w;
+    let ssm_a = &lf.ssm_a;
+    let ssm_dt = &lf.ssm_dt;
+    let ssm_norm = &lf.ssm_norm;
+    let hist_len = conv_k.saturating_sub(1);
+    let q_scale = 1.0f32 / (k_dim as f32).sqrt();
+    let group_size = (inner_dim / n_heads).max(1);
+    let mut y_norms: Vec<Vec<f32>> = (0..nb).map(|_| vec![0.0f32; inner_dim]).collect();
+
+    for b in 0..nb {
+        let mut qkv = vec![0.0f32; conv_ch];
+        qkv[..q_len].copy_from_slice(&q_flat[b * q_len..(b + 1) * q_len]);
+        qkv[q_len..q_len + k_len].copy_from_slice(&k_flat[b * k_len..(b + 1) * k_len]);
+        qkv[q_len + k_len..].copy_from_slice(&v_flat[b * v_len..(b + 1) * v_len]);
+        let alpha_raw = &alpha_flat[b * n_heads..(b + 1) * n_heads];
+        let beta_raw = &beta_flat[b * beta_len..(b + 1) * beta_len];
+        let gate = &gate_flat[b * inner_dim..(b + 1) * inner_dim];
+
+        let mut qkv_conv = vec![0.0f32; conv_ch];
+        if hist_len > 0 && conv_state.len() == hist_len * conv_ch {
+            for c in 0..conv_ch {
+                let w_off = c * conv_k;
+                let mut acc = 0.0f32;
+                for t in 0..hist_len {
+                    acc += conv_w[w_off + t] * conv_state[t * conv_ch + c];
+                }
+                acc += conv_w[w_off + hist_len] * qkv[c];
+                qkv_conv[c] = silu(acc);
+            }
+            for t in 0..hist_len - 1 {
+                conv_state.copy_within((t + 1) * conv_ch..(t + 2) * conv_ch, t * conv_ch);
+            }
+            conv_state[(hist_len - 1) * conv_ch..].copy_from_slice(&qkv);
+        } else {
+            for c in 0..conv_ch {
+                qkv_conv[c] = silu(qkv[c]);
+            }
+        }
+
+        let q_all = &qkv_conv[0..q_len];
+        let k_all = &qkv_conv[q_len..q_len + k_len];
+        let v_all = &qkv_conv[q_len + k_len..conv_ch];
+        let mut y = vec![0.0f32; inner_dim];
+        {
+            use rayon::prelude::*;
+            let head_state_len = k_dim * v_dim;
+            y.par_chunks_mut(v_dim)
+                .zip(ssm_state.par_chunks_mut(head_state_len))
+                .enumerate()
+                .for_each(|(h, (yh, state))| {
+                    let sp = (alpha_raw[h] + ssm_dt[h]).max(-20.0);
+                    let softplus = if sp > 20.0 { sp } else { (1.0 + sp.exp()).ln() };
+                    let g = (ssm_a[h] * softplus).exp().clamp(0.0, 1.0);
+                    for sv in state.iter_mut() { *sv *= g; }
+                    let mut sk = vec![0.0f32; v_dim];
+                    for j in 0..order {
+                        let k_off = (j * n_heads + h) * k_dim;
+                        let v_off = (j * n_heads + h) * v_dim;
+                        if k_off + k_dim > k_all.len() || v_off + v_dim > v_all.len() { continue; }
+                        let kj = &k_all[k_off..k_off + k_dim];
+                        let vj = &v_all[v_off..v_off + v_dim];
+                        let k_norm = kj.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                        let inv_k = 1.0 / k_norm;
+                        let beta = 1.0 / (1.0 + (-beta_raw[j * n_heads + h]).exp());
+                        sk.fill(0.0);
+                        for ki in 0..k_dim {
+                            let kv = kj[ki] * inv_k;
+                            let s_row = &state[ki * v_dim..(ki + 1) * v_dim];
+                            for vi in 0..v_dim { sk[vi] += s_row[vi] * kv; }
+                        }
+                        for vi in 0..v_dim { sk[vi] = beta * (vj[vi] - sk[vi]); }
+                        for ki in 0..k_dim {
+                            let kv = kj[ki] * inv_k;
+                            let s_row = &mut state[ki * v_dim..(ki + 1) * v_dim];
+                            for vi in 0..v_dim { s_row[vi] += kv * sk[vi]; }
+                        }
+                    }
+                    let q_off = h * k_dim;
+                    if q_off + k_dim <= q_all.len() {
+                        let qh = &q_all[q_off..q_off + k_dim];
+                        let q_norm = qh.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                        let qs = q_scale / q_norm;
+                        yh.fill(0.0);
+                        for ki in 0..k_dim {
+                            let qv = qh[ki] * qs;
+                            let s_row = &state[ki * v_dim..(ki + 1) * v_dim];
+                            for vi in 0..v_dim { yh[vi] += s_row[vi] * qv; }
+                        }
+                    }
+                });
+        }
+        if let Some(snaps) = step_snaps.as_deref_mut() {
+            if snaps[b].ssm_states[layer].len() == ssm_state.len() {
+                snaps[b].ssm_states[layer].copy_from_slice(ssm_state);
+            } else {
+                snaps[b].ssm_states[layer] = ssm_state.to_vec();
+            }
+            if snaps[b].conv_states[layer].len() == conv_state.len() {
+                snaps[b].conv_states[layer].copy_from_slice(conv_state);
+            } else {
+                snaps[b].conv_states[layer] = conv_state.to_vec();
+            }
+        }
+        for i in 0..inner_dim { y[i] *= silu(gate[i]); }
+        for g in 0..n_heads {
+            let s = g * group_size;
+            let e = (s + group_size).min(inner_dim);
+            backend.rmsnorm(&y[s..e], &ssm_norm[s..e], rms_norm_eps, &mut y_norms[b][s..e])?;
+        }
+    }
+
+    let out_name = format!("blk.{layer}.attn_output.weight");
+    let oi = gguf.tensors.get(&out_name).ok_or_else(|| EngineError::MissingTensor(out_name.clone()))?;
+    let ob = gguf.tensor_bytes(&out_name).ok_or_else(|| EngineError::MissingTensor(out_name.clone()))?;
+    let mut out_flat = vec![0.0f32; nb * dim];
+    {
+        let ys: Vec<&[f32]> = y_norms.iter().map(|v| v.as_slice()).collect();
+        let mut ops = [(ob, oi.ggml_type, dim, out_flat.as_mut_slice())];
+        backend.matvec_batch_same_xs(&ys, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
+    }
+    for b in 0..nb {
+        x_outs[b].copy_from_slice(&out_flat[b * dim..(b + 1) * dim]);
+    }
+    Ok(())
+}
+
+/// Batched NoPE MQA attention reading Q/K/V/O weights ONCE across `nb` tokens.
+#[allow(clippy::too_many_arguments)]
+fn nemo_mqa_attention_batch<B: ComputeBackend>(
+    backend: &B,
+    gguf: &GgufFile,
+    config: &ModelConfig,
+    kv_cache: &mut PagedKvCache,
+    layer: usize,
+    kv_layer: usize,
+    block_table: &mut Vec<usize>,
+    start_pos: usize,
+    x_norms: &[Vec<f32>],
+    outs: &mut [Vec<f32>],
+) -> Result<(), EngineError> {
+    let nb = x_norms.len();
+    let dim = config.dim;
+    let n_heads = 16usize;
+    let head_dim = 256usize;
+    let q_dim = n_heads * head_dim;
+    let kv_dim = head_dim;
+    let fetch = |suffix: &str| -> Result<(&[u8], GgmlType), EngineError> {
+        let tn = format!("blk.{layer}.{suffix}");
+        let info = gguf.tensors.get(&tn).ok_or_else(|| EngineError::MissingTensor(tn.clone()))?;
+        let raw = gguf.tensor_bytes(&tn).ok_or_else(|| EngineError::MissingTensor(tn.clone()))?;
+        Ok((raw, info.ggml_type))
+    };
+    let (qb, qt) = fetch("attn_q.weight")?;
+    let (kb, kt) = fetch("attn_k.weight")?;
+    let (vb, vt) = fetch("attn_v.weight")?;
+    let mut q_flat = vec![0.0f32; nb * q_dim];
+    let mut k_flat = vec![0.0f32; nb * kv_dim];
+    let mut v_flat = vec![0.0f32; nb * kv_dim];
+    {
+        let xs: Vec<&[f32]> = x_norms.iter().map(|v| v.as_slice()).collect();
+        let mut ops: [(&[u8], GgmlType, usize, &mut [f32]); 3] = [
+            (qb, qt, q_dim, &mut q_flat),
+            (kb, kt, kv_dim, &mut k_flat),
+            (vb, vt, kv_dim, &mut v_flat),
+        ];
+        backend.matvec_batch_same_xs(&xs, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
+    }
+
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let mut attn_outs: Vec<Vec<f32>> = (0..nb).map(|_| vec![0.0f32; q_dim]).collect();
+    let mut k_buf = vec![0.0f32; kv_dim];
+    let mut v_buf = vec![0.0f32; kv_dim];
+    for b in 0..nb {
+        let pos = start_pos + b;
+        kv_cache.write_kv(block_table, kv_layer, pos, &k_flat[b * kv_dim..(b + 1) * kv_dim], &v_flat[b * kv_dim..(b + 1) * kv_dim])?;
+        let seq_len = pos + 1;
+        let q = &q_flat[b * q_dim..(b + 1) * q_dim];
+        let mut scores = vec![0.0f32; seq_len];
+        for h in 0..n_heads {
+            let qh = &q[h * head_dim..(h + 1) * head_dim];
+            for t in 0..seq_len {
+                kv_cache.read_k(block_table, kv_layer, t, &mut k_buf)?;
+                let mut dot = 0.0f32;
+                for i in 0..head_dim { dot += qh[i] * k_buf[i]; }
+                scores[t] = dot * scale;
+            }
+            backend.softmax(&mut scores);
+            let oh = &mut attn_outs[b][h * head_dim..(h + 1) * head_dim];
+            oh.fill(0.0);
+            for t in 0..seq_len {
+                let w = scores[t];
+                if w > 1e-7 {
+                    kv_cache.read_v(block_table, kv_layer, t, &mut v_buf)?;
+                    for i in 0..head_dim { oh[i] += w * v_buf[i]; }
+                }
+            }
+        }
+    }
+    let (ob, ot) = fetch("attn_output.weight")?;
+    let mut out_flat = vec![0.0f32; nb * dim];
+    {
+        let a_refs: Vec<&[f32]> = attn_outs.iter().map(|v| v.as_slice()).collect();
+        let mut ops = [(ob, ot, dim, out_flat.as_mut_slice())];
+        backend.matvec_batch_same_xs(&a_refs, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
+    }
+    for b in 0..nb {
+        outs[b].copy_from_slice(&out_flat[b * dim..(b + 1) * dim]);
+    }
+    Ok(())
 }
 
 impl<'a, B: ComputeBackend> ComputeBackend for NemochonkEngine<'a, B> {
