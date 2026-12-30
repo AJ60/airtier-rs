@@ -104,4 +104,30 @@ fn bench_iq2xs_iq1s_cpu_vs_ram() {
     }
     let dt3 = t3.elapsed().as_secs_f64();
     eprintln!("DRAM-bound 10-exp load-bal ({:.2} MiB, slices={slices}): {:.3} ms/layer => {:.2} GB/s", tot_bytes as f64 / 1048576.0, dt3 * 1000.0 / iters as f64, (tot_bytes as f64 * iters as f64) / dt3 / 1e9);
+
+    let y_lat = airtier_backend::iq_quants::quantize_row_q8_k(&x_lat);
+    let y_ffn = airtier_backend::iq_quants::quantize_row_q8_k(&x_ffn);
+    let t4 = Instant::now();
+    for i in 0..iters {
+        let uw = &up_big[i % sets];
+        let dw = &dn_big[i % sets];
+        out_up.par_chunks_mut(up_chunk).enumerate().for_each(|(tid, dst)| {
+            let e = tid / up_cpe;
+            if e >= n_exp { return; }
+            let rs = (tid % up_cpe) * up_chunk;
+            let rows = dst.len().min(ffn - rs);
+            let off = e * up_exp_bytes + rs * up_row_bytes;
+            let _ = airtier_backend::matvec_q8k_serial(&uw[off..off + rows * up_row_bytes], GgmlType::IQ2XS, rows, latent, &x_lat, &y_lat, &mut dst[..rows]);
+        });
+        out_dn.par_chunks_mut(dn_chunk).enumerate().for_each(|(tid, dst)| {
+            let e = tid / dn_cpe;
+            if e >= n_exp { return; }
+            let rs = (tid % dn_cpe) * dn_chunk;
+            let rows = dst.len().min(latent - rs);
+            let off = e * dn_exp_bytes + rs * dn_row_bytes;
+            let _ = airtier_backend::matvec_q8k_serial(&dw[off..off + rows * dn_row_bytes], GgmlType::IQ1S, rows, ffn, &x_ffn, &y_ffn, &mut dst[..rows]);
+        });
+    }
+    let dt4 = t4.elapsed().as_secs_f64();
+    eprintln!("DRAM-bound 10-exp 1-row Q8K ({:.2} MiB, slices={slices}): {:.3} ms/layer => {:.2} GB/s", tot_bytes as f64 / 1048576.0, dt4 * 1000.0 / iters as f64, (tot_bytes as f64 * iters as f64) / dt4 / 1e9);
 }

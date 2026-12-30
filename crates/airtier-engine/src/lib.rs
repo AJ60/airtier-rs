@@ -3333,14 +3333,19 @@ fn gdp_ssm_forward<B: ComputeBackend>(
                 let sp = (alpha_raw[h] + ssm_dt[h]).max(-20.0);
                 let softplus = if sp > 20.0 { sp } else { (1.0 + sp.exp()).ln() };
                 let g = (ssm_a[h] * softplus).exp().clamp(0.0, 1.0);
-                for sv in state.iter_mut() {
-                    *sv *= g;
-                }
 
                 // Rank-`order` Gated DeltaProduct Householder updates (householder-major layout).
-                // Contiguous row-major inner loops (`vi` inner!) eliminate 64-stride cache thrashing
-                // and let LLVM auto-vectorize 64-wide f32 updates directly inside L1d (32 KiB/head).
-                let mut sk = vec![0.0f32; v_dim];
+                // Stack buffer (zero heap alloc/head!) + fuse `state *= g` into `j == 0` pass
+                // to eliminate a full read+write sweep over ~49 MiB of SSM state per token!
+                let mut sk_stack = [0.0f32; 256];
+                let mut sk_heap: Vec<f32> = Vec::new();
+                let sk: &mut [f32] = if v_dim <= 256 {
+                    &mut sk_stack[..v_dim]
+                } else {
+                    sk_heap.resize(v_dim, 0.0);
+                    &mut sk_heap[..v_dim]
+                };
+                let mut decayed = false;
                 for j in 0..order {
                     let k_off = (j * n_heads + h) * k_dim;
                     let v_off = (j * n_heads + h) * v_dim;
@@ -3353,13 +3358,26 @@ fn gdp_ssm_forward<B: ComputeBackend>(
                     let inv_k = 1.0 / k_norm;
                     let beta = 1.0 / (1.0 + (-beta_raw[j * n_heads + h]).exp());
 
-                    // sk = S^T k_hat (contiguous over v_dim!)
+                    // sk = S^T k_hat (contiguous over v_dim!), fusing `*sv *= g` on the first pass.
                     sk.fill(0.0);
-                    for ki in 0..k_dim {
-                        let k_val = kj[ki] * inv_k;
-                        let s_row = &state[ki * v_dim..(ki + 1) * v_dim];
-                        for vi in 0..v_dim {
-                            sk[vi] += s_row[vi] * k_val;
+                    if !decayed {
+                        decayed = true;
+                        for ki in 0..k_dim {
+                            let k_val = kj[ki] * inv_k;
+                            let s_row = &mut state[ki * v_dim..(ki + 1) * v_dim];
+                            for vi in 0..v_dim {
+                                let sv = s_row[vi] * g;
+                                s_row[vi] = sv;
+                                sk[vi] += sv * k_val;
+                            }
+                        }
+                    } else {
+                        for ki in 0..k_dim {
+                            let k_val = kj[ki] * inv_k;
+                            let s_row = &state[ki * v_dim..(ki + 1) * v_dim];
+                            for vi in 0..v_dim {
+                                sk[vi] += s_row[vi] * k_val;
+                            }
                         }
                     }
                     for vi in 0..v_dim {
@@ -3372,6 +3390,11 @@ fn gdp_ssm_forward<B: ComputeBackend>(
                         for vi in 0..v_dim {
                             s_row[vi] += k_val * sk[vi];
                         }
+                    }
+                }
+                if !decayed {
+                    for sv in state.iter_mut() {
+                        *sv *= g;
                     }
                 }
 

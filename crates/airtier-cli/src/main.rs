@@ -844,10 +844,11 @@ fn main() -> Result<()> {
             let (mut v_cnt, mut r_cnt, mut s_cnt) = (0usize, 0usize, 0usize);
             let (mut v_bytes, mut r_bytes, mut s_bytes) = (0u64, 0u64, 0u64);
 
-            // Place non-expert trunk tensors into VRAM first (Strata/AirLLM rule).
-            let mut items: Vec<(&String, u64, bool)> = gguf
-                .tensors
+            // Place non-expert trunk tensors into VRAM first across ALL split shards (Strata/AirLLM rule).
+            let mut items: Vec<(&String, u64, bool)> = mp
+                .shards
                 .iter()
+                .flat_map(|s| s.tensors.iter())
                 .map(|(n, info)| (n, info.byte_len, n.contains("_exps.")))
                 .collect();
             items.sort_by_key(|(_, _, is_exp)| *is_exp);
