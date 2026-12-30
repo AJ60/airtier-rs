@@ -318,6 +318,7 @@ impl ComputeBackend for DynamicBackend {
         }
     }
 
+    #[allow(non_snake_case)]
     fn mamba2_ssm_step(
         &self,
         A: &[f32],

@@ -20,6 +20,7 @@ fn ggml_to_cuda_ty(ty: GgmlType) -> Option<i32> {
         GgmlType::IQ1S => Some(8),
         GgmlType::IQ2S => Some(9),
         GgmlType::MXFP4 => Some(10),
+        GgmlType::IQ4XS => Some(11),
         _ => None,
     }
 }
@@ -81,15 +82,10 @@ unsafe extern "C" {
         rows: i32,
         cols: i32,
     ) -> i32;
-    fn airtier_cuda_rmsnorm_dev(d_x: *const f32, d_w: *const f32, d_out: *mut f32, n: i32, eps: f32) -> i32;
-    fn airtier_cuda_swiglu_dev(d_gate: *const f32, d_up: *const f32, d_out: *mut f32, n: i32) -> i32;
-    fn airtier_cuda_rope_dev(d_qk: *mut f32, head_dim: i32, pos: i32, theta_base: f32, n_heads: i32) -> i32;
     fn airtier_cuda_upload_host(h_src: *const c_void, bytes: usize) -> *mut c_void;
     fn airtier_cuda_download_host(d_src: *const c_void, h_dst: *mut c_void, bytes: usize);
     fn airtier_cuda_free_bytes() -> usize;
     fn airtier_cuda_total_bytes() -> usize;
-    fn airtier_cuda_ensure_stream();
-    fn airtier_cuda_device_synchronize();
     fn airtier_cuda_h2d_async(d_dst: *mut c_void, h_src: *const f32, bytes: usize) -> i32;
     fn airtier_cuda_d2h_sync(d_src: *const c_void, h_dst: *mut f32, bytes: usize) -> i32;
     fn airtier_cuda_matvec_dev_no_host(
@@ -470,10 +466,11 @@ impl ComputeBackend for CudaBackend {
                 | GgmlType::IQ1S
                 | GgmlType::IQ2S
                 | GgmlType::MXFP4
+                | GgmlType::IQ4XS
         ) && (!matches!(weight_type, GgmlType::Q8_0 | GgmlType::MXFP4) || cols % 32 == 0)
             && (!matches!(
                 weight_type,
-                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S | GgmlType::IQ4XS
             ) || cols % 256 == 0);
 
         if supported {
@@ -482,7 +479,7 @@ impl ComputeBackend for CudaBackend {
                     if let Some(d_w) = cache.get_or_upload(weight) {
                         if let Some((d_x, d_out)) = cache.ensure_scratch(cols * 4, rows * 4) {
                             let rc = match weight_type {
-                                GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S | GgmlType::MXFP4 => {
+                                GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S | GgmlType::MXFP4 | GgmlType::IQ4XS => {
                                     let Some(ty_code) = ggml_to_cuda_ty(weight_type) else {
                                         return self.fallback.matvec(weight, weight_type, rows, cols, x, out);
                                     };
@@ -606,6 +603,7 @@ impl ComputeBackend for CudaBackend {
                     | GgmlType::IQ2S
                     | GgmlType::IQ1S
                     | GgmlType::MXFP4
+                    | GgmlType::IQ4XS
             ) && (!matches!(*ty, GgmlType::Q8_0 | GgmlType::MXFP4) || cols % 32 == 0)
                 && (!matches!(
                     *ty,
@@ -616,6 +614,7 @@ impl ComputeBackend for CudaBackend {
                         | GgmlType::IQ2XS
                         | GgmlType::IQ2S
                         | GgmlType::IQ1S
+                        | GgmlType::IQ4XS
                 ) || cols % 256 == 0);
             if !supported {
                 all_cuda = false;
@@ -957,21 +956,21 @@ impl ComputeBackend for CudaBackend {
 
     fn fused_layer_forward_dev(
         &self,
-        layer: usize,
-        pos: usize,
-        seq_len: usize,
-        x_in_out: &mut [f32],
-        attn_out: &[f32],
-        dim: usize,
-        q_dim: usize,
-        kv_dim: usize,
-        ffn_dim: usize,
-        head_dim: usize,
-        n_heads: usize,
-        n_kv_heads: usize,
-        theta_base: f32,
-        rms_norm_eps: f32,
-        post_norm_eps: f32,
+        _layer: usize,
+        _pos: usize,
+        _seq_len: usize,
+        _x_in_out: &mut [f32],
+        _attn_out: &[f32],
+        _dim: usize,
+        _q_dim: usize,
+        _kv_dim: usize,
+        _ffn_dim: usize,
+        _head_dim: usize,
+        _n_heads: usize,
+        _n_kv_heads: usize,
+        _theta_base: f32,
+        _rms_norm_eps: f32,
+        _post_norm_eps: f32,
     ) -> Option<Result<(), BackendError>> {
         // Fused forward is only implemented via the inherent method on CudaBackend.
         // The trait method returns None to fall back to the regular path.
@@ -1168,10 +1167,10 @@ impl CudaBackend {
             }
             let _ = crate::validated_row_bytes(*ty, *rows, cols, weight, xs[0], &out[..*rows])?;
             let ok = ggml_to_cuda_ty(*ty).is_some()
-                && (*ty != GgmlType::Q8_0 || cols % 32 == 0)
+                && (!matches!(*ty, GgmlType::Q8_0 | GgmlType::MXFP4) || cols % 32 == 0)
                 && (!matches!(
                     *ty,
-                    GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
+                    GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S | GgmlType::IQ4XS
                 ) || cols % 256 == 0);
             if !ok {
                 all_cuda = false;
@@ -1384,7 +1383,7 @@ impl CudaBackend {
         if (matches!(weight_type, GgmlType::Q8_0 | GgmlType::MXFP4) && cols % 32 != 0)
             || (matches!(
                 weight_type,
-                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S | GgmlType::IQ4XS
             ) && cols % 256 != 0)
         {
             return None;

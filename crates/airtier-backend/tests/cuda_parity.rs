@@ -361,13 +361,18 @@ fn multi_x_batch_parity() {
         (GgmlType::IQ2XS, 74usize, 128usize, 256usize, "IQ2_XS"),
         (GgmlType::IQ2S, 82usize, 128usize, 256usize, "IQ2_S"),
         (GgmlType::IQ1S, 50usize, 128usize, 256usize, "IQ1_S"),
+        (GgmlType::IQ4XS, 136usize, 128usize, 256usize, "IQ4_XS"),
+        (GgmlType::MXFP4, 17usize, 128usize, 256usize, "MXFP4"),
     ];
     let nb = 5usize;
     let mut rng = Rng(0xABCD_1234_5678_9EF0);
+    // Keep weight buffers alive so pointer-keyed VRAM cache never sees allocator-reused addresses
+    // (IQ4_XS and MXFP4 share the exact same row_bytes=136 at cols=256).
+    let mut _keep_weights: Vec<Vec<u8>> = Vec::new();
     for (ty, bb, rows, cols, label) in cases {
         let row_bytes = if ty == GgmlType::F32 {
             cols * 4
-        } else if ty == GgmlType::Q8_0 {
+        } else if ty == GgmlType::Q8_0 || ty == GgmlType::MXFP4 {
             (cols / 32) * bb
         } else {
             (cols / 256) * bb
@@ -378,10 +383,19 @@ fn multi_x_batch_parity() {
                 f.copy_from_slice(&rng.next_f32().to_le_bytes());
             }
         } else {
-            let bs = if ty == GgmlType::Q8_0 { 32 } else { 256 };
+            let bs = if ty == GgmlType::Q8_0 || ty == GgmlType::MXFP4 { 32 } else { 256 };
             for row in w.chunks_exact_mut(row_bytes) {
                 for blk in row.chunks_exact_mut(bb) {
                     let d = half::f16::from_f32(0.05 + rng.next_f32().abs() * 0.1);
+                    if ty == GgmlType::MXFP4 {
+                        blk[0] = 124 + ((rng.0 & 7) as u8);
+                        for b in &mut blk[1..] {
+                            *b = (rng.0 & 0xFF) as u8;
+                            rng.0 ^= rng.0 >> 12; rng.0 ^= rng.0 << 25; rng.0 ^= rng.0 >> 27;
+                        }
+                        let _ = bs;
+                        continue;
+                    }
                     blk[0..2].copy_from_slice(&d.to_le_bytes());
                     if ty == GgmlType::Q6K {
                         for b in &mut blk[..208] {
@@ -434,5 +448,6 @@ fn multi_x_batch_parity() {
             }
         }
         eprintln!("OK: multi_x {label} nb={nb} rows={rows} cols={cols} worst_rel_err={worst:.2e}");
+        _keep_weights.push(w);
     }
 }

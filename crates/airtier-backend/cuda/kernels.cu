@@ -649,7 +649,7 @@ int airtier_cuda_swiglu(const float* h_gate, const float* h_up, float* h_out, in
 
 typedef enum {
     GGML_F32 = 0, GGML_Q8_0 = 1, GGML_Q4_K = 2, GGML_Q5_K = 3, GGML_Q6_K = 4, GGML_Q2_0 = 5,
-    GGML_IQ2_XXS = 6, GGML_IQ2_XS = 7, GGML_IQ1_S = 8, GGML_IQ2_S = 9, GGML_MXFP4 = 10
+    GGML_IQ2_XXS = 6, GGML_IQ2_XS = 7, GGML_IQ1_S = 8, GGML_IQ2_S = 9, GGML_MXFP4 = 10, GGML_IQ4_XS = 11
 } GgmlTypeTy;
 
 // Exact warp-per-row IQ2_XXS (256 elems / 66 bytes per block, constant-cache codebook).
@@ -858,6 +858,45 @@ __global__ void k_matvec_mxfp4_wpr(const uint8_t* w, const float* x, float* out,
     if (lane == 0) out[r] = sum;
 }
 
+// Exact warp-per-row IQ4_XS (256 elems / 136 bytes per block, non-linear 4-bit LUT).
+__device__ const int8_t c_kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
+
+__global__ void k_matvec_iq4_xs_wpr(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 136;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    float sum = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const uint8_t* b = row + (size_t)bi * 136;
+        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        uint16_t sh = (uint16_t)b[2] | ((uint16_t)b[3] << 8);
+        uint8_t ls = (uint8_t)(((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0x0Fu) | (((sh >> (2 * ib)) & 3u) << 4));
+        float dl = d * (float)((int)ls - 32);
+        const uint8_t* qs = b + 8 + ib * 16;
+        const float* xp = x + (size_t)bi * 256 + ib * 32;
+        float bsum = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            uint8_t q = qs[j];
+            bsum += (float)c_kvalues_iq4nl[q & 0x0Fu] * xp[j]
+                  + (float)c_kvalues_iq4nl[q >> 4] * xp[j + 16];
+        }
+        sum += dl * bsum;
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) out[r] = sum;
+}
+
 __device__ __forceinline__ float warp_reduce_sum_dev(float val) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -1001,6 +1040,8 @@ int airtier_cuda_matvec_dev_no_host(const void* d_w, int ty_code, void* d_x, voi
         k_matvec_iq2_s_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (ty_code == GGML_MXFP4) {
         k_matvec_mxfp4_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    } else if (ty_code == GGML_IQ4_XS) {
+        k_matvec_iq4_xs_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (rows >= 1024 && (ty_code == GGML_Q4_K || ty_code == GGML_Q5_K || ty_code == GGML_Q6_K)) {
         switch (ty_code) {
             case GGML_Q4_K: k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
@@ -2098,6 +2139,117 @@ __global__ void k_matmul_q6_k_r4_t(const uint8_t* w, const float* xs, float* out
 }
 
 template <int NB>
+__global__ void k_matmul_mxfp4_wpr_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 32;
+    size_t row_bytes = (size_t)num_blocks * 17;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[NB];
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) sum[m] = 0.0f;
+    for (int bi = lane; bi < num_blocks; bi += 32) {
+        const uint8_t* b = row + (size_t)bi * 17;
+        float d = e8m0_to_f32_half_dev(b[0]);
+        const uint8_t* qs = b + 1;
+        const float4* xb = xs4 + (size_t)bi * 8 * NB;
+        float bsum[NB];
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) bsum[m] = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            int j = g * 4;
+            float q00 = (float)c_kvalues_mxfp4[qs[j]   & 0x0Fu];
+            float q01 = (float)c_kvalues_mxfp4[qs[j+1] & 0x0Fu];
+            float q02 = (float)c_kvalues_mxfp4[qs[j+2] & 0x0Fu];
+            float q03 = (float)c_kvalues_mxfp4[qs[j+3] & 0x0Fu];
+            float q10 = (float)c_kvalues_mxfp4[qs[j]   >> 4];
+            float q11 = (float)c_kvalues_mxfp4[qs[j+1] >> 4];
+            float q12 = (float)c_kvalues_mxfp4[qs[j+2] >> 4];
+            float q13 = (float)c_kvalues_mxfp4[qs[j+3] >> 4];
+            const float4* xp0 = xb + g * NB;
+            const float4* xp1 = xb + (g + 4) * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 x0 = __ldg(&xp0[m]);
+                float4 x1 = __ldg(&xp1[m]);
+                bsum[m] += q00*x0.x + q01*x0.y + q02*x0.z + q03*x0.w
+                         + q10*x1.x + q11*x1.y + q12*x1.z + q13*x1.w;
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[m] += d * bsum[m];
+    }
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) {
+        float s = warp_reduce_sum(sum[m]);
+        if (lane == 0) out[(size_t)m * rows + r] = s;
+    }
+}
+
+template <int NB>
+__global__ void k_matmul_iq4_xs_wpr_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 136;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[NB];
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) sum[m] = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const uint8_t* b = row + (size_t)bi * 136;
+        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        uint16_t sh = (uint16_t)b[2] | ((uint16_t)b[3] << 8);
+        uint8_t ls = (uint8_t)(((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0x0Fu) | (((sh >> (2 * ib)) & 3u) << 4));
+        float dl = d * (float)((int)ls - 32);
+        const uint8_t* qs = b + 8 + ib * 16;
+        const float4* xb = xs4 + (size_t)si * 8 * NB;
+        float bsum[NB];
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) bsum[m] = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            int j = g * 4;
+            float q00 = (float)c_kvalues_iq4nl[qs[j]   & 0x0Fu];
+            float q01 = (float)c_kvalues_iq4nl[qs[j+1] & 0x0Fu];
+            float q02 = (float)c_kvalues_iq4nl[qs[j+2] & 0x0Fu];
+            float q03 = (float)c_kvalues_iq4nl[qs[j+3] & 0x0Fu];
+            float q10 = (float)c_kvalues_iq4nl[qs[j]   >> 4];
+            float q11 = (float)c_kvalues_iq4nl[qs[j+1] >> 4];
+            float q12 = (float)c_kvalues_iq4nl[qs[j+2] >> 4];
+            float q13 = (float)c_kvalues_iq4nl[qs[j+3] >> 4];
+            const float4* xp0 = xb + g * NB;
+            const float4* xp1 = xb + (g + 4) * NB;
+            #pragma unroll
+            for (int m = 0; m < NB; ++m) {
+                float4 x0 = __ldg(&xp0[m]);
+                float4 x1 = __ldg(&xp1[m]);
+                bsum[m] += q00*x0.x + q01*x0.y + q02*x0.z + q03*x0.w
+                         + q10*x1.x + q11*x1.y + q12*x1.z + q13*x1.w;
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[m] += dl * bsum[m];
+    }
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) {
+        float s = warp_reduce_sum(sum[m]);
+        if (lane == 0) out[(size_t)m * rows + r] = s;
+    }
+}
+
+template <int NB>
 static inline int dispatch_matmul_t(const void* d_w, int ty_code, const float* d_xs, float* d_outs, int rows, int cols) {
     int grid = (rows + 3) / 4;
     int grid_r4 = (rows + 15) / 16;
@@ -2111,6 +2263,8 @@ static inline int dispatch_matmul_t(const void* d_w, int ty_code, const float* d
         case GGML_IQ2_XS:  k_matmul_iq2_xs_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
         case GGML_IQ2_S:   k_matmul_iq2_s_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
         case GGML_IQ1_S:   k_matmul_iq1_s_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
+        case GGML_MXFP4:   k_matmul_mxfp4_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
+        case GGML_IQ4_XS:  k_matmul_iq4_xs_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
         default: return -1;
     }
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
