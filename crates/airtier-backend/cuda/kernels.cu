@@ -318,8 +318,9 @@ __global__ void k_matvec_q8_0_wpr(const uint8_t* w, const float* x, float* out, 
     if (lane == 0) out[r] = sum;
 }
 
-// Sub-block parallel warp-per-row Q4_K: 8 sub-blocks per 256-elem super-block so ALL 32 lanes
-// stay busy even for cols=3072 (12 * 8 = 96 sub-blocks vs 12 previously = 3x-8x higher utilization).
+// Sub-block parallel warp-per-row Q4_K: 8 sub-blocks per 256-elem super-block,
+// vectorized uint4 loads (2x 128-bit loads for all 32 elems instead of 32 byte loads),
+// and factored `dl * bsum - ml * xsum` (cuts FP32 math in half!).
 __global__ void k_matvec_q4_k_wpr(const uint8_t* w, const float* x, float* out, int rows, int cols) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -334,32 +335,37 @@ __global__ void k_matvec_q4_k_wpr(const uint8_t* w, const float* x, float* out, 
         int bi = si >> 3;
         int sb = si & 7; // 0..7 (32 elems each)
         const uint8_t* b = row + (size_t)bi * 144;
-        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
-        uint16_t raw_dm = (uint16_t)b[2] | ((uint16_t)b[3] << 8);
+        uint32_t d_dm = *reinterpret_cast<const uint32_t*>(b);
+        uint16_t raw_d = (uint16_t)(d_dm & 0xFFFFu);
+        uint16_t raw_dm = (uint16_t)(d_dm >> 16);
         float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
         float dmin = __half2float(*reinterpret_cast<const __half*>(&raw_dm));
         uint8_t sc, m;
         get_scale_min_k4_dev(sb, b + 4, &sc, &m);
         float dl = d * (float)sc;
         float ml = dmin * (float)m;
-        const uint8_t* qs = b + 16 + (sb >> 1) * 32;
+        const uint32_t* q32 = reinterpret_cast<const uint32_t*>(b + 16 + (sb >> 1) * 32);
         int shift = (sb & 1) ? 4 : 0;
         const float4* xf4 = reinterpret_cast<const float4*>(x + (size_t)bi * 256 + sb * 32);
+        float bsum = 0.0f;
+        float xsum = 0.0f;
         #pragma unroll
         for (int g = 0; g < 8; ++g) {
             float4 xv = xf4[g];
-            int l = g * 4;
-            sum += (dl * (float)((qs[l + 0] >> shift) & 0x0F) - ml) * xv.x
-                 + (dl * (float)((qs[l + 1] >> shift) & 0x0F) - ml) * xv.y
-                 + (dl * (float)((qs[l + 2] >> shift) & 0x0F) - ml) * xv.z
-                 + (dl * (float)((qs[l + 3] >> shift) & 0x0F) - ml) * xv.w;
+            uint32_t qv = q32[g] >> shift;
+            bsum += (float)(qv & 0x0Fu) * xv.x
+                  + (float)((qv >> 8) & 0x0Fu) * xv.y
+                  + (float)((qv >> 16) & 0x0Fu) * xv.z
+                  + (float)((qv >> 24) & 0x0Fu) * xv.w;
+            xsum += (xv.x + xv.y) + (xv.z + xv.w);
         }
+        sum += dl * bsum - ml * xsum;
     }
     sum = warp_reduce_sum(sum);
     if (lane == 0) out[r] = sum;
 }
 
-// Sub-block parallel warp-per-row Q5_K: 8 sub-blocks per super-block -> 100% warp occupancy.
+// Sub-block parallel warp-per-row Q5_K: vectorized uint32 loads + factored `dl * bsum - ml * xsum`.
 __global__ void k_matvec_q5_k_wpr(const uint8_t* w, const float* x, float* out, int rows, int cols) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -374,32 +380,37 @@ __global__ void k_matvec_q5_k_wpr(const uint8_t* w, const float* x, float* out, 
         int bi = si >> 3;
         int sb = si & 7;
         const uint8_t* b = row + (size_t)bi * 176;
-        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
-        uint16_t raw_dm = (uint16_t)b[2] | ((uint16_t)b[3] << 8);
+        uint32_t d_dm = *reinterpret_cast<const uint32_t*>(b);
+        uint16_t raw_d = (uint16_t)(d_dm & 0xFFFFu);
+        uint16_t raw_dm = (uint16_t)(d_dm >> 16);
         float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
         float dmin = __half2float(*reinterpret_cast<const __half*>(&raw_dm));
         uint8_t sc, m;
         get_scale_min_k4_dev(sb, b + 4, &sc, &m);
         float dl = d * (float)sc;
         float ml = dmin * (float)m;
-        const uint8_t* qh = b + 16;
-        const uint8_t* qs = b + 48 + (sb >> 1) * 32;
+        const uint32_t* qh32 = reinterpret_cast<const uint32_t*>(b + 16);
+        const uint32_t* qs32 = reinterpret_cast<const uint32_t*>(b + 48 + (sb >> 1) * 32);
         int shift = (sb & 1) ? 4 : 0;
-        uint8_t ubit = (uint8_t)(1u << sb);
         const float4* xf4 = reinterpret_cast<const float4*>(x + (size_t)bi * 256 + sb * 32);
+        float bsum = 0.0f;
+        float xsum = 0.0f;
         #pragma unroll
         for (int g = 0; g < 8; ++g) {
             float4 xv = xf4[g];
-            int l = g * 4;
-            float q0 = (float)(((qs[l + 0] >> shift) & 0x0F) + ((qh[l + 0] & ubit) ? 16 : 0));
-            float q1 = (float)(((qs[l + 1] >> shift) & 0x0F) + ((qh[l + 1] & ubit) ? 16 : 0));
-            float q2 = (float)(((qs[l + 2] >> shift) & 0x0F) + ((qh[l + 2] & ubit) ? 16 : 0));
-            float q3 = (float)(((qs[l + 3] >> shift) & 0x0F) + ((qh[l + 3] & ubit) ? 16 : 0));
-            sum += (dl * q0 - ml) * xv.x
-                 + (dl * q1 - ml) * xv.y
-                 + (dl * q2 - ml) * xv.z
-                 + (dl * q3 - ml) * xv.w;
+            uint32_t qv = qs32[g] >> shift;
+            uint32_t hv = qh32[g] >> sb;
+            uint32_t q0 = (qv & 0x0Fu) | ((hv & 1u) << 4);
+            uint32_t q1 = ((qv >> 8) & 0x0Fu) | (((hv >> 8) & 1u) << 4);
+            uint32_t q2 = ((qv >> 16) & 0x0Fu) | (((hv >> 16) & 1u) << 4);
+            uint32_t q3 = ((qv >> 24) & 0x0Fu) | (((hv >> 24) & 1u) << 4);
+            bsum += (float)q0 * xv.x
+                  + (float)q1 * xv.y
+                  + (float)q2 * xv.z
+                  + (float)q3 * xv.w;
+            xsum += (xv.x + xv.y) + (xv.z + xv.w);
         }
+        sum += dl * bsum - ml * xsum;
     }
     sum = warp_reduce_sum(sum);
     if (lane == 0) out[r] = sum;
@@ -430,18 +441,38 @@ __global__ void k_matvec_q6_k_wpr(const uint8_t* w, const float* x, float* out, 
         int ql_shift = (q_idx >= 2) ? 4 : 0;
         int qh_shift = q_idx * 2;
         const float4* xf4 = reinterpret_cast<const float4*>(x + (size_t)bi * 256 + sb * 32);
+        // Split into the two 16-elem scale halves so `dsc0`/`dsc1` stay out of the inner loop.
+        float bsum0 = 0.0f;
+        float bsum1 = 0.0f;
         #pragma unroll
-        for (int g = 0; g < 8; ++g) {
+        for (int g = 0; g < 4; ++g) {
             float4 xv = xf4[g];
             int l = g * 4;
-            float scv = (float)sc[l >> 4];
-            float dsc = d * scv;
-            int q0 = ((int)(((ql[l + 0] >> ql_shift) & 0x0F) | (((qh[l + 0] >> qh_shift) & 3) << 4))) - 32;
-            int q1 = ((int)(((ql[l + 1] >> ql_shift) & 0x0F) | (((qh[l + 1] >> qh_shift) & 3) << 4))) - 32;
-            int q2 = ((int)(((ql[l + 2] >> ql_shift) & 0x0F) | (((qh[l + 2] >> qh_shift) & 3) << 4))) - 32;
-            int q3 = ((int)(((ql[l + 3] >> ql_shift) & 0x0F) | (((qh[l + 3] >> qh_shift) & 3) << 4))) - 32;
-            sum += dsc * ((float)q0 * xv.x + (float)q1 * xv.y + (float)q2 * xv.z + (float)q3 * xv.w);
+            uint16_t ql0 = *reinterpret_cast<const uint16_t*>(ql + l);
+            uint16_t ql1 = *reinterpret_cast<const uint16_t*>(ql + l + 2);
+            uint16_t qh0 = *reinterpret_cast<const uint16_t*>(qh + l);
+            uint16_t qh1 = *reinterpret_cast<const uint16_t*>(qh + l + 2);
+            int q0 = ((int)(((ql0 >> ql_shift) & 0x0Fu) | (((qh0 >> qh_shift) & 3u) << 4))) - 32;
+            int q1 = ((int)(((ql0 >> (ql_shift + 8)) & 0x0Fu) | (((qh0 >> (qh_shift + 8)) & 3u) << 4))) - 32;
+            int q2 = ((int)(((ql1 >> ql_shift) & 0x0Fu) | (((qh1 >> qh_shift) & 3u) << 4))) - 32;
+            int q3 = ((int)(((ql1 >> (ql_shift + 8)) & 0x0Fu) | (((qh1 >> (qh_shift + 8)) & 3u) << 4))) - 32;
+            bsum0 += (float)q0 * xv.x + (float)q1 * xv.y + (float)q2 * xv.z + (float)q3 * xv.w;
         }
+        #pragma unroll
+        for (int g = 4; g < 8; ++g) {
+            float4 xv = xf4[g];
+            int l = g * 4;
+            uint16_t ql0 = *reinterpret_cast<const uint16_t*>(ql + l);
+            uint16_t ql1 = *reinterpret_cast<const uint16_t*>(ql + l + 2);
+            uint16_t qh0 = *reinterpret_cast<const uint16_t*>(qh + l);
+            uint16_t qh1 = *reinterpret_cast<const uint16_t*>(qh + l + 2);
+            int q0 = ((int)(((ql0 >> ql_shift) & 0x0Fu) | (((qh0 >> qh_shift) & 3u) << 4))) - 32;
+            int q1 = ((int)(((ql0 >> (ql_shift + 8)) & 0x0Fu) | (((qh0 >> (qh_shift + 8)) & 3u) << 4))) - 32;
+            int q2 = ((int)(((ql1 >> ql_shift) & 0x0Fu) | (((qh1 >> qh_shift) & 3u) << 4))) - 32;
+            int q3 = ((int)(((ql1 >> (ql_shift + 8)) & 0x0Fu) | (((qh1 >> (qh_shift + 8)) & 3u) << 4))) - 32;
+            bsum1 += (float)q0 * xv.x + (float)q1 * xv.y + (float)q2 * xv.z + (float)q3 * xv.w;
+        }
+        sum += d * ((float)sc[0] * bsum0 + (float)sc[1] * bsum1);
     }
     sum = warp_reduce_sum(sum);
     if (lane == 0) out[r] = sum;
@@ -548,7 +579,7 @@ int airtier_cuda_matvec_q8_0_dev(const void* d_w, void* d_x, void* d_out, const 
 int airtier_cuda_matvec_q4_k_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
-    if (rows >= 3072) {
+    if (rows >= 1024) {
         k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else {
         k_matvec_q4_k<<<rows, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
@@ -559,7 +590,7 @@ int airtier_cuda_matvec_q4_k_dev(const void* d_w, void* d_x, void* d_out, const 
 int airtier_cuda_matvec_q5_k_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
-    if (rows >= 3072) {
+    if (rows >= 1024) {
         k_matvec_q5_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else {
         k_matvec_q5_k<<<rows, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
@@ -570,7 +601,7 @@ int airtier_cuda_matvec_q5_k_dev(const void* d_w, void* d_x, void* d_out, const 
 int airtier_cuda_matvec_q6_k_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
-    if (rows >= 3072) {
+    if (rows >= 1024) {
         k_matvec_q6_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else {
         k_matvec_q6_k<<<rows, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
@@ -728,9 +759,30 @@ __global__ void k_matvec_q2_0_wpr(const uint8_t* w, const float* x, float* out, 
     if (lane == 0) out[r] = sum;
 }
 
+int airtier_cuda_h2d_async(void* d_dst, const float* h_src, size_t bytes) {
+    ensure_stream_and_pinned(bytes, 0);
+    memcpy(g_h_x, h_src, bytes);
+    return cudaMemcpyAsync(d_dst, g_h_x, bytes, cudaMemcpyHostToDevice, g_stream) == cudaSuccess ? 0 : -1;
+}
+
+int airtier_cuda_d2h_sync(const void* d_src, float* h_dst, size_t bytes) {
+    ensure_stream_and_pinned(0, bytes);
+    if (cudaMemcpyAsync(g_h_out, d_src, bytes, cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) return -1;
+    if (cudaStreamSynchronize(g_stream) != cudaSuccess) return -2;
+    memcpy(h_dst, g_h_out, bytes);
+    return 0;
+}
+
 // Matvec against already-resident device weights with device-resident x/out (no host round-trip).
 int airtier_cuda_matvec_dev_no_host(const void* d_w, int ty_code, void* d_x, void* d_out, int rows, int cols) {
-    if (rows >= 3072) {
+    if (rows >= 1024 && (ty_code == GGML_Q4_K || ty_code == GGML_Q5_K || ty_code == GGML_Q6_K)) {
+        switch (ty_code) {
+            case GGML_Q4_K: k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
+            case GGML_Q5_K: k_matvec_q5_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
+            case GGML_Q6_K: k_matvec_q6_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
+            default: return -1;
+        }
+    } else if (rows >= 3072) {
         switch (ty_code) {
             case GGML_F32:  k_matvec_f32_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const float*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
             case GGML_Q8_0: k_matvec_q8_0_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;

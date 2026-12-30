@@ -127,6 +127,18 @@ impl ComputeBackend for DynamicBackend {
         }
     }
 
+    fn matvec_batch_same_x(
+        &self,
+        x: &[f32],
+        ops: &mut [(&[u8], GgmlType, usize, &mut [f32])],
+    ) -> Result<(), BackendError> {
+        match self {
+            Self::Cpu(b) => b.matvec_batch_same_x(x, ops),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.matvec_batch_same_x(x, ops),
+        }
+    }
+
     fn try_matvec_resident(
         &self,
         layer: &str,
@@ -248,6 +260,20 @@ pub trait ComputeBackend: Send + Sync {
         x: &[f32],
         out: &mut [f32],
     ) -> Result<(), BackendError>;
+
+    /// Execute multiple matvecs sharing the same input vector `x`.
+    /// On CUDA this uploads `x` once and issues a single stream sync for the entire batch.
+    fn matvec_batch_same_x(
+        &self,
+        x: &[f32],
+        ops: &mut [(&[u8], GgmlType, usize, &mut [f32])],
+    ) -> Result<(), BackendError> {
+        let cols = x.len();
+        for (weight, ty, rows, out) in ops.iter_mut() {
+            self.matvec(weight, *ty, *rows, cols, x, out)?;
+        }
+        Ok(())
+    }
 
     /// Try a resident-tensor matvec (layer-sharded VRAM cache). Returns `Some(Ok(()))` if the
     /// tensor is resident and the matvec ran on device; `Some(Err(...))` on a device error;

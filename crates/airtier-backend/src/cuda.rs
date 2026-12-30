@@ -29,8 +29,6 @@ unsafe extern "C" {
     fn airtier_cuda_upload(h_src: *const c_void, bytes: usize) -> *mut c_void;
     fn airtier_cuda_alloc(bytes: usize) -> *mut c_void;
     fn airtier_cuda_free(d_ptr: *mut c_void);
-    fn airtier_cuda_rmsnorm(x: *const f32, w: *const f32, out: *mut f32, n: i32, eps: f32) -> i32;
-    fn airtier_cuda_swiglu(gate: *const f32, up: *const f32, out: *mut f32, n: i32) -> i32;
     fn airtier_cuda_matvec_f32_dev(
         d_w: *const c_void,
         d_x: *mut c_void,
@@ -84,6 +82,8 @@ unsafe extern "C" {
     fn airtier_cuda_free_bytes() -> usize;
     fn airtier_cuda_ensure_stream();
     fn airtier_cuda_device_synchronize();
+    fn airtier_cuda_h2d_async(d_dst: *mut c_void, h_src: *const f32, bytes: usize) -> i32;
+    fn airtier_cuda_d2h_sync(d_src: *const c_void, h_dst: *mut f32, bytes: usize) -> i32;
     fn airtier_cuda_matvec_dev_no_host(
         d_w: *const c_void,
         ty_code: i32,
@@ -282,15 +282,8 @@ impl ComputeBackend for CudaBackend {
                 got: out.len(),
             });
         }
-        // Small norm vectors are faster on CPU than round-tripping through PCIe.
-        if x.len() >= 4096 {
-            let rc = unsafe {
-                airtier_cuda_rmsnorm(x.as_ptr(), weight.as_ptr(), out.as_mut_ptr(), x.len() as i32, eps)
-            };
-            if rc == 0 {
-                return Ok(());
-            }
-        }
+        // `airtier_cuda_rmsnorm` calls cudaMalloc/cudaFree per invocation, which is far
+        // slower than CPU for host-resident vectors (<64K elements).
         self.fallback.rmsnorm(x, weight, eps, out)
     }
 
@@ -305,14 +298,7 @@ impl ComputeBackend for CudaBackend {
                 got: out.len(),
             });
         }
-        if gate.len() >= 8192 {
-            let rc = unsafe {
-                airtier_cuda_swiglu(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), gate.len() as i32)
-            };
-            if rc == 0 {
-                return Ok(());
-            }
-        }
+        // Avoid cudaMalloc/cudaFree round-trips for host-resident SwiGLU vectors (e.g. Llama-1B ffn_dim=8192).
         self.fallback.swiglu(gate, up, out)
     }
 
@@ -423,6 +409,108 @@ impl ComputeBackend for CudaBackend {
         self.fallback.matvec(weight, weight_type, rows, cols, x, out)
     }
 
+    fn matvec_batch_same_x(
+        &self,
+        x: &[f32],
+        ops: &mut [(&[u8], GgmlType, usize, &mut [f32])],
+    ) -> Result<(), BackendError> {
+        let cols = x.len();
+        if ops.is_empty() {
+            return Ok(());
+        }
+        // Validate shapes and check if every op can run on CUDA in one batched stream launch.
+        let mut total_rows = 0usize;
+        let mut all_cuda = true;
+        for (_, ty, rows, out) in ops.iter() {
+            if out.len() != *rows {
+                return Err(BackendError::ShapeMismatch {
+                    expected: *rows,
+                    got: out.len(),
+                });
+            }
+            let supported = matches!(
+                *ty,
+                GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+            ) && (*ty != GgmlType::Q8_0 || cols % 32 == 0)
+                && (!matches!(*ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
+                    || cols % 256 == 0);
+            if !supported {
+                all_cuda = false;
+            }
+            total_rows += *rows;
+        }
+        if all_cuda {
+            if let Ok(_stream_guard) = GLOBAL_STREAM_LOCK.lock() {
+                if let Ok(mut cache) = self.cache.lock() {
+                    let mut d_ws: Vec<(*mut c_void, i32, usize)> = Vec::with_capacity(ops.len());
+                    let mut ready = true;
+                    for (weight, ty, rows, _) in ops.iter() {
+                        let Some(ty_code) = ggml_to_cuda_ty(*ty) else {
+                            ready = false;
+                            break;
+                        };
+                        let Some(d_w) = cache.get_or_upload(weight) else {
+                            ready = false;
+                            break;
+                        };
+                        d_ws.push((d_w, ty_code, *rows));
+                    }
+                    if ready {
+                        if let Some((d_x, d_out)) = cache.ensure_scratch(cols * 4, total_rows * 4) {
+                            let h2d_rc =
+                                unsafe { airtier_cuda_h2d_async(d_x, x.as_ptr(), cols * 4) };
+                            if h2d_rc == 0 {
+                                let mut out_off_bytes = 0usize;
+                                let mut launch_ok = true;
+                                for &(d_w, ty_code, rows) in &d_ws {
+                                    let d_dst = unsafe { (d_out as *mut u8).add(out_off_bytes) as *mut c_void };
+                                    let rc = unsafe {
+                                        airtier_cuda_matvec_dev_no_host(
+                                            d_w,
+                                            ty_code,
+                                            d_x,
+                                            d_dst,
+                                            rows as i32,
+                                            cols as i32,
+                                        )
+                                    };
+                                    if rc != 0 {
+                                        launch_ok = false;
+                                        break;
+                                    }
+                                    out_off_bytes += rows * 4;
+                                }
+                                if launch_ok {
+                                    let mut packed = vec![0.0f32; total_rows];
+                                    let d2h_rc = unsafe {
+                                        airtier_cuda_d2h_sync(
+                                            d_out,
+                                            packed.as_mut_ptr(),
+                                            total_rows * 4,
+                                        )
+                                    };
+                                    if d2h_rc == 0 {
+                                        let mut cursor = 0usize;
+                                        for (_, _, rows, out) in ops.iter_mut() {
+                                            out.copy_from_slice(&packed[cursor..cursor + *rows]);
+                                            cursor += *rows;
+                                        }
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: execute sequentially through regular `matvec`.
+        for (weight, ty, rows, out) in ops.iter_mut() {
+            self.matvec(weight, *ty, *rows, cols, x, out)?;
+        }
+        Ok(())
+    }
+
     fn try_matvec_resident(
         &self,
         layer: &str,
@@ -440,16 +528,13 @@ impl ComputeBackend for CudaBackend {
         }
 
         let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
-        let _cache = self.cache.lock().ok()?;
+        let mut cache = self.cache.lock().ok()?;
         let layer_cache = self.layer_cache.lock().ok()?;
         let resident_map = layer_cache.get(layer)?;
         let (d_w, _w_len, w_ty) = resident_map.get(tensor_name)?;
 
         // Map GgmlType to CUDA GgmlTypeTy code; return None to fall back to regular matvec/CPU.
-        let ty_code = match ggml_to_cuda_ty(*w_ty) {
-            Some(code) => code,
-            None => return None,
-        };
+        let ty_code = ggml_to_cuda_ty(*w_ty)?;
         if (*w_ty == GgmlType::Q8_0 && cols % 32 != 0)
             || (*w_ty == GgmlType::Q2_0 && cols % 64 != 0)
             || (matches!(*w_ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) && cols % 256 != 0)
@@ -457,53 +542,29 @@ impl ComputeBackend for CudaBackend {
             return None;
         }
 
-        // Upload input x to device
-        let d_x = unsafe { airtier_cuda_upload_host(x.as_ptr() as *const c_void, x.len() * 4) };
-        if d_x.is_null() {
+        // Reuse persistent scratch buffers + pinned staging + stream sync (zero cudaMalloc/cudaFree!).
+        let (d_x, d_out) = cache.ensure_scratch(cols * 4, rows * 4)?;
+        let h2d_rc = unsafe { airtier_cuda_h2d_async(d_x, x.as_ptr(), cols * 4) };
+        if h2d_rc != 0 {
             return Some(Err(BackendError::CudaUnavailable));
         }
 
-        // Allocate output buffer on device
-        let d_out = unsafe { airtier_cuda_alloc(rows * 4) };
-        if d_out.is_null() {
-            unsafe { airtier_cuda_free(d_x) };
-            return Some(Err(BackendError::CudaUnavailable));
-        }
-
-        // Ensure the CUDA stream is initialized before kernel launch.
-        unsafe { airtier_cuda_ensure_stream() };
-
-        // Run device-resident matvec
         let rc = unsafe {
             airtier_cuda_matvec_dev_no_host(
                 *d_w as *const c_void,
                 ty_code,
-                d_x as *mut c_void,
-                d_out as *mut c_void,
+                d_x,
+                d_out,
                 rows as i32,
                 cols as i32,
             )
         };
-
-        // Synchronize device to ensure kernel completion before download.
-        unsafe { airtier_cuda_device_synchronize() };
-
-        // Download result
-        if rc == 0 {
-            unsafe {
-                airtier_cuda_download_host(
-                    d_out as *const c_void,
-                    out.as_mut_ptr() as *mut c_void,
-                    rows * 4,
-                )
-            };
+        if rc != 0 {
+            return Some(Err(BackendError::CudaUnavailable));
         }
 
-        // Cleanup
-        unsafe { airtier_cuda_free(d_x) };
-        unsafe { airtier_cuda_free(d_out) };
-
-        if rc != 0 {
+        let d2h_rc = unsafe { airtier_cuda_d2h_sync(d_out, out.as_mut_ptr(), rows * 4) };
+        if d2h_rc != 0 {
             Some(Err(BackendError::CudaUnavailable))
         } else {
             Some(Ok(()))
