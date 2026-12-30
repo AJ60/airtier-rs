@@ -304,6 +304,41 @@ fn iq2_s_parity() {
 }
 
 #[test]
+fn iq4_xs_parity() {
+    let cpu = CpuBackend::new();
+    let cuda = CudaBackend::new(64 * 1024 * 1024).expect("CUDA backend unavailable");
+    let rows = 256usize;
+    let cols = 768usize;
+    let blocks_per_row = cols / 256;
+    let row_bytes = blocks_per_row * 136;
+    let mut w = vec![0u8; rows * row_bytes];
+    let mut rng = Rng(0x4140_5358_1234_ABCD);
+    for row in w.chunks_exact_mut(row_bytes) {
+        for blk in row.chunks_exact_mut(136) {
+            let d = half::f16::from_f32(0.02 + rng.next_f32().abs() * 0.05);
+            blk[0..2].copy_from_slice(&d.to_le_bytes());
+            for b in &mut blk[2..] {
+                *b = (rng.0 & 0xFF) as u8;
+                rng.0 ^= rng.0 >> 12; rng.0 ^= rng.0 << 25; rng.0 ^= rng.0 >> 27;
+            }
+        }
+    }
+    let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+    let mut out_cpu = vec![0.0f32; rows];
+    let mut out_gpu = vec![0.0f32; rows];
+    cpu.matvec(&w, GgmlType::IQ4XS, rows, cols, &x, &mut out_cpu).unwrap();
+    cuda.matvec(&w, GgmlType::IQ4XS, rows, cols, &x, &mut out_gpu).unwrap();
+    let mut worst = 0.0f32;
+    for i in 0..rows {
+        let s = out_cpu[i].abs().max(1.0);
+        let rel = (out_gpu[i] - out_cpu[i]).abs() / s;
+        worst = worst.max(rel);
+        assert!(rel <= 1e-3, "IQ4_XS row {i}: gpu={} cpu={} rel={rel}", out_gpu[i], out_cpu[i]);
+    }
+    eprintln!("OK: IQ4_XS parity rows={rows} cols={cols} worst_rel_err={worst:.2e}");
+}
+
+#[test]
 fn mxfp4_parity() {
     let cuda = match CudaBackend::new(256 * 1024 * 1024) {
         Ok(c) => c,

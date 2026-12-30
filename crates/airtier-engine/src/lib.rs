@@ -310,6 +310,10 @@ pub trait ForwardEngine {
     ) -> Result<Vec<u32>, EngineError> {
         Ok(Vec::new())
     }
+    /// Sync MTP layer's RAM KV history after a speculative verify round (only updates accepted tokens).
+    fn sync_mtp_kv_after_verify(&mut self, _accepted_tokens: &[u32], _start_pos: usize) {}
+    /// Reset recurrent SSM/conv states and MTP KV history for a fresh conversation.
+    fn reset_session(&mut self) {}
     /// Batched multi-token forward reading model weights ONCE per chunk (up to 8 tokens).
     /// When `save_states` is true, returns `(logits_per_token, snap_after_each_token)` so
     /// speculative verification can roll back on rejection with zero replay passes.
@@ -414,6 +418,12 @@ impl<'a, B: ComputeBackend> ForwardEngine for NemochonkEngine<'a, B> {
         k: usize,
     ) -> Result<Vec<u32>, EngineError> {
         NemochonkEngine::draft_mtp(self, cur_tok, start_pos, k)
+    }
+    fn sync_mtp_kv_after_verify(&mut self, accepted_tokens: &[u32], start_pos: usize) {
+        NemochonkEngine::sync_mtp_kv_after_verify(self, accepted_tokens, start_pos);
+    }
+    fn reset_session(&mut self) {
+        NemochonkEngine::reset_session(self);
     }
     fn forward_tokens_batch(
         &mut self,
@@ -963,10 +973,14 @@ pub struct NemochonkEngine<'a, B: ComputeBackend> {
     exp_vram_swaps: u64,
     /// Enable pinning once the trunk & `output.weight` have finished uploading at pos == 0.
     trunk_warmed: bool,
+    /// Set when a persistent expert-heat cache was loaded and awaits post-trunk pre-pinning.
+    warm_pending: bool,
     /// Reusable pre-allocated per-token snapshot buffers for zero-alloc speculative rollback.
     batch_snaps: Vec<EngineSnapshot>,
     /// Pre-`output_norm` collapsed hyper-connection hidden state for MTP drafting.
     last_hidden: Vec<f32>,
+    /// Hidden state saved immediately prior to the latest `forward_tokens_batch` call.
+    mtp_pre_batch_hidden: Vec<f32>,
     /// Per-token hidden states saved during `forward_tokens_batch`.
     batch_hiddens: Vec<Vec<f32>>,
     /// Optional attached NemoChonk NextN MTP drafter (`blk.40`, `MXFP4` experts + RAM KV).
@@ -1002,7 +1016,7 @@ impl<'a> NemochonkMtpState<'a> {
         dim: usize,
         w_scale: f32,
         max_seq_len: usize,
-        kv_precision: KvPrecision,
+        _kv_precision: KvPrecision,
     ) -> Result<Self, EngineError> {
         let block_count = mtp_gguf
             .metadata
@@ -1224,8 +1238,10 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             exp_vram_pinned: 0,
             exp_vram_swaps: 0,
             trunk_warmed: false,
+            warm_pending: false,
             batch_snaps: Vec::new(),
             last_hidden: vec![0.0f32; dim],
+            mtp_pre_batch_hidden: vec![0.0f32; dim],
             batch_hiddens: Vec::new(),
             mtp: None,
         })
@@ -1243,6 +1259,357 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         mtp.warmup_vram(&self.backend);
         self.mtp = Some(mtp);
         Ok(())
+    }
+
+    /// Reset recurrent GDP/conv states and MTP KV history for a fresh conversation.
+    pub fn reset_session(&mut self) {
+        for s in &mut self.ssm_states {
+            s.fill(0.0);
+        }
+        for c in &mut self.conv_states {
+            c.fill(0.0);
+        }
+        self.last_hidden.fill(0.0);
+        self.mtp_pre_batch_hidden.fill(0.0);
+        self.batch_hiddens.clear();
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.k_hist.clear();
+            mtp.v_hist.clear();
+        }
+    }
+
+    /// Release all paged KV blocks leased by `block_table` and clear the table.
+    pub fn release_kv_blocks(&mut self, block_table: &mut Vec<usize>) {
+        for b in block_table.drain(..) {
+            self.kv_cache.release_block(b);
+        }
+    }
+
+    /// Return `(prefix_hits, prefix_misses, allocated_blocks, active_leases)` for `/health`.
+    pub fn kv_stats(&self) -> (usize, usize, usize, usize) {
+        (
+            self.kv_cache.prefix_hits,
+            self.kv_cache.prefix_misses,
+            self.kv_cache.allocated_blocks(),
+            self.kv_cache.active_leases(),
+        )
+    }
+
+    /// Serialize `(tokens, ssm_states, conv_states)` into an `ATSN` v1 byte blob for SSD parking.
+    pub fn export_session_state(&self, tokens: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(20 + tokens.len() * 4);
+        out.extend_from_slice(b"ATSN");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.ssm_states.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.conv_states.len() as u32).to_le_bytes());
+        for &t in tokens {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        for s in &self.ssm_states {
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            for &v in s {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for c in &self.conv_states {
+            out.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            for &v in c {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Deserialize an `ATSN` v1 byte blob into `(tokens, ssm_states, conv_states)`.
+    pub fn import_session_state(&mut self, data: &[u8]) -> Option<Vec<u32>> {
+        if data.len() < 20 || &data[0..4] != b"ATSN" {
+            return None;
+        }
+        let ver = u32::from_le_bytes(data[4..8].try_into().ok()?);
+        let n_tok = u32::from_le_bytes(data[8..12].try_into().ok()?) as usize;
+        let n_ssm = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
+        let n_conv = u32::from_le_bytes(data[16..20].try_into().ok()?) as usize;
+        if ver != 1 || n_ssm != self.ssm_states.len() || n_conv != self.conv_states.len() {
+            return None;
+        }
+        let mut off = 20usize;
+        let tok_bytes = n_tok.checked_mul(4)?;
+        if off.checked_add(tok_bytes)? > data.len() {
+            return None;
+        }
+        let mut tokens = Vec::with_capacity(n_tok);
+        for _ in 0..n_tok {
+            tokens.push(u32::from_le_bytes(data[off..off + 4].try_into().ok()?));
+            off += 4;
+        }
+        let mut new_ssm = Vec::with_capacity(n_ssm);
+        for i in 0..n_ssm {
+            if off + 4 > data.len() {
+                return None;
+            }
+            let len = u32::from_le_bytes(data[off..off + 4].try_into().ok()?) as usize;
+            off += 4;
+            if len != self.ssm_states[i].len() || off.checked_add(len.checked_mul(4)?)? > data.len() {
+                return None;
+            }
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                v.push(f32::from_le_bytes(data[off..off + 4].try_into().ok()?));
+                off += 4;
+            }
+            new_ssm.push(v);
+        }
+        let mut new_conv = Vec::with_capacity(n_conv);
+        for i in 0..n_conv {
+            if off + 4 > data.len() {
+                return None;
+            }
+            let len = u32::from_le_bytes(data[off..off + 4].try_into().ok()?) as usize;
+            off += 4;
+            if len != self.conv_states[i].len() || off.checked_add(len.checked_mul(4)?)? > data.len() {
+                return None;
+            }
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                v.push(f32::from_le_bytes(data[off..off + 4].try_into().ok()?));
+                off += 4;
+            }
+            new_conv.push(v);
+        }
+        self.ssm_states = new_ssm;
+        self.conv_states = new_conv;
+        Some(tokens)
+    }
+
+    /// Cheaply populate MTP's RAM KV entry at `pos` (only `eh_proj` + `attn_k` + `attn_v`, no MoE).
+    fn mtp_fill_kv(&mut self, token_id: u32, prev_h: Option<&[f32]>, pos: usize) {
+        let Some(mut mtp) = self.mtp.take() else {
+            return;
+        };
+        let dim = self.config.dim;
+        let rms_eps = self.config.rms_norm_eps;
+        let l = mtp.layer_idx;
+        let mut k = [0.0f32; 256];
+        let mut v = [0.0f32; 256];
+        if let Some(ph) = prev_h {
+            let mut emb = vec![0.0f32; dim];
+            if self.load_embedding(token_id, &mut emb).is_ok() {
+                let mut e_n = vec![0.0f32; dim];
+                let mut h_n = vec![0.0f32; dim];
+                if self.backend.rmsnorm(&emb, &mtp.enorm, rms_eps, &mut e_n).is_ok()
+                    && self.backend.rmsnorm(ph, &mtp.hnorm, rms_eps, &mut h_n).is_ok()
+                {
+                    let mut eh = Vec::with_capacity(dim * 2);
+                    eh.extend_from_slice(&e_n);
+                    eh.extend_from_slice(&h_n);
+                    let eh_name = format!("blk.{l}.nextn.eh_proj.weight");
+                    let kn = format!("blk.{l}.attn_k.weight");
+                    let vn = format!("blk.{l}.attn_v.weight");
+                    if let (Some(eh_i), Some(eh_b), Some(ki), Some(kb), Some(vi), Some(vb)) = (
+                        mtp.gguf.tensors.get(&eh_name),
+                        mtp.gguf.tensor_bytes(&eh_name),
+                        mtp.gguf.tensors.get(&kn),
+                        mtp.gguf.tensor_bytes(&kn),
+                        mtp.gguf.tensors.get(&vn),
+                        mtp.gguf.tensor_bytes(&vn),
+                    ) {
+                        let mut x = vec![0.0f32; dim];
+                        let mut x_norm = vec![0.0f32; dim];
+                        if self.backend.matvec(eh_b, eh_i.ggml_type, dim, dim * 2, &eh, &mut x).is_ok()
+                            && self.backend.rmsnorm(&x, &mtp.attn_norm, rms_eps, &mut x_norm).is_ok()
+                        {
+                            let mut ops: [(&[u8], GgmlType, usize, &mut [f32]); 2] = [
+                                (kb, ki.ggml_type, 256, &mut k),
+                                (vb, vi.ggml_type, 256, &mut v),
+                            ];
+                            let _ = self.backend.matvec_batch_same_x(&x_norm, &mut ops);
+                        }
+                    }
+                }
+            }
+        }
+        if pos >= mtp.k_hist.len() {
+            mtp.k_hist.resize(pos + 1, [0.0f32; 256]);
+            mtp.v_hist.resize(pos + 1, [0.0f32; 256]);
+        }
+        mtp.k_hist[pos] = k;
+        mtp.v_hist[pos] = v;
+        self.mtp = Some(mtp);
+    }
+
+    /// Update MTP's RAM KV history for accepted tokens after a speculative verify batch
+    /// and truncate any rejected draft tail so future `draft_mtp` calls see exact target KV.
+    pub fn sync_mtp_kv_after_verify(&mut self, accepted_tokens: &[u32], start_pos: usize) {
+        if self.mtp.is_none() || accepted_tokens.is_empty() {
+            return;
+        }
+        let pre_h = self.mtp_pre_batch_hidden.clone();
+        for (i, &tok) in accepted_tokens.iter().enumerate() {
+            let pos = start_pos + i;
+            let prev_h = if pos == 0 {
+                None
+            } else if i == 0 {
+                Some(pre_h.clone())
+            } else {
+                self.batch_hiddens.get(i - 1).cloned()
+            };
+            self.mtp_fill_kv(tok, prev_h.as_deref(), pos);
+        }
+        if let Some(ref mut mtp) = self.mtp {
+            let keep = start_pos + accepted_tokens.len();
+            if mtp.k_hist.len() > keep {
+                mtp.k_hist.truncate(keep);
+                mtp.v_hist.truncate(keep);
+            }
+        }
+    }
+
+    /// Compute the default persistent expert-heat cache path for a model file:
+    /// `~/.airtier/cache/<stem>_<file_len_hex>.experts`.
+    pub fn default_expert_cache_path(model_path: &std::path::Path) -> std::path::PathBuf {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let stem = model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model");
+        let safe_stem: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let flen = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+        home.join(".airtier")
+            .join("cache")
+            .join(format!("{safe_stem}_{flen:x}.experts"))
+    }
+
+    /// Load persistent expert-heat counts (`ATEX` v1), decaying prior counts by `>> 1` so stale
+    /// workloads age out gracefully. Pre-pinning executes automatically after the trunk warms.
+    pub fn load_expert_heat_cache(&mut self, path: &std::path::Path) -> std::io::Result<usize> {
+        let data = std::fs::read(path)?;
+        if data.len() < 16 || &data[0..4] != b"ATEX" {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad ATEX header"));
+        }
+        let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let n_layers = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let n_exp = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+        if version != 1 || n_layers != self.expert_hits.len() || n_exp == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "ATEX geometry mismatch"));
+        }
+        let expected = 16 + n_layers * n_exp * 4;
+        if data.len() < expected || self.expert_hits.first().map(|r| r.len()).unwrap_or(0) != n_exp {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "ATEX size mismatch"));
+        }
+        let mut loaded = 0usize;
+        let mut off = 16usize;
+        for l in 0..n_layers {
+            for e in 0..n_exp {
+                let raw = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                off += 4;
+                let decayed = raw >> 1;
+                if decayed > 0 {
+                    self.expert_hits[l][e] = decayed;
+                    loaded += 1;
+                }
+            }
+        }
+        if loaded > 0 {
+            self.warm_pending = true;
+        }
+        Ok(loaded)
+    }
+
+    /// Save per-layer expert-heat counts (`ATEX` v1) to disk.
+    pub fn save_expert_heat_cache(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let n_layers = self.expert_hits.len();
+        let n_exp = self.expert_hits.first().map(|r| r.len()).unwrap_or(0);
+        if n_layers == 0 || n_exp == 0 {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut buf = Vec::with_capacity(16 + n_layers * n_exp * 4);
+        buf.extend_from_slice(b"ATEX");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&(n_layers as u32).to_le_bytes());
+        buf.extend_from_slice(&(n_exp as u32).to_le_bytes());
+        for row in &self.expert_hits {
+            for &c in row {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        std::fs::write(path, buf)
+    }
+
+    /// Pre-pin the globally hottest CUDA-supported experts into spare VRAM after trunk warm-up.
+    pub fn warm_pinned_experts_from_heat(&mut self) -> usize {
+        self.warm_pending = false;
+        if self.backend.remaining_vram_bytes() == 0 {
+            return 0;
+        }
+        let thresh = pin_threshold();
+        let mut cands: Vec<(u32, usize, usize)> = Vec::new();
+        for (l, row) in self.expert_hits.iter().enumerate() {
+            for (e, &h) in row.iter().enumerate() {
+                if h >= thresh && !self.expert_pinned[l][e] {
+                    cands.push((h, l, e));
+                }
+            }
+        }
+        if cands.is_empty() {
+            return 0;
+        }
+        cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut pinned_now = 0usize;
+        for (_, l, e) in cands {
+            let up_name = format!("blk.{l}.ffn_up_exps.weight");
+            let dn_name = format!("blk.{l}.ffn_down_exps.weight");
+            let (Some(ui), Some(di), Some(ub), Some(db)) = (
+                self.gguf.tensors.get(&up_name),
+                self.gguf.tensors.get(&dn_name),
+                self.gguf.tensor_bytes(&up_name),
+                self.gguf.tensor_bytes(&dn_name),
+            ) else {
+                continue;
+            };
+            let ok = matches!(
+                ui.ggml_type,
+                GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+                    | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
+                    | GgmlType::IQ4XS | GgmlType::MXFP4
+            ) && matches!(
+                di.ggml_type,
+                GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+                    | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
+                    | GgmlType::IQ4XS | GgmlType::MXFP4
+            );
+            if !ok {
+                continue;
+            }
+            let n_exp = self.expert_pinned[l].len().max(1);
+            let us = ub.len() / n_exp;
+            let ds = db.len() / n_exp;
+            if self.backend.remaining_vram_bytes() < us + ds {
+                break;
+            }
+            if e * us + us <= ub.len() && e * ds + ds <= db.len() {
+                let up_s = &ub[e * us..(e + 1) * us];
+                let dn_s = &db[e * ds..(e + 1) * ds];
+                if self.backend.cache_weight_if_fits(up_s) {
+                    if self.backend.cache_weight_if_fits(dn_s) {
+                        self.mark_expert_pinned(l, e);
+                        pinned_now += 1;
+                    } else {
+                        self.backend.free_weight(up_s);
+                    }
+                }
+            }
+        }
+        pinned_now
     }
 
     /// Draft `k` tokens autoregressively using the attached NextN MTP layer.
@@ -1406,6 +1773,12 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 let mut expert_buf = vec![0.0f32; top_k * latent_dim];
 
                 let backend_ref = &self.backend;
+                let mut pf: Vec<&[u8]> = Vec::with_capacity(top_k * 2);
+                for &(eid, _) in &wv {
+                    pf.push(&ub[eid * us..(eid + 1) * us]);
+                    pf.push(&db[eid * ds..(eid + 1) * ds]);
+                }
+                airtier_format::prefetch_slices(&pf);
                 std::thread::scope(|scope| {
                     let h_cpu = scope.spawn(|| {
                         expert_buf
@@ -1603,6 +1976,11 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         }
 
         // Collapse final hyper-connection streams and project logits.
+        let prev_h = if self.mtp.is_some() && pos > 0 {
+            Some(self.last_hidden.clone())
+        } else {
+            None
+        };
         hc_read_streams(&hc_streams, &self.hc_head_read, &mut x);
         if self.last_hidden.len() == dim {
             self.last_hidden.copy_from_slice(&x);
@@ -1621,6 +1999,15 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let mut logits = vec![0.0f32; vocab_size];
         self.backend_proj(lm_head_name, vocab_size, dim, &x_norm, &mut logits)?;
         self.trunk_warmed = true;
+        if self.warm_pending {
+            let n = self.warm_pinned_experts_from_heat();
+            if n > 0 {
+                eprintln!("[airtier] expert-heat cache pre-pinned {n} hot experts into VRAM");
+            }
+        }
+        if self.mtp.is_some() {
+            self.mtp_fill_kv(token_id, prev_h.as_deref(), pos);
+        }
         if let Some(t) = t_lm {
             let ms_lm = t.elapsed().as_secs_f64() * 1000.0;
             let ms_tot = t_total.elapsed().as_secs_f64() * 1000.0;
@@ -1809,6 +2196,11 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             }
         }
 
+        if self.mtp_pre_batch_hidden.len() == dim {
+            self.mtp_pre_batch_hidden.copy_from_slice(&self.last_hidden);
+        } else {
+            self.mtp_pre_batch_hidden = self.last_hidden.clone();
+        }
         self.batch_hiddens.resize(nb, Vec::new());
         for b in 0..nb {
             hc_read_streams(&hc_streams[b], &self.hc_head_read, &mut x);
@@ -1839,6 +2231,27 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             self.backend.matvec_batch_same_xs(&xs, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
         }
         self.trunk_warmed = true;
+        if self.warm_pending {
+            let n = self.warm_pinned_experts_from_heat();
+            if n > 0 {
+                eprintln!("[airtier] expert-heat cache pre-pinned {n} hot experts into VRAM");
+            }
+        }
+        if !save_states && self.mtp.is_some() {
+            let pre_h = self.mtp_pre_batch_hidden.clone();
+            let hiddens_copy = self.batch_hiddens.clone();
+            for b in 0..nb {
+                let pos = start_pos + b;
+                let prev_h = if pos == 0 {
+                    None
+                } else if b == 0 {
+                    Some(pre_h.as_slice())
+                } else {
+                    hiddens_copy.get(b - 1).map(|v| v.as_slice())
+                };
+                self.mtp_fill_kv(token_ids[b], prev_h, pos);
+            }
+        }
         if let Some(t) = t_lm {
             eprintln!(
                 "[nemo-batch nb={nb} pos={start_pos} snap={save_states}] total={:.1}ms ({:.1}ms/tok) | gdp={ms_gdp:.1} mqa={ms_mqa:.1} dense={ms_dn:.1} moe={ms_moe:.1} lm_head={:.1}",
@@ -1933,10 +2346,12 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             ui.ggml_type,
             GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
                 | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
+                | GgmlType::IQ4XS | GgmlType::MXFP4
         ) && matches!(
             di.ggml_type,
             GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
                 | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
+                | GgmlType::IQ4XS | GgmlType::MXFP4
         );
 
         let mut gpu_items: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
@@ -1988,6 +2403,16 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             gpu_total_x += uses.len();
         }
         let mut gpu_exp_outs = vec![0.0f32; gpu_total_x * latent_dim];
+
+        // Batch-prefetch cold CPU expert slices via OS virtual memory hint before compute.
+        if !cpu_items.is_empty() {
+            let mut pf: Vec<&[u8]> = Vec::with_capacity(cpu_items.len() * 2);
+            for &(eid, _) in &cpu_items {
+                pf.push(&ub[eid * us..(eid + 1) * us]);
+                pf.push(&db[eid * ds..(eid + 1) * ds]);
+            }
+            airtier_format::prefetch_slices(&pf);
+        }
 
         // Overlap parallel CPU unique experts (each weight row read ONCE!) with batched GPU call!
         let backend_ref = &self.backend;
@@ -2249,6 +2674,8 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 | GgmlType::IQ2XS
                 | GgmlType::IQ2S
                 | GgmlType::IQ1S
+                | GgmlType::IQ4XS
+                | GgmlType::MXFP4
         ) && matches!(
             di.ggml_type,
             GgmlType::F32
@@ -2260,6 +2687,8 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 | GgmlType::IQ2XS
                 | GgmlType::IQ2S
                 | GgmlType::IQ1S
+                | GgmlType::IQ4XS
+                | GgmlType::MXFP4
         );
         for (slot, &(eid, _)) in weights.iter().enumerate() {
             self.exp_vram_total += 1;
@@ -2285,6 +2714,16 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             } else {
                 cpu_slots.push((slot, eid));
             }
+        }
+
+        // Batch-prefetch cold CPU expert slices via OS virtual memory hint before compute.
+        if !cpu_slots.is_empty() {
+            let mut pf: Vec<&[u8]> = Vec::with_capacity(cpu_slots.len() * 2);
+            for &(_, eid) in &cpu_slots {
+                pf.push(&ub[eid * us..(eid + 1) * us]);
+                pf.push(&db[eid * ds..(eid + 1) * ds]);
+            }
+            airtier_format::prefetch_slices(&pf);
         }
 
         // Borrow backend + read-only fields cleanly for parallel CPU+GPU overlap.
@@ -3556,6 +3995,7 @@ impl<'a, B: ComputeBackend> ComputeBackend for NemochonkEngine<'a, B> {
     ) -> Result<(), BackendError> {
         self.backend.mamba2_conv1d_step(weight, x, conv_state, x_conv, conv_kernel)
     }
+    #[allow(non_snake_case)]
     fn mamba2_ssm_step(
         &self,
         _A: &[f32],

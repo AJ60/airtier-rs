@@ -23,16 +23,21 @@ pub enum KvError {
 pub enum KvPrecision {
     F16,
     Q8_0,
+    Q4_0,
 }
 
 impl KvPrecision {
-    /// Bytes required per element (approximate for Q8_0 including per-32 f16 scale).
+    /// Bytes required per element (approximate for quantized formats including per-32 f16 scale).
     pub fn bytes_per_element(self, dim: usize) -> usize {
         match self {
             Self::F16 => dim * 2,
             Self::Q8_0 => {
                 let blocks = (dim + 31) / 32;
                 blocks * 34
+            }
+            Self::Q4_0 => {
+                let blocks = (dim + 31) / 32;
+                blocks * 18
             }
         }
     }
@@ -42,6 +47,7 @@ impl KvPrecision {
 enum StoredVector {
     F16(Vec<f16>),
     Q8_0 { scales: Vec<f16>, quants: Vec<i8> },
+    Q4_0 { scales: Vec<f16>, packed: Vec<u8> },
 }
 
 impl StoredVector {
@@ -64,6 +70,29 @@ impl StoredVector {
                 }
                 Self::Q8_0 { scales, quants }
             }
+            KvPrecision::Q4_0 => {
+                let num_blocks = (src.len() + 31) / 32;
+                let mut scales = Vec::with_capacity(num_blocks);
+                let mut packed = Vec::with_capacity(num_blocks * 16);
+                for chunk in src.chunks(32) {
+                    let amax = chunk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                    let d = if amax > 0.0 { amax / 7.0 } else { 0.0 };
+                    let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+                    scales.push(f16::from_f32(d));
+                    for i in 0..16 {
+                        let q0 = chunk
+                            .get(i)
+                            .map(|&v| ((v * inv_d).round().clamp(-8.0, 7.0) as i8 + 8) as u8)
+                            .unwrap_or(8);
+                        let q1 = chunk
+                            .get(i + 16)
+                            .map(|&v| ((v * inv_d).round().clamp(-8.0, 7.0) as i8 + 8) as u8)
+                            .unwrap_or(8);
+                        packed.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                    }
+                }
+                Self::Q4_0 { scales, packed }
+            }
         }
     }
 
@@ -81,6 +110,21 @@ impl StoredVector {
                     let d = scales[b].to_f32();
                     for (o, &q) in dst_chunk.iter_mut().zip(q_chunk.iter()) {
                         *o = (q as f32) * d;
+                    }
+                }
+            }
+            Self::Q4_0 { scales, packed } => {
+                for (b, (p_chunk, dst_chunk)) in
+                    packed.chunks(16).zip(dst.chunks_mut(32)).enumerate()
+                {
+                    let d = scales[b].to_f32();
+                    for (i, &byte) in p_chunk.iter().enumerate() {
+                        if let Some(o) = dst_chunk.get_mut(i) {
+                            *o = ((byte & 0x0F) as i32 - 8) as f32 * d;
+                        }
+                        if let Some(o) = dst_chunk.get_mut(i + 16) {
+                            *o = ((byte >> 4) as i32 - 8) as f32 * d;
+                        }
                     }
                 }
             }
@@ -520,6 +564,25 @@ pub fn hash_block(prev_hash: u64, tokens: &[u32]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q4_0_roundtrip_and_memory() {
+        let mut cache = PagedKvCache::new(2, 64, 64, 16, KvPrecision::Q4_0);
+        let mut bt = vec![cache.allocate_block().unwrap()];
+        let k: Vec<f32> = (0..64).map(|i| (i as f32 - 31.5) * 0.1).collect();
+        let v: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.17).sin() * 2.0).collect();
+        cache.write_kv(&mut bt, 0, 0, &k, &v).unwrap();
+        let mut k_out = vec![0.0f32; 64];
+        let mut v_out = vec![0.0f32; 64];
+        cache.read_k(&bt, 0, 0, &mut k_out).unwrap();
+        cache.read_v(&bt, 0, 0, &mut v_out).unwrap();
+        for i in 0..64 {
+            assert!((k_out[i] - k[i]).abs() <= 0.25, "k[{i}]: got={} ref={}", k_out[i], k[i]);
+            assert!((v_out[i] - v[i]).abs() <= 0.20, "v[{i}]: got={} ref={}", v_out[i], v[i]);
+        }
+        assert_eq!(KvPrecision::Q4_0.bytes_per_element(256), 144);
+        assert!(KvPrecision::Q4_0.bytes_per_element(256) < KvPrecision::Q8_0.bytes_per_element(256));
+    }
 
     #[test]
     fn q8_0_roundtrip_accuracy() {

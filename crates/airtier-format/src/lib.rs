@@ -348,6 +348,23 @@ impl GgufFile {
         Some(&self.mmap[start..end])
     }
 
+    /// Issue an OS virtual-memory prefetch hint for a byte range inside this mapped GGUF.
+    /// Uses `PrefetchVirtualMemory` on Windows and `madvise(MADV_WILLNEED)` on Linux/macOS.
+    pub fn prefetch_range(&self, offset: usize, len: usize) {
+        if let Some(end) = offset.checked_add(len) {
+            if end <= self.mmap.len() && len > 0 {
+                prefetch_slice(&self.mmap[offset..end]);
+            }
+        }
+    }
+
+    /// Issue an OS prefetch hint for a named tensor's mapped byte range.
+    pub fn prefetch_tensor(&self, name: &str) {
+        if let Some(bytes) = self.tensor_bytes(name) {
+            prefetch_slice(bytes);
+        }
+    }
+
     pub fn summary(&self) -> GgufSummary {
         let arch = self
             .metadata
@@ -456,6 +473,83 @@ impl MultipartGguf {
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         let &idx = self.tensor_to_shard.get(name)?;
         self.shards[idx].tensors.get(name)
+    }
+
+    /// Issue an OS prefetch hint for a named tensor across multi-part GGUF shards.
+    pub fn prefetch_tensor(&self, name: &str) {
+        if let Some(bytes) = self.tensor_bytes(name) {
+            prefetch_slice(bytes);
+        }
+    }
+}
+
+/// Hint the OS to asynchronously fault a single mapped byte slice into RAM.
+#[inline]
+pub fn prefetch_slice(slice: &[u8]) {
+    if slice.is_empty() {
+        return;
+    }
+    prefetch_slices(&[slice]);
+}
+
+/// Hint the OS to asynchronously fault multiple mapped byte slices in one syscall (when supported).
+pub fn prefetch_slices(slices: &[&[u8]]) {
+    if slices.is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Win32MemoryRangeEntry {
+            virtual_address: *const core::ffi::c_void,
+            number_of_bytes: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn PrefetchVirtualMemory(
+                h_process: *mut core::ffi::c_void,
+                number_of_entries: usize,
+                virtual_addresses: *const Win32MemoryRangeEntry,
+                flags: u32,
+            ) -> i32;
+        }
+        let entries: Vec<Win32MemoryRangeEntry> = slices
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| Win32MemoryRangeEntry {
+                virtual_address: s.as_ptr() as *const core::ffi::c_void,
+                number_of_bytes: s.len(),
+            })
+            .collect();
+        if !entries.is_empty() {
+            unsafe {
+                let _ = PrefetchVirtualMemory(
+                    GetCurrentProcess(),
+                    entries.len(),
+                    entries.as_ptr(),
+                    0,
+                );
+            }
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        const MADV_WILLNEED: i32 = 3;
+        unsafe extern "C" {
+            fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        for s in slices {
+            if !s.is_empty() {
+                unsafe {
+                    let _ = madvise(s.as_ptr() as *mut core::ffi::c_void, s.len(), MADV_WILLNEED);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = slices;
     }
 }
 

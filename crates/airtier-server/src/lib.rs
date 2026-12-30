@@ -2,7 +2,11 @@ mod chat_format;
 
 use airtier_backend::{CpuBackend, DynamicBackend};
 use airtier_engine::grammar::JsonConstraint;
-use airtier_engine::{DecodeState, GgufTokenizer, SamplingParams, TransformerEngine, sample_token};
+use airtier_engine::speculative::{NgramDrafter, verify_draft_greedy};
+use airtier_engine::{
+    DecodeState, ForwardEngine, GgufTokenizer, NemochonkEngine, SamplingParams, TransformerEngine,
+    sample_token,
+};
 use airtier_format::GgufFile;
 use airtier_kv::KvPrecision;
 use axum::extract::State;
@@ -14,19 +18,114 @@ use axum::{Json, Router};
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
 /// Upper bound on a single request's `max_tokens`, so a hostile or buggy client cannot ask
 /// the server to spin for an unbounded amount of work.
 const MAX_MAX_TOKENS: usize = 1_000_000;
 
+/// Speculative decoding & SSD conversation-parking options for `airtier serve`.
+#[derive(Debug, Clone)]
+pub struct ServerSpecConfig {
+    pub mode: String,
+    pub draft_k: usize,
+    pub idle_secs: u64,
+    pub expert_cache_path: Option<PathBuf>,
+    pub session_park_path: Option<PathBuf>,
+}
+
+impl Default for ServerSpecConfig {
+    fn default() -> Self {
+        Self {
+            mode: "none".to_string(),
+            draft_k: 4,
+            idle_secs: 0,
+            expert_cache_path: None,
+            session_park_path: None,
+        }
+    }
+}
+
+pub struct NemochonkServerState {
+    pub engine: NemochonkEngine<'static, DynamicBackend>,
+    pub session_tokens: Vec<u32>,
+    pub session_blocks: Vec<usize>,
+    pub last_used: Instant,
+    pub parked: bool,
+    pub expert_cache_path: Option<PathBuf>,
+    pub session_park_path: Option<PathBuf>,
+}
+
+impl NemochonkServerState {
+    /// Park the active recurrent session state to SSD and release Tier 2 RAM KV blocks.
+    pub fn park_to_ssd(&mut self) -> std::io::Result<bool> {
+        if self.parked || self.session_tokens.is_empty() {
+            return Ok(false);
+        }
+        let Some(ref path) = self.session_park_path else {
+            return Ok(false);
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let blob = self.engine.export_session_state(&self.session_tokens);
+        std::fs::write(path, blob)?;
+        self.engine.release_kv_blocks(&mut self.session_blocks);
+        self.engine.reset_session();
+        self.parked = true;
+        Ok(true)
+    }
+
+    /// Reset in-RAM state and release any active KV blocks.
+    pub fn clear_session(&mut self) {
+        self.engine.release_kv_blocks(&mut self.session_blocks);
+        self.engine.reset_session();
+        self.session_tokens.clear();
+        self.parked = false;
+    }
+}
+
+pub enum ServerEngine {
+    Transformer(TransformerEngine<'static, DynamicBackend>),
+    Nemochonk(Box<NemochonkServerState>),
+}
+
+impl ServerEngine {
+    pub fn kv_prefix_hits(&self) -> usize {
+        match self {
+            Self::Transformer(t) => t.kv_cache.prefix_hits,
+            Self::Nemochonk(n) => n.engine.kv_stats().0,
+        }
+    }
+    pub fn kv_prefix_misses(&self) -> usize {
+        match self {
+            Self::Transformer(t) => t.kv_cache.prefix_misses,
+            Self::Nemochonk(n) => n.engine.kv_stats().1,
+        }
+    }
+    pub fn kv_allocated_blocks(&self) -> usize {
+        match self {
+            Self::Transformer(t) => t.kv_cache.allocated_blocks(),
+            Self::Nemochonk(n) => n.engine.kv_stats().2,
+        }
+    }
+    pub fn kv_active_leases(&self) -> usize {
+        match self {
+            Self::Transformer(t) => t.kv_cache.active_leases(),
+            Self::Nemochonk(n) => n.engine.kv_stats().3,
+        }
+    }
+}
+
 pub struct AppState {
     pub model_name: String,
     pub backend_name: &'static str,
-    pub engine: Mutex<TransformerEngine<'static, DynamicBackend>>,
+    pub engine: Mutex<ServerEngine>,
     pub tokenizer: GgufTokenizer,
+    pub spec: ServerSpecConfig,
 }
 
 #[derive(Debug, Serialize)]
@@ -590,9 +689,78 @@ pub fn build_state_with_backend(
     Ok(Arc::new(AppState {
         model_name,
         backend_name,
-        engine: Mutex::new(engine),
+        engine: Mutex::new(ServerEngine::Transformer(engine)),
         tokenizer,
+        spec: ServerSpecConfig::default(),
     }))
+}
+
+pub fn build_state_with_nemochonk(
+    model_name: String,
+    gguf: &'static GgufFile,
+    mtp_gguf: Option<&'static GgufFile>,
+    max_tokens: usize,
+    kv_precision: KvPrecision,
+    backend: DynamicBackend,
+    backend_name: &'static str,
+    spec: ServerSpecConfig,
+) -> Result<Arc<AppState>, airtier_engine::EngineError> {
+    let mut engine = NemochonkEngine::new(gguf, backend, max_tokens, kv_precision)?;
+    if let Some(ref cp) = spec.expert_cache_path {
+        if let Ok(loaded) = engine.load_expert_heat_cache(cp) {
+            if loaded > 0 {
+                eprintln!("[airtier] server loaded {loaded} warm expert-heat entries from {}", cp.display());
+            }
+        }
+    }
+    if let Some(mg) = mtp_gguf {
+        engine.attach_mtp(mg, max_tokens, kv_precision)?;
+    }
+    let tokenizer = GgufTokenizer::from_gguf(gguf, engine.config());
+    let expert_cache_path = spec.expert_cache_path.clone();
+    let session_park_path = spec.session_park_path.clone();
+    Ok(Arc::new(AppState {
+        model_name,
+        backend_name,
+        engine: Mutex::new(ServerEngine::Nemochonk(Box::new(NemochonkServerState {
+            engine,
+            session_tokens: Vec::new(),
+            session_blocks: Vec::new(),
+            last_used: Instant::now(),
+            parked: false,
+            expert_cache_path,
+            session_park_path,
+        }))),
+        tokenizer,
+        spec,
+    }))
+}
+
+/// Spawn a lightweight background task that parks idle NemoChonk sessions to SSD, freeing RAM KV.
+pub fn spawn_idle_parker(state: Arc<AppState>) {
+    let idle_secs = state.spec.idle_secs;
+    if idle_secs == 0 {
+        return;
+    }
+    let poll = std::time::Duration::from_secs(idle_secs.clamp(1, 10));
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(poll).await;
+            let mut guard = state.engine.lock().await;
+            if let ServerEngine::Nemochonk(ref mut n) = *guard {
+                if !n.parked
+                    && !n.session_tokens.is_empty()
+                    && n.last_used.elapsed().as_secs() >= idle_secs
+                {
+                    match n.park_to_ssd() {
+                        Ok(true) => eprintln!("[airtier] parked idle session ({} toks) to SSD", n.session_tokens.len()),
+                        Ok(false) => {}
+                        Err(e) => eprintln!("[airtier] warning: failed to park session: {e}"),
+                    }
+                }
+            }
+        }
+    });
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -611,10 +779,10 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
         model: state.model_name.clone(),
         engine: "airtier-rs",
         backend: state.backend_name,
-        kv_prefix_hits: engine.kv_cache.prefix_hits,
-        kv_prefix_misses: engine.kv_cache.prefix_misses,
-        kv_allocated_blocks: engine.kv_cache.allocated_blocks(),
-        kv_active_leases: engine.kv_cache.active_leases(),
+        kv_prefix_hits: engine.kv_prefix_hits(),
+        kv_prefix_misses: engine.kv_prefix_misses(),
+        kv_allocated_blocks: engine.kv_allocated_blocks(),
+        kv_active_leases: engine.kv_active_leases(),
     })
 }
 
@@ -736,6 +904,243 @@ pub fn render_chat_prompt(
             prompt
         }
     }
+}
+
+/// Generate a reply using `NemochonkEngine` with batched `nb=8` prefill, live exact-prefix
+/// session reuse, optional `ngram`/`mtp`/`auto` speculative decoding, and persistent expert-heat save.
+pub fn generate_chat_nemochonk(
+    state: &mut NemochonkServerState,
+    spec: &ServerSpecConfig,
+    tokenizer: &GgufTokenizer,
+    messages: &[ChatMessage],
+    params: &GenParams,
+    tools: &[ToolSpec],
+    emit: &mut dyn FnMut(&str) -> bool,
+) -> Result<GenResult, GenError> {
+    validate_request(messages, params).map_err(GenError::BadRequest)?;
+    let prompt = render_chat_prompt(
+        tokenizer,
+        messages,
+        tools,
+        params.json_mode,
+        params.tool_choice_forced,
+    );
+    let prompt_tokens = tokenizer.encode(&prompt, true);
+    if prompt_tokens.is_empty() {
+        return Err(GenError::BadRequest("prompt encodes to zero tokens".into()));
+    }
+
+    let can_reuse_live = !state.parked
+        && !state.session_tokens.is_empty()
+        && state.session_tokens.len() < prompt_tokens.len()
+        && prompt_tokens.starts_with(&state.session_tokens);
+
+    let (start_pos, cached_tokens) = if can_reuse_live {
+        (state.session_tokens.len(), state.session_tokens.len())
+    } else {
+        state.clear_session();
+        (0, 0)
+    };
+
+    let (prefill_logits, _) = state
+        .engine
+        .forward_tokens_batch(&mut state.session_blocks, &prompt_tokens[start_pos..], start_pos, false)
+        .map_err(|e| GenError::Engine(e.to_string()))?;
+    state.session_tokens = prompt_tokens.clone();
+    let mut logits = prefill_logits.into_iter().last().unwrap_or_default();
+
+    let sampling = SamplingParams {
+        temperature: params.temperature,
+        top_p: params.top_p,
+        seed: params.seed,
+    };
+    let mut rng = sampling.seed;
+    let mut text = String::new();
+    let mut completion_tokens = 0usize;
+    let mut finish_reason: &'static str = "length";
+    let mut decode_state = DecodeState::new();
+    let mut history = prompt_tokens.clone();
+    let mut pos = prompt_tokens.len();
+    let mut drafter = NgramDrafter::new(3, spec.draft_k.max(1));
+    let mut json_guard = if params.json_mode || (params.tool_choice_forced && !tools.is_empty()) {
+        Some(JsonConstraint::new_strict())
+    } else {
+        None
+    };
+
+    let mode = spec.mode.to_ascii_lowercase();
+    let has_mtp = state.engine.has_mtp();
+    let mtp_k = if mode == "auto" { 1 } else { spec.draft_k.max(1) };
+    let spec_enabled = json_guard.is_none()
+        && (mode == "ngram" || mode == "auto" || (mode == "mtp" && has_mtp) || (mode == "none" && has_mtp));
+
+    if let Some(guard) = &json_guard {
+        guard.mask_logits(&mut logits, |id| tokenizer.decode_token(id));
+    }
+    let mut cur_tok = sample_token(&logits, sampling, &mut rng);
+
+    while completion_tokens < params.max_tokens {
+        if cur_tok == tokenizer.eos_token_id || Some(cur_tok) == tokenizer.eot_token_id {
+            finish_reason = if flush_decode_tail(&mut decode_state, &mut json_guard, &mut text, emit) {
+                "stop"
+            } else {
+                "abort"
+            };
+            break;
+        }
+        let piece = decode_state.push_token(tokenizer, cur_tok);
+        if piece.is_empty() {
+            completion_tokens += 1;
+        } else {
+            if let Some(guard) = &mut json_guard
+                && !guard.accept(&piece)
+            {
+                finish_reason = "stop";
+                break;
+            }
+            if !emit(&piece) {
+                finish_reason = "abort";
+                break;
+            }
+            text.push_str(&piece);
+            completion_tokens += 1;
+        }
+        history.push(cur_tok);
+        if json_guard.as_ref().is_some_and(|g| g.is_complete()) {
+            finish_reason = if flush_decode_tail(&mut decode_state, &mut json_guard, &mut text, emit) {
+                "stop"
+            } else {
+                "abort"
+            };
+            break;
+        }
+        if completion_tokens >= params.max_tokens {
+            finish_reason = if flush_decode_tail(&mut decode_state, &mut json_guard, &mut text, emit) {
+                "length"
+            } else {
+                "abort"
+            };
+            break;
+        }
+
+        if spec_enabled {
+            let draft = match mode.as_str() {
+                "ngram" => {
+                    drafter.index(&history);
+                    drafter.propose(&history)
+                }
+                "mtp" | "none" if has_mtp => state
+                    .engine
+                    .draft_mtp(cur_tok, pos, mtp_k)
+                    .map_err(|e| GenError::Engine(e.to_string()))?,
+                "auto" => {
+                    drafter.index(&history);
+                    let ng = drafter.propose(&history);
+                    if !ng.is_empty() {
+                        ng
+                    } else if has_mtp {
+                        state
+                            .engine
+                            .draft_mtp(cur_tok, pos, mtp_k)
+                            .map_err(|e| GenError::Engine(e.to_string()))?
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => Vec::new(),
+            };
+            if !draft.is_empty() {
+                let mut batch = Vec::with_capacity(1 + draft.len());
+                batch.push(cur_tok);
+                batch.extend_from_slice(&draft);
+                let (logits_batch, snaps) = state
+                    .engine
+                    .forward_tokens_batch(&mut state.session_blocks, &batch, pos, true)
+                    .map_err(|e| GenError::Engine(e.to_string()))?;
+                let mut target_preds = Vec::with_capacity(logits_batch.len());
+                for lb in &logits_batch {
+                    target_preds.push(sample_token(lb, sampling, &mut rng));
+                }
+                let (_emitted, accepted) = verify_draft_greedy(&draft, &target_preds);
+                if accepted < draft.len() && !state.engine.restore_batch_snap(accepted) {
+                    if let Some(s) = snaps.get(accepted) {
+                        state.engine.restore_state(s);
+                    }
+                }
+                if has_mtp {
+                    state.engine.sync_mtp_kv_after_verify(&batch[..=accepted], pos);
+                }
+                state.session_tokens.extend_from_slice(&batch[..=accepted]);
+                let mut aborted = false;
+                let mut stopped = false;
+                for &tok in draft.iter().take(accepted).take(params.max_tokens - completion_tokens) {
+                    if tok == tokenizer.eos_token_id || Some(tok) == tokenizer.eot_token_id {
+                        finish_reason = if flush_decode_tail(&mut decode_state, &mut json_guard, &mut text, emit) {
+                            "stop"
+                        } else {
+                            "abort"
+                        };
+                        stopped = true;
+                        break;
+                    }
+                    let dp = decode_state.push_token(tokenizer, tok);
+                    if !dp.is_empty() {
+                        if !emit(&dp) {
+                            finish_reason = "abort";
+                            aborted = true;
+                            break;
+                        }
+                        text.push_str(&dp);
+                    }
+                    history.push(tok);
+                    completion_tokens += 1;
+                }
+                pos += 1 + accepted;
+                if aborted || stopped || completion_tokens >= params.max_tokens {
+                    break;
+                }
+                cur_tok = target_preds[accepted];
+                continue;
+            }
+        }
+
+        logits = state
+            .engine
+            .forward_token(&mut state.session_blocks, cur_tok, pos)
+            .map_err(|e| GenError::Engine(e.to_string()))?;
+        state.session_tokens.push(cur_tok);
+        pos += 1;
+        if let Some(guard) = &json_guard {
+            guard.mask_logits(&mut logits, |id| tokenizer.decode_token(id));
+        }
+        cur_tok = sample_token(&logits, sampling, &mut rng);
+    }
+
+    state.last_used = Instant::now();
+    if let Some(ref cp) = state.expert_cache_path {
+        let _ = state.engine.save_expert_heat_cache(cp);
+    }
+
+    let tool_calls = if !tools.is_empty() && finish_reason == "stop" {
+        parse_tool_call(&text, tools).into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    let finish_reason = if !tool_calls.is_empty() {
+        "tool_calls"
+    } else {
+        finish_reason
+    };
+
+    Ok(GenResult {
+        text,
+        prompt_tokens: prompt_tokens.len(),
+        completion_tokens,
+        cached_tokens,
+        finish_reason,
+        tool_calls,
+        reasoning: String::new(),
+    })
 }
 
 /// Generate a reply while reusing matched KV prefix blocks across requests.
@@ -1140,14 +1545,25 @@ async fn chat_completions(
                         // tell the pipeline to abort.
                         tx_emit.send(chunk).is_ok()
                     };
-                    let res = generate_chat(
-                        &mut engine,
-                        &state_clone.tokenizer,
-                        &messages,
-                        &params,
-                        &tools_for_task,
-                        &mut emit,
-                    );
+                    let res = match &mut *engine {
+                        ServerEngine::Transformer(t) => generate_chat(
+                            t,
+                            &state_clone.tokenizer,
+                            &messages,
+                            &params,
+                            &tools_for_task,
+                            &mut emit,
+                        ),
+                        ServerEngine::Nemochonk(n) => generate_chat_nemochonk(
+                            n,
+                            &state_clone.spec,
+                            &state_clone.tokenizer,
+                            &messages,
+                            &params,
+                            &tools_for_task,
+                            &mut emit,
+                        ),
+                    };
                     (res, None)
                 } else {
                     // Tools are declared: buffer pieces until we know whether the completion is
@@ -1158,14 +1574,25 @@ async fn chat_completions(
                         pieces.push(piece.to_string());
                         true
                     };
-                    let res = generate_chat(
-                        &mut engine,
-                        &state_clone.tokenizer,
-                        &messages,
-                        &params,
-                        &tools_for_task,
-                        &mut emit,
-                    );
+                    let res = match &mut *engine {
+                        ServerEngine::Transformer(t) => generate_chat(
+                            t,
+                            &state_clone.tokenizer,
+                            &messages,
+                            &params,
+                            &tools_for_task,
+                            &mut emit,
+                        ),
+                        ServerEngine::Nemochonk(n) => generate_chat_nemochonk(
+                            n,
+                            &state_clone.spec,
+                            &state_clone.tokenizer,
+                            &messages,
+                            &params,
+                            &tools_for_task,
+                            &mut emit,
+                        ),
+                    };
                     (res, Some(pieces))
                 }
             })
@@ -1209,14 +1636,25 @@ async fn chat_completions(
     let messages = req.messages;
     let result = tokio::task::spawn_blocking(move || {
         let mut engine = state_clone.engine.blocking_lock();
-        generate_chat(
-            &mut engine,
-            &state_clone.tokenizer,
-            &messages,
-            &params,
-            &tools,
-            &mut |_| true,
-        )
+        match &mut *engine {
+            ServerEngine::Transformer(t) => generate_chat(
+                t,
+                &state_clone.tokenizer,
+                &messages,
+                &params,
+                &tools,
+                &mut |_| true,
+            ),
+            ServerEngine::Nemochonk(n) => generate_chat_nemochonk(
+                n,
+                &state_clone.spec,
+                &state_clone.tokenizer,
+                &messages,
+                &params,
+                &tools,
+                &mut |_| true,
+            ),
+        }
     })
     .await;
 
@@ -1294,14 +1732,25 @@ async fn anthropic_messages(
     let messages = req.messages;
     let result = tokio::task::spawn_blocking(move || {
         let mut engine = state_clone.engine.blocking_lock();
-        generate_chat(
-            &mut engine,
-            &state_clone.tokenizer,
-            &messages,
-            &params,
-            &[],
-            &mut |_| true,
-        )
+        match &mut *engine {
+            ServerEngine::Transformer(t) => generate_chat(
+                t,
+                &state_clone.tokenizer,
+                &messages,
+                &params,
+                &[],
+                &mut |_| true,
+            ),
+            ServerEngine::Nemochonk(n) => generate_chat_nemochonk(
+                n,
+                &state_clone.spec,
+                &state_clone.tokenizer,
+                &messages,
+                &params,
+                &[],
+                &mut |_| true,
+            ),
+        }
     })
     .await
     .map_err(|join_err| {
@@ -1343,6 +1792,15 @@ async fn anthropic_messages(
 mod tests {
     use super::*;
     use airtier_engine::ModelConfig;
+
+    trait KvStatsTestExt {
+        fn kv_prefix_hits(&self) -> usize;
+        fn kv_active_leases(&self) -> usize;
+    }
+    impl<'a, B: airtier_backend::ComputeBackend> KvStatsTestExt for TransformerEngine<'a, B> {
+        fn kv_prefix_hits(&self) -> usize { self.kv_cache.prefix_hits }
+        fn kv_active_leases(&self) -> usize { self.kv_cache.active_leases() }
+    }
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
@@ -1772,13 +2230,13 @@ mod tests {
         assert_eq!(first.finish_reason, "length");
         assert_eq!(first.text, "~~~~");
         assert_eq!(
-            engine.kv_cache.active_leases(),
+            engine.kv_active_leases(),
             0,
             "block table must be released"
         );
-        assert_eq!(engine.kv_cache.prefix_hits, 0);
+        assert_eq!(engine.kv_prefix_hits(), 0);
 
-        let hits_before = engine.kv_cache.prefix_hits;
+        let hits_before = engine.kv_prefix_hits();
         let second =
             generate_chat(&mut engine, &tokenizer, &msgs, &params, &[], &mut |_| true).unwrap();
         assert_eq!(
@@ -1786,12 +2244,12 @@ mod tests {
             "every complete prompt block committed by the first request must be reused"
         );
         assert_eq!(
-            engine.kv_cache.prefix_hits,
+            engine.kv_prefix_hits(),
             hits_before + full_blocks / TINY_BLOCK_SIZE
         );
         assert_eq!(second.text, first.text);
         assert_eq!(second.finish_reason, "length");
-        assert_eq!(engine.kv_cache.active_leases(), 0);
+        assert_eq!(engine.kv_active_leases(), 0);
     }
 
     #[test]
@@ -1808,7 +2266,7 @@ mod tests {
         let r1 =
             generate_chat(&mut engine, &tokenizer, &short, &params, &[], &mut |_| true).unwrap();
         assert_eq!(r1.cached_tokens, 0);
-        assert_eq!(engine.kv_cache.active_leases(), 0);
+        assert_eq!(engine.kv_active_leases(), 0);
 
         // "aaaaaaabc" -> 32 tokens. Its block 0 shares the first 7 content chars with `short`,
         // and block 1 is filled after the partial match. Its commit hash must chain onto the
@@ -1818,7 +2276,7 @@ mod tests {
         let r2 =
             generate_chat(&mut engine, &tokenizer, &long, &params, &[], &mut |_| true).unwrap();
         assert_eq!(r2.cached_tokens, 16);
-        assert_eq!(engine.kv_cache.active_leases(), 0);
+        assert_eq!(engine.kv_active_leases(), 0);
 
         let r3 =
             generate_chat(&mut engine, &tokenizer, &long, &params, &[], &mut |_| true).unwrap();
@@ -1826,7 +2284,7 @@ mod tests {
             r3.cached_tokens, 32,
             "block committed after a partial match must chain onto the matched prefix hash"
         );
-        assert_eq!(engine.kv_cache.active_leases(), 0);
+        assert_eq!(engine.kv_active_leases(), 0);
     }
 
     #[test]
@@ -1840,13 +2298,13 @@ mod tests {
         let r1 =
             generate_chat(&mut engine, &tokenizer, &msgs, &params, &[], &mut |_| true).unwrap();
         assert_eq!(r1.cached_tokens, 0);
-        assert_eq!(engine.kv_cache.active_leases(), 0);
+        assert_eq!(engine.kv_active_leases(), 0);
 
         let r2 =
             generate_chat(&mut engine, &tokenizer, &msgs, &params, &[], &mut |_| true).unwrap();
         assert_eq!(r2.cached_tokens, 32);
         assert_eq!(
-            engine.kv_cache.active_leases(),
+            engine.kv_active_leases(),
             0,
             "COW clone created by the full-match re-run must be released"
         );
@@ -1856,7 +2314,7 @@ mod tests {
         let r3 =
             generate_chat(&mut engine, &tokenizer, &msgs, &params, &[], &mut |_| true).unwrap();
         assert_eq!(r3.cached_tokens, 32);
-        assert_eq!(engine.kv_cache.active_leases(), 0);
+        assert_eq!(engine.kv_active_leases(), 0);
     }
 
     // --- error / abort paths ------------------------------------------------------
@@ -1878,12 +2336,12 @@ mod tests {
         }
         assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(
-            engine.kv_cache.active_leases(),
+            engine.kv_active_leases(),
             0,
             "block table must be released on the error path"
         );
-        assert_eq!(engine.kv_cache.allocated_blocks(), 2);
-        assert_eq!(engine.kv_cache.prefix_hits, 0);
+        assert_eq!(engine.kv_allocated_blocks(), 2);
+        assert_eq!(engine.kv_prefix_hits(), 0);
 
         // The block committed during the failed prefill survives, is matched by the retry, and the
         // retry must once again leave no leases behind.
@@ -1891,10 +2349,10 @@ mod tests {
             generate_chat(&mut engine, &tokenizer, &msgs, &params, &[], &mut |_| true).unwrap_err();
         assert!(matches!(err2, GenError::Engine(_)));
         assert!(
-            engine.kv_cache.prefix_hits >= 1,
+            engine.kv_prefix_hits() >= 1,
             "committed prefix must remain matchable after an error"
         );
-        assert_eq!(engine.kv_cache.active_leases(), 0);
+        assert_eq!(engine.kv_active_leases(), 0);
     }
 
     #[test]
@@ -1923,7 +2381,7 @@ mod tests {
         );
         assert_eq!(res.text, accepted);
         assert_eq!(res.text, "~");
-        assert_eq!(engine.kv_cache.active_leases(), 0);
+        assert_eq!(engine.kv_active_leases(), 0);
     }
 
     // --- seed ---------------------------------------------------------------------
@@ -1985,7 +2443,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         }
         // Rejected requests must not have touched the engine.
-        assert_eq!(state.engine.lock().await.kv_cache.active_leases(), 0);
+        assert_eq!(state.engine.lock().await.kv_active_leases(), 0);
     }
 
     #[tokio::test]
@@ -2031,7 +2489,7 @@ mod tests {
             json2["usage"]["prompt_tokens_details"]["cached_tokens"],
             full_blocks as u64
         );
-        assert_eq!(state.engine.lock().await.kv_cache.active_leases(), 0);
+        assert_eq!(state.engine.lock().await.kv_active_leases(), 0);
     }
 
     #[tokio::test]
@@ -2083,7 +2541,7 @@ mod tests {
 
         let engine = state.engine.lock().await;
         assert_eq!(
-            engine.kv_cache.active_leases(),
+            engine.kv_active_leases(),
             0,
             "streaming path must release its block table once generation finishes"
         );
@@ -2117,8 +2575,8 @@ mod tests {
         // request; the second request should therefore have registered prefix hits for all of
         // them, and no leases may be left behind.
         let engine = state.engine.lock().await;
-        assert_eq!(engine.kv_cache.prefix_hits, full_blocks / TINY_BLOCK_SIZE);
-        assert_eq!(engine.kv_cache.active_leases(), 0);
+        assert_eq!(engine.kv_prefix_hits(), full_blocks / TINY_BLOCK_SIZE);
+        assert_eq!(engine.kv_active_leases(), 0);
     }
 
     #[tokio::test]
@@ -2144,7 +2602,7 @@ mod tests {
         assert_eq!(json["stop_reason"], "max_tokens");
         assert_eq!(json["usage"]["input_tokens"], 24);
         assert_eq!(json["usage"]["output_tokens"], 2);
-        assert_eq!(state.engine.lock().await.kv_cache.active_leases(), 0);
+        assert_eq!(state.engine.lock().await.kv_active_leases(), 0);
 
         // Invalid Anthropic request -> 400.
         let bad = serde_json::json!({
@@ -2580,7 +3038,7 @@ mod tests {
             res.tool_calls.is_empty(),
             "unparseable output is not a call"
         );
-        assert_eq!(engine.kv_cache.active_leases(), 0);
+        assert_eq!(engine.kv_active_leases(), 0);
 
         // Without tools the same request produces the plain deterministic completion, even
         // with tool_choice_forced set (an empty tool list must NOT engage the guard).
@@ -2649,7 +3107,7 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body: {body_str}");
         }
-        assert_eq!(state.engine.lock().await.kv_cache.active_leases(), 0);
+        assert_eq!(state.engine.lock().await.kv_active_leases(), 0);
     }
 
     #[tokio::test]
@@ -2676,7 +3134,7 @@ mod tests {
         assert_eq!(json["choices"][0]["finish_reason"], "length");
         assert_eq!(json["choices"][0]["message"]["content"], "~~~");
         assert!(json["choices"][0]["message"].get("tool_calls").is_none());
-        assert_eq!(state.engine.lock().await.kv_cache.active_leases(), 0);
+        assert_eq!(state.engine.lock().await.kv_active_leases(), 0);
     }
 
     #[tokio::test]
@@ -2722,7 +3180,7 @@ mod tests {
             auto > plain,
             "auto with tools must inject tool instructions"
         );
-        assert_eq!(state.engine.lock().await.kv_cache.active_leases(), 0);
+        assert_eq!(state.engine.lock().await.kv_active_leases(), 0);
     }
 
     #[tokio::test]
@@ -2756,6 +3214,6 @@ mod tests {
         assert_eq!(c1["choices"][0]["delta"]["content"], "~");
         let fin: serde_json::Value = serde_json::from_str(datas[2]).unwrap();
         assert_eq!(fin["choices"][0]["finish_reason"], "length");
-        assert_eq!(state.engine.lock().await.kv_cache.active_leases(), 0);
+        assert_eq!(state.engine.lock().await.kv_active_leases(), 0);
     }
 }

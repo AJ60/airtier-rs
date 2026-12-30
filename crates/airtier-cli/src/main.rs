@@ -108,7 +108,7 @@ enum Commands {
         /// VRAM policy: `hybrid` (hot trunk + hot experts in VRAM, default) or `experts` (only hot MoE experts in VRAM; trunk and KV stay in RAM/SSD).
         #[arg(long, default_value = "hybrid")]
         vram_policy: String,
-        /// Optional speculative decoding mode (none or ngram).
+        /// Optional speculative decoding mode (none, ngram, mtp, or auto).
         #[arg(long, default_value = "none")]
         speculative: String,
         /// Draft tokens per speculative round (for ngram lookup or --mtp).
@@ -137,7 +137,7 @@ enum Commands {
         /// Maximum context tokens for the paged KV cache.
         #[arg(long, default_value_t = 8192)]
         ctx: usize,
-        /// KV cache precision (q8_0 or f16).
+        /// KV cache precision (q4_0, q8_0, or f16).
         #[arg(long, default_value = "q8_0")]
         kv_dtype: String,
         /// Compute backend (auto, cpu, or cuda; cuda requires building with --features cuda).
@@ -149,6 +149,18 @@ enum Commands {
         /// VRAM policy: `hybrid` (hot trunk + hot experts in VRAM, default) or `experts` (only hot MoE experts in VRAM; trunk and KV stay in RAM/SSD).
         #[arg(long, default_value = "hybrid")]
         vram_policy: String,
+        /// Optional speculative decoding mode (none, ngram, mtp, or auto).
+        #[arg(long, default_value = "none")]
+        speculative: String,
+        /// Draft tokens per speculative round (for ngram lookup or --mtp).
+        #[arg(long, default_value_t = 4)]
+        draft_k: usize,
+        /// Optional NemoChonk NextN MTP draft GGUF path.
+        #[arg(long)]
+        mtp: Option<PathBuf>,
+        /// Park idle NemoChonk sessions to SSD after N seconds (0 disables parking).
+        #[arg(long, default_value_t = 0)]
+        conversation_idle_seconds: u64,
     },
     /// Generate ready-to-use local endpoint configs for coding agents (Magnitude-style UX).
     Connect {
@@ -383,6 +395,7 @@ fn main() -> Result<()> {
             let gguf = GgufFile::open(&path)
                 .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
             let kv_precision = parse_kv_precision(&kv_dtype)?;
+            log_saved_profile();
             if !temp.is_finite() || temp < 0.0 {
                 anyhow::bail!("--temp must be a finite number >= 0, got {temp}");
             }
@@ -400,18 +413,7 @@ fn main() -> Result<()> {
             let _ = vram_mb;
             let backend = parse_backend(&backend)?;
             let experts_only = vram_policy_experts_only(&vram_policy)?;
-            let use_ngram = match speculative.to_ascii_lowercase().as_str() {
-                "none" => false,
-                "ngram" => {
-                    if draft_k == 0 {
-                        anyhow::bail!("--draft-k must be > 0 when --speculative ngram is enabled");
-                    }
-                    true
-                }
-                other => anyhow::bail!(
-                    "unknown --speculative mode '{other}' (expected none or ngram)"
-                ),
-            };
+            let spec_mode = parse_spec_mode(&speculative, draft_k)?;
             if system.is_some() && !chat {
                 anyhow::bail!("--system requires --chat");
             }
@@ -444,6 +446,12 @@ fn main() -> Result<()> {
                         if is_nemochonk {
                             let mut engine =
                                 NemochonkEngine::new(&gguf, cuda, max_tokens + 2048, kv_precision)?;
+                            let cache_path = NemochonkEngine::<CpuBackend>::default_expert_cache_path(&path);
+                            if let Ok(loaded) = engine.load_expert_heat_cache(&cache_path) {
+                                if loaded > 0 {
+                                    eprintln!("[airtier] loaded {loaded} warm expert-heat entries from {}", cache_path.display());
+                                }
+                            }
                             let mtp_gguf = if let Some(ref mtp_path) = mtp {
                                 Some(GgufFile::open(mtp_path).with_context(|| {
                                     format!("failed to open MTP GGUF {}", mtp_path.display())
@@ -469,9 +477,12 @@ fn main() -> Result<()> {
                                 params,
                                 kv_precision,
                                 "CUDA",
-                                use_ngram,
+                                spec_mode,
                                 draft_k,
                             )?;
+                            if let Err(e) = engine.save_expert_heat_cache(&cache_path) {
+                                eprintln!("[airtier] warning: failed to save expert-heat cache: {e}");
+                            }
                             return Ok(());
                         } else {
                             let mut engine = TransformerEngine::new(
@@ -496,7 +507,7 @@ fn main() -> Result<()> {
                                 params,
                                 kv_precision,
                                 "CUDA",
-                                use_ngram,
+                                spec_mode,
                                 draft_k,
                             )?;
                             return Ok(());
@@ -547,7 +558,7 @@ fn main() -> Result<()> {
                     params,
                     kv_precision,
                     "CPU",
-                    use_ngram,
+                    spec_mode,
                     draft_k,
                 )?;
             } else {
@@ -571,7 +582,7 @@ fn main() -> Result<()> {
                     params,
                     kv_precision,
                     "CPU",
-                    use_ngram,
+                    spec_mode,
                     draft_k,
                 )?;
             }
@@ -1171,15 +1182,18 @@ fn main() -> Result<()> {
             backend,
             vram_mb,
             vram_policy,
+            speculative,
+            draft_k,
+            mtp,
+            conversation_idle_seconds,
         } => {
             let gguf = Box::leak(Box::new(
                 GgufFile::open(&path)
                     .with_context(|| format!("failed to open GGUF file {}", path.display()))?,
             ));
-            let kv_precision = match kv_dtype.to_ascii_lowercase().as_str() {
-                "f16" | "fp16" => KvPrecision::F16,
-                _ => KvPrecision::Q8_0,
-            };
+            log_saved_profile();
+            let kv_precision = parse_kv_precision(&kv_dtype)?;
+            let _spec_mode = parse_spec_mode(&speculative, draft_k)?;
             let model_name = gguf
                 .summary()
                 .model_name
@@ -1236,23 +1250,72 @@ fn main() -> Result<()> {
                 let _ = cuda_opt;
                 (airtier_backend::DynamicBackend::Cpu(CpuBackend::new()), "cpu")
             };
-            let state = airtier_server::build_state_with_backend(
-                model_name.clone(),
-                gguf,
-                ctx,
-                kv_precision,
-                dyn_backend,
-                backend_label,
-            )?;
-            let app = airtier_server::router(state);
+            let is_nemochonk = gguf
+                .metadata
+                .get("general.architecture")
+                .and_then(|v| v.as_str())
+                .map(|s| s == "nemochonk")
+                .unwrap_or(false);
+            let state = if is_nemochonk {
+                let mtp_gguf: Option<&'static GgufFile> = if let Some(ref mtp_path) = mtp {
+                    Some(Box::leak(Box::new(
+                        GgufFile::open(mtp_path)
+                            .with_context(|| format!("failed to open MTP GGUF {}", mtp_path.display()))?,
+                    )))
+                } else {
+                    None
+                };
+                let session_park_path = if conversation_idle_seconds > 0 {
+                    let home = std::env::var_os("USERPROFILE")
+                        .or_else(|| std::env::var_os("HOME"))
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    Some(home.join(".airtier").join("sessions").join("nemochonk.ats"))
+                } else {
+                    None
+                };
+                let spec = airtier_server::ServerSpecConfig {
+                    mode: speculative.to_ascii_lowercase(),
+                    draft_k,
+                    idle_secs: conversation_idle_seconds,
+                    expert_cache_path: Some(NemochonkEngine::<CpuBackend>::default_expert_cache_path(&path)),
+                    session_park_path,
+                };
+                airtier_server::build_state_with_nemochonk(
+                    model_name.clone(),
+                    gguf,
+                    mtp_gguf,
+                    ctx,
+                    kv_precision,
+                    dyn_backend,
+                    backend_label,
+                    spec,
+                )?
+            } else {
+                airtier_server::build_state_with_backend(
+                    model_name.clone(),
+                    gguf,
+                    ctx,
+                    kv_precision,
+                    dyn_backend,
+                    backend_label,
+                )?
+            };
+            let app = airtier_server::router(state.clone());
             let addr = format!("{host}:{port}");
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async move {
+                airtier_server::spawn_idle_parker(state);
                 let listener = tokio::net::TcpListener::bind(&addr).await?;
                 println!("=== airtier-rs server ===");
                 println!("Model:           {model_name}");
+                println!("Engine:          {}", if is_nemochonk { "nemochonk" } else { "transformer" });
                 println!("Backend:         {backend_label}");
                 println!("KV precision:    {kv_precision:?} (max {ctx} tokens)");
+                println!("Speculative:     {speculative} (draft_k={draft_k})");
+                if conversation_idle_seconds > 0 {
+                    println!("Idle park:       {}s (SSD)", conversation_idle_seconds);
+                }
                 println!("Listening on:    http://{addr}");
                 println!("Endpoints:       GET /health | GET /v1/models | POST /v1/chat/completions | POST /v1/messages");
                 axum::serve(listener, app).await?;
@@ -1303,6 +1366,36 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecMode {
+    None,
+    Ngram,
+    Mtp,
+    Auto,
+}
+
+fn parse_spec_mode(speculative: &str, draft_k: usize) -> Result<SpecMode> {
+    match speculative.to_ascii_lowercase().as_str() {
+        "none" => Ok(SpecMode::None),
+        "ngram" => {
+            if draft_k == 0 {
+                anyhow::bail!("--draft-k must be > 0 when --speculative ngram is enabled");
+            }
+            Ok(SpecMode::Ngram)
+        }
+        "mtp" => {
+            if draft_k == 0 {
+                anyhow::bail!("--draft-k must be > 0 when --speculative mtp is enabled");
+            }
+            Ok(SpecMode::Mtp)
+        }
+        "auto" => Ok(SpecMode::Auto),
+        other => anyhow::bail!(
+            "unknown --speculative mode '{other}' (expected none, ngram, mtp, or auto)"
+        ),
+    }
+}
+
 fn run_generation(
     engine: &mut dyn ForwardEngine,
     tokenizer: &GgufTokenizer,
@@ -1311,7 +1404,7 @@ fn run_generation(
     params: SamplingParams,
     kv_precision: KvPrecision,
     backend_label: &str,
-    use_ngram: bool,
+    spec_mode: SpecMode,
     draft_k: usize,
 ) -> Result<()> {
     let prompt_tokens = tokenizer.encode(prompt, true);
@@ -1331,8 +1424,21 @@ fn run_generation(
     let mut pos = prompt_tokens.len();
     let decode_start = Instant::now();
     let mut generated = 0usize;
-    let mut drafter = NgramDrafter::new(3, draft_k);
-    let mut spec_stats = SpeculativeStats::default();
+    let mut drafter = NgramDrafter::new(3, draft_k.max(1));
+    let mut ngram_stats = SpeculativeStats::default();
+    let mut mtp_stats = SpeculativeStats::default();
+
+    // Preserve backward compatibility: `--mtp <path>` with default `--speculative none` still uses MTP.
+    let eff_mode = if spec_mode == SpecMode::None && engine.has_mtp() {
+        SpecMode::Mtp
+    } else {
+        spec_mode
+    };
+    let mtp_k = if eff_mode == SpecMode::Auto {
+        1
+    } else {
+        draft_k.max(1)
+    };
 
     print!("{prompt}");
     std::io::stdout().flush()?;
@@ -1351,17 +1457,40 @@ fn run_generation(
             break;
         }
 
-        if use_ngram || engine.has_mtp() {
-            let draft = if engine.has_mtp() {
-                engine.draft_mtp(cur_tok, pos, draft_k)?
-            } else {
-                drafter.index(&history);
-                drafter.propose(&history)
+        if eff_mode != SpecMode::None {
+            let mut used_mtp = false;
+            let draft = match eff_mode {
+                SpecMode::Ngram => {
+                    drafter.index(&history);
+                    drafter.propose(&history)
+                }
+                SpecMode::Mtp => {
+                    if engine.has_mtp() {
+                        used_mtp = true;
+                        engine.draft_mtp(cur_tok, pos, mtp_k)?
+                    } else {
+                        Vec::new()
+                    }
+                }
+                SpecMode::Auto => {
+                    drafter.index(&history);
+                    let ng = drafter.propose(&history);
+                    if !ng.is_empty() {
+                        ng
+                    } else if engine.has_mtp() {
+                        used_mtp = true;
+                        engine.draft_mtp(cur_tok, pos, mtp_k)?
+                    } else {
+                        Vec::new()
+                    }
+                }
+                SpecMode::None => Vec::new(),
             };
             if !draft.is_empty() {
-                spec_stats.rounds += 1;
-                spec_stats.drafted_tokens += draft.len();
-                // Single batched pass over [cur_tok, draft[0..K]] reads all 24.9 GiB weights ONCE
+                let stats = if used_mtp { &mut mtp_stats } else { &mut ngram_stats };
+                stats.rounds += 1;
+                stats.drafted_tokens += draft.len();
+                // Single batched pass over [cur_tok, draft[0..K]] reads all weights ONCE
                 // and returns exact per-token recurrent state snapshots for zero-replay rollback!
                 let mut batch = Vec::with_capacity(1 + draft.len());
                 batch.push(cur_tok);
@@ -1373,11 +1502,14 @@ fn run_generation(
                     target_preds.push(sample_token(lb, params, &mut rng));
                 }
                 let (_emitted, accepted) = verify_draft_greedy(&draft, &target_preds);
-                spec_stats.accepted_tokens += accepted;
+                stats.accepted_tokens += accepted;
                 if accepted < draft.len() && !engine.restore_batch_snap(accepted) {
                     if let Some(s) = snaps.get(accepted) {
                         engine.restore_state(s);
                     }
+                }
+                if engine.has_mtp() {
+                    engine.sync_mtp_kv_after_verify(&batch[..=accepted], pos);
                 }
                 let mut hit_eos = false;
                 for &tok in draft.iter().take(accepted).take(max_tokens - generated) {
@@ -1416,14 +1548,22 @@ fn run_generation(
         kv_precision,
         engine.kv_allocated_blocks(),
     );
-    if use_ngram || engine.has_mtp() {
-        let label = if engine.has_mtp() { "mtp-spec" } else { "ngram-spec" };
+    if ngram_stats.rounds > 0 {
         print!(
-            " | {label}: {}/{} accepted ({:.1}% across {} rounds)",
-            spec_stats.accepted_tokens,
-            spec_stats.drafted_tokens,
-            spec_stats.acceptance_rate() * 100.0,
-            spec_stats.rounds,
+            " | ngram-spec: {}/{} accepted ({:.1}% across {} rounds)",
+            ngram_stats.accepted_tokens,
+            ngram_stats.drafted_tokens,
+            ngram_stats.acceptance_rate() * 100.0,
+            ngram_stats.rounds,
+        );
+    }
+    if mtp_stats.rounds > 0 {
+        print!(
+            " | mtp-spec: {}/{} accepted ({:.1}% across {} rounds)",
+            mtp_stats.accepted_tokens,
+            mtp_stats.drafted_tokens,
+            mtp_stats.acceptance_rate() * 100.0,
+            mtp_stats.rounds,
         );
     }
     if let Some((hits, total, pinned)) = engine.expert_vram_stats() {
@@ -1440,11 +1580,31 @@ fn run_generation(
 
 /// Parse a KV dtype string into `KvPrecision`. Unknown values are errors rather than
 /// silently defaulting to q8_0, which would change results without warning.
+fn log_saved_profile() {
+    let p = default_profile_path();
+    if let Ok(prof) = load_profile(&p) {
+        let bw = prof
+            .ram_bandwidth_gbps
+            .map(|v| format!("{v:.1} GB/s"))
+            .unwrap_or_else(|| "n/a".into());
+        let gpu = prof
+            .gpus
+            .first()
+            .map(|g| format!("{} ({} MiB)", g.name, g.vram_total_mib))
+            .unwrap_or_else(|| "none".into());
+        eprintln!(
+            "[airtier] profile: {} ({}C/{}T), RAM {:.1} GiB ({bw}), GPU {gpu}",
+            prof.cpu_brand, prof.physical_cores, prof.logical_cores, prof.ram_total_gib
+        );
+    }
+}
+
 fn parse_kv_precision(value: &str) -> Result<KvPrecision> {
     match value.to_ascii_lowercase().as_str() {
         "f16" | "fp16" => Ok(KvPrecision::F16),
         "q8_0" | "q8" => Ok(KvPrecision::Q8_0),
-        other => anyhow::bail!("unknown KV dtype '{other}' (expected q8_0 or f16)"),
+        "q4_0" | "q4" => Ok(KvPrecision::Q4_0),
+        other => anyhow::bail!("unknown KV dtype '{other}' (expected q4_0, q8_0, or f16)"),
     }
 }
 
