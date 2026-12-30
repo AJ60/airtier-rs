@@ -105,6 +105,9 @@ enum Commands {
         /// VRAM budget in MiB for the CUDA weight cache (defaults to 3072, clamped to free VRAM).
         #[arg(long)]
         vram_mb: Option<usize>,
+        /// VRAM policy: `hybrid` (hot trunk + hot experts in VRAM, default) or `experts` (only hot MoE experts in VRAM; trunk and KV stay in RAM/SSD).
+        #[arg(long, default_value = "hybrid")]
+        vram_policy: String,
         /// Optional speculative decoding mode (none or ngram).
         #[arg(long, default_value = "none")]
         speculative: String,
@@ -143,6 +146,9 @@ enum Commands {
         /// VRAM budget in MiB for the CUDA weight cache (defaults to 3072, clamped to free VRAM).
         #[arg(long)]
         vram_mb: Option<usize>,
+        /// VRAM policy: `hybrid` (hot trunk + hot experts in VRAM, default) or `experts` (only hot MoE experts in VRAM; trunk and KV stay in RAM/SSD).
+        #[arg(long, default_value = "hybrid")]
+        vram_policy: String,
     },
     /// Generate ready-to-use local endpoint configs for coding agents (Magnitude-style UX).
     Connect {
@@ -178,7 +184,7 @@ enum Commands {
         /// Path to the .gguf file (supports multi-part splits).
         path: PathBuf,
     },
-    /// Benchmark 3-tier CPU + GPU + SSD MoE throughput + speculative decoding across 32K, 64K, and 128K context.
+    /// Benchmark 3-tier CPU + GPU + SSD MoE throughput + speculative decoding across 32K, 64K, 128K, and 256K context.
     BenchCtx {
         /// Path to the MoE .gguf file (e.g. NemoChonk-95B-A7B).
         path: PathBuf,
@@ -370,6 +376,7 @@ fn main() -> Result<()> {
             draft_k,
             mtp,
             vram_mb,
+            vram_policy,
             chat,
             system,
         } => {
@@ -392,6 +399,7 @@ fn main() -> Result<()> {
             #[cfg(not(feature = "cuda"))]
             let _ = vram_mb;
             let backend = parse_backend(&backend)?;
+            let experts_only = vram_policy_experts_only(&vram_policy)?;
             let use_ngram = match speculative.to_ascii_lowercase().as_str() {
                 "none" => false,
                 "ngram" => {
@@ -410,7 +418,7 @@ fn main() -> Result<()> {
             if backend == "cuda" || backend == "auto" {
                 #[cfg(feature = "cuda")]
                 {
-                    let cuda_init = airtier_backend::cuda::CudaBackend::new(vram_budget);
+                    let cuda_init = create_cuda_backend(vram_budget);
                     let cuda_opt = match cuda_init {
                         Ok(c) => Some(c),
                         Err(e) if backend == "auto" => {
@@ -423,6 +431,10 @@ fn main() -> Result<()> {
                         }
                     };
                     if let Some(cuda) = cuda_opt {
+                        if experts_only {
+                            cuda.set_trunk_cpu(true);
+                            eprintln!("[airtier] VRAM policy: experts-only (hot MoE experts in VRAM; trunk, KV and cold weights in RAM/SSD)");
+                        }
                         let is_nemochonk = gguf
                             .metadata
                             .get("general.architecture")
@@ -1007,7 +1019,7 @@ fn main() -> Result<()> {
             println!("{}", "-".repeat(82));
 
             let sample_attn_layers = attn_layers.min(16);
-            for ctx in [65_536usize, 131_072usize] {
+            for ctx in [32_768usize, 65_536usize, 131_072usize, 262_144usize] {
                 let kv_cache = airtier_kv::PagedKvCache::new(attn_layers, kv_dim, ctx, 16, KvPrecision::Q8_0);
                 let kv_mib = kv_cache.max_bytes() as f64 / (1024.0 * 1024.0);
                 let q_vec = vec![0.02f32; kv_dim.min(256)];
@@ -1158,6 +1170,7 @@ fn main() -> Result<()> {
             kv_dtype,
             backend,
             vram_mb,
+            vram_policy,
         } => {
             let gguf = Box::leak(Box::new(
                 GgufFile::open(&path)
@@ -1180,6 +1193,7 @@ fn main() -> Result<()> {
             #[cfg(not(feature = "cuda"))]
             let _ = vram_mb;
             let backend = parse_backend(&backend)?;
+            let experts_only = vram_policy_experts_only(&vram_policy)?;
             #[cfg(feature = "cuda")]
             let mut cuda_opt: Option<airtier_backend::cuda::CudaBackend> = None;
             #[cfg(not(feature = "cuda"))]
@@ -1187,8 +1201,12 @@ fn main() -> Result<()> {
             if backend == "cuda" || backend == "auto" {
                 #[cfg(feature = "cuda")]
                 {
-                    match airtier_backend::cuda::CudaBackend::new(vram_budget) {
+                    match create_cuda_backend(vram_budget) {
                         Ok(c) => {
+                            if experts_only {
+                                c.set_trunk_cpu(true);
+                                eprintln!("[airtier] VRAM policy: experts-only (hot MoE experts in VRAM; trunk, KV and cold weights in RAM/SSD)");
+                            }
                             log_cuda_init(&c, &path);
                             cuda_opt = Some(c);
                         }
@@ -1441,11 +1459,22 @@ fn parse_backend(value: &str) -> Result<&'static str> {
     }
 }
 
+/// Map `--vram-policy` to `trunk_cpu`: `experts` keeps only hot MoE experts in VRAM, `hybrid`
+/// (default) also keeps the per-token trunk in VRAM for speed.
+fn vram_policy_experts_only(raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hybrid" => Ok(false),
+        "experts" => Ok(true),
+        other => anyhow::bail!("unknown --vram-policy '{other}' (expected hybrid or experts)"),
+    }
+}
+
 #[cfg(feature = "cuda")]
-/// VRAM budget for the CUDA weight cache: `--vram-mb`, then `AIRTIER_VRAM_MB`, then auto-sized
-/// to `free_vram - 450 MiB` (falling back to 3072 MiB if unavailable).
+/// VRAM budget for the CUDA weight cache: `--vram-mb`, then `AIRTIER_VRAM_MB`, then `None`
+/// meaning auto-size from free CUDA memory *after* the device context exists (avoids
+/// under-sizing when a context/desktop already holds VRAM).
 /// Keeps 100% of available VRAM dedicated to hot weights/experts while KV lives in RAM.
-fn resolve_vram_budget_bytes(cli_mb: Option<usize>) -> Result<usize> {
+fn resolve_vram_budget_bytes(cli_mb: Option<usize>) -> Result<Option<usize>> {
     let mb = match cli_mb {
         Some(mb) => Some(mb),
         None => match std::env::var("AIRTIER_VRAM_MB") {
@@ -1459,16 +1488,18 @@ fn resolve_vram_budget_bytes(cli_mb: Option<usize>) -> Result<usize> {
     };
     match mb {
         Some(0) => anyhow::bail!("VRAM budget must be > 0 MiB"),
-        Some(mb) => Ok(mb.saturating_mul(1024 * 1024)),
-        None => {
-            let free = airtier_backend::cuda::CudaBackend::free_vram_bytes();
-            let headroom = 450 * 1024 * 1024;
-            if free > headroom + 256 * 1024 * 1024 {
-                Ok(free - headroom)
-            } else {
-                Ok(3 * 1024 * 1024 * 1024)
-            }
-        }
+        Some(mb) => Ok(Some(mb.saturating_mul(1024 * 1024))),
+        None => Ok(None),
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn create_cuda_backend(
+    budget: Option<usize>,
+) -> std::result::Result<airtier_backend::cuda::CudaBackend, airtier_backend::BackendError> {
+    match budget {
+        Some(bytes) => airtier_backend::cuda::CudaBackend::new(bytes),
+        None => airtier_backend::cuda::CudaBackend::new_auto(350 * 1024 * 1024),
     }
 }
 

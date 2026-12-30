@@ -259,6 +259,12 @@ void airtier_cuda_free(void* d_ptr) {
     if (d_ptr) cudaFree(d_ptr);
 }
 
+// Copy host bytes into an already-allocated device buffer (0 = success).
+int airtier_cuda_upload_into(void* d_ptr, const void* h_src, size_t bytes) {
+    if (!d_ptr || !h_src) return -1;
+    return cudaMemcpy(d_ptr, h_src, bytes, cudaMemcpyHostToDevice) == cudaSuccess ? 0 : -1;
+}
+
 void* airtier_cuda_alloc(size_t bytes) {
     void* d_ptr = nullptr;
     if (cudaMalloc(&d_ptr, bytes) != cudaSuccess) return nullptr;
@@ -1065,6 +1071,13 @@ size_t airtier_cuda_free_bytes() {
     size_t free = 0, total = 0;
     cudaMemGetInfo(&free, &total);
     return free;
+}
+
+// Total VRAM query (bytes).
+size_t airtier_cuda_total_bytes() {
+    size_t free = 0, total = 0;
+    cudaMemGetInfo(&free, &total);
+    return total;
 }
 
 // Fused device-resident layer forward. All activations stay on device except the single

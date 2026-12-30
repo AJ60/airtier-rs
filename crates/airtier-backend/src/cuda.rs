@@ -2,6 +2,7 @@ use crate::{BackendError, ComputeBackend, CpuBackend};
 use airtier_format::GgmlType;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// Map `GgmlType` to the `GgmlTypeTy` enum value declared in `cuda/kernels.cu`.
@@ -32,6 +33,7 @@ unsafe extern "C" {
     fn airtier_cuda_set_async_mode(enabled: i32);
     fn airtier_cuda_sync_stream();
     fn airtier_cuda_upload(h_src: *const c_void, bytes: usize) -> *mut c_void;
+    fn airtier_cuda_upload_into(d_ptr: *mut c_void, h_src: *const c_void, bytes: usize) -> i32;
     fn airtier_cuda_alloc(bytes: usize) -> *mut c_void;
     fn airtier_cuda_free(d_ptr: *mut c_void);
     fn airtier_cuda_matvec_f32_dev(
@@ -85,6 +87,7 @@ unsafe extern "C" {
     fn airtier_cuda_upload_host(h_src: *const c_void, bytes: usize) -> *mut c_void;
     fn airtier_cuda_download_host(d_src: *const c_void, h_dst: *mut c_void, bytes: usize);
     fn airtier_cuda_free_bytes() -> usize;
+    fn airtier_cuda_total_bytes() -> usize;
     fn airtier_cuda_ensure_stream();
     fn airtier_cuda_device_synchronize();
     fn airtier_cuda_h2d_async(d_dst: *mut c_void, h_src: *const f32, bytes: usize) -> i32;
@@ -162,6 +165,9 @@ struct CudaCache {
     weights: HashMap<usize, (DevPtr, usize)>,
     used_bytes: usize,
     budget_bytes: usize,
+    /// Reusable free device buffers (exact-size) so expert swaps avoid cudaMalloc/cudaFree.
+    pool: Vec<(DevPtr, usize)>,
+    pool_bytes: usize,
     // Persistent device activation buffers for fused layer forward (allocated once, reused).
     d_x: Option<(DevPtr, usize)>,
     d_x_norm: Option<(DevPtr, usize)>,
@@ -176,6 +182,25 @@ struct CudaCache {
 }
 
 impl CudaCache {
+    fn alloc_device(&mut self, bytes: usize) -> *mut c_void {
+        if let Some(pos) = self.pool.iter().position(|(_, cap)| *cap == bytes) {
+            let (ptr, cap) = self.pool.swap_remove(pos);
+            self.pool_bytes = self.pool_bytes.saturating_sub(cap);
+            return ptr.0;
+        }
+        unsafe { airtier_cuda_alloc(bytes) }
+    }
+
+    fn release_device(&mut self, ptr: *mut c_void, len: usize) {
+        // Pool small (expert-slice) buffers for fast reuse; free large ones immediately.
+        if len <= 16 * 1024 * 1024 && self.pool_bytes + len <= 96 * 1024 * 1024 {
+            self.pool.push((DevPtr(ptr), len));
+            self.pool_bytes += len;
+        } else {
+            unsafe { airtier_cuda_free(ptr) };
+        }
+    }
+
     fn get_or_upload(&mut self, host_slice: &[u8]) -> Option<*mut c_void> {
         let key = host_slice.as_ptr() as usize;
         if let Some((ptr, len)) = self.weights.get(&key) {
@@ -186,8 +211,19 @@ impl CudaCache {
         if self.used_bytes + host_slice.len() > self.budget_bytes {
             return None;
         }
-        let d_ptr = unsafe { airtier_cuda_upload(host_slice.as_ptr() as *const c_void, host_slice.len()) };
+        let d_ptr = self.alloc_device(host_slice.len());
         if d_ptr.is_null() {
+            return None;
+        }
+        let rc = unsafe {
+            airtier_cuda_upload_into(
+                d_ptr,
+                host_slice.as_ptr() as *const c_void,
+                host_slice.len(),
+            )
+        };
+        if rc != 0 {
+            self.release_device(d_ptr, host_slice.len());
             return None;
         }
         self.used_bytes += host_slice.len();
@@ -227,6 +263,9 @@ impl Drop for CudaCache {
         for (_, (ptr, _)) in self.weights.drain() {
             unsafe { airtier_cuda_free(ptr.0) };
         }
+        for (ptr, _) in self.pool.drain(..) {
+            unsafe { airtier_cuda_free(ptr.0) };
+        }
         for buf in [
             self.d_x.take(), self.d_x_norm.take(), self.d_q.take(), self.d_k.take(), self.d_v.take(),
             self.d_attn_out.take(), self.d_proj_out.take(), self.d_gate.take(),
@@ -248,6 +287,10 @@ pub struct CudaBackend {
     cache: Mutex<CudaCache>,
     device_count: i32,
     layer_cache: Mutex<HashMap<String, HashMap<String, (u64, usize, GgmlType)>>>,
+    /// When true, trunk projections bypass VRAM and run on CPU from RAM/SSD mmap; only the
+    /// MoE experts routed through `try_moe_shared_and_experts` / `cache_weight_if_fits` are
+    /// pinned in VRAM (`--vram-policy experts`).
+    trunk_cpu: AtomicBool,
 }
 
 impl CudaBackend {
@@ -262,6 +305,8 @@ impl CudaBackend {
                 weights: HashMap::new(),
                 used_bytes: 0,
                 budget_bytes: vram_budget_bytes,
+                pool: Vec::new(),
+                pool_bytes: 0,
                 d_x: None,
                 d_x_norm: None,
                 d_q: None,
@@ -275,11 +320,59 @@ impl CudaBackend {
             }),
             device_count: count,
             layer_cache: Mutex::new(HashMap::new()),
+            trunk_cpu: AtomicBool::new(false),
         })
+    }
+
+    /// Auto-size the VRAM weight budget from the *currently free* device memory after the
+    /// CUDA context exists, leaving `headroom_bytes` for the OS desktop and scratch buffers.
+    pub fn new_auto(headroom_bytes: usize) -> Result<Self, BackendError> {
+        let backend = Self::new(usize::MAX)?;
+        let free = Self::free_vram_bytes();
+        let total = Self::total_vram_bytes();
+        // On Windows/WDDM, cudaMemGetInfo counts ~0.5-0.8 GiB of context/DWM memory as "used"
+        // even though it can be reclaimed for weight allocations. Size from *total* VRAM
+        // minus a fixed reserve, but never exceed reported free plus a 500 MiB slack.
+        let reserve = headroom_bytes.max(550 * 1024 * 1024);
+        let from_total = total.saturating_sub(reserve);
+        let from_free = free.saturating_add(500 * 1024 * 1024);
+        let min_budget = 64 * 1024 * 1024;
+        let budget = from_total.min(from_free).max(min_budget);
+        backend.set_budget_bytes(budget);
+        eprintln!(
+            "[airtier] CUDA auto budget: total {} MiB, free {} MiB => {} MiB",
+            total / (1024 * 1024),
+            free / (1024 * 1024),
+            budget / (1024 * 1024)
+        );
+        Ok(backend)
+    }
+
+    /// Total VRAM on the active device in bytes.
+    pub fn total_vram_bytes() -> usize {
+        unsafe { airtier_cuda_total_bytes() }
+    }
+
+    /// Replace the VRAM weight budget (used once right after context creation).
+    pub fn set_budget_bytes(&self, budget_bytes: usize) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.budget_bytes = budget_bytes;
+        }
     }
 
     pub fn device_count(&self) -> i32 {
         self.device_count
+    }
+
+    /// Route all trunk projections (non-expert weights) to CPU RAM/SSD, leaving VRAM for hot
+    /// experts only. This is slower on this class of hardware (trunk is read every token), but
+    /// enforces a strict experts-only VRAM policy when requested.
+    pub fn set_trunk_cpu(&self, enabled: bool) {
+        self.trunk_cpu.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn trunk_cpu_enabled(&self) -> bool {
+        self.trunk_cpu.load(Ordering::Relaxed)
     }
 
     pub fn cached_vram_bytes(&self) -> usize {
@@ -360,6 +453,9 @@ impl ComputeBackend for CudaBackend {
                 expected: rows,
                 got: out.len(),
             });
+        }
+        if self.trunk_cpu.load(Ordering::Relaxed) {
+            return self.fallback.matvec(weight, weight_type, rows, cols, x, out);
         }
 
         let supported = matches!(
@@ -482,6 +578,12 @@ impl ComputeBackend for CudaBackend {
         if ops.is_empty() {
             return Ok(());
         }
+        if self.trunk_cpu.load(Ordering::Relaxed) {
+            for (weight, ty, rows, out) in ops.iter_mut() {
+                self.fallback.matvec(weight, *ty, *rows, cols, x, out)?;
+            }
+            return Ok(());
+        }
         // Validate shapes and check if every op can run on CUDA in one batched stream launch.
         let mut total_rows = 0usize;
         let mut all_cuda = true;
@@ -494,10 +596,27 @@ impl ComputeBackend for CudaBackend {
             }
             let supported = matches!(
                 *ty,
-                GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
-            ) && (*ty != GgmlType::Q8_0 || cols % 32 == 0)
-                && (!matches!(*ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
-                    || cols % 256 == 0);
+                GgmlType::F32
+                    | GgmlType::Q8_0
+                    | GgmlType::Q4K
+                    | GgmlType::Q5K
+                    | GgmlType::Q6K
+                    | GgmlType::IQ2XXS
+                    | GgmlType::IQ2XS
+                    | GgmlType::IQ2S
+                    | GgmlType::IQ1S
+                    | GgmlType::MXFP4
+            ) && (!matches!(*ty, GgmlType::Q8_0 | GgmlType::MXFP4) || cols % 32 == 0)
+                && (!matches!(
+                    *ty,
+                    GgmlType::Q4K
+                        | GgmlType::Q5K
+                        | GgmlType::Q6K
+                        | GgmlType::IQ2XXS
+                        | GgmlType::IQ2XS
+                        | GgmlType::IQ2S
+                        | GgmlType::IQ1S
+                ) || cols % 256 == 0);
             if !supported {
                 all_cuda = false;
             }
@@ -785,6 +904,10 @@ impl ComputeBackend for CudaBackend {
         CudaBackend::cache_weight_if_fits(self, weight)
     }
 
+    fn free_weight(&self, weight: &[u8]) -> bool {
+        CudaBackend::free_weight(self, weight)
+    }
+
     fn remaining_vram_bytes(&self) -> usize {
         CudaBackend::remaining_vram_bytes(self)
     }
@@ -1000,6 +1123,15 @@ impl CudaBackend {
     ) -> Result<(), BackendError> {
         let nb = xs.len();
         if nb == 0 || ops.is_empty() {
+            return Ok(());
+        }
+        if self.trunk_cpu.load(Ordering::Relaxed) {
+            for (weight, ty, rows, out) in ops.iter_mut() {
+                for (b, x) in xs.iter().enumerate() {
+                    let dst = &mut out[b * *rows..(b + 1) * *rows];
+                    self.fallback.matvec(weight, *ty, *rows, x.len(), x, dst)?;
+                }
+            }
             return Ok(());
         }
         if nb == 1 {
@@ -1275,6 +1407,23 @@ impl CudaBackend {
             return Some(Err(BackendError::CudaUnavailable));
         }
         Some(Ok(()))
+    }
+
+    /// Evict `weight` from the VRAM cache and reclaim its bytes. Returns true if it was resident.
+    pub fn free_weight(&self, weight: &[u8]) -> bool {
+        if let Ok(mut cache) = self.cache.lock() {
+            let key = weight.as_ptr() as usize;
+            if let Some((ptr, len)) = cache.weights.get(&key).map(|(p, l)| (p.0, *l)) {
+                if len != weight.len() {
+                    return false;
+                }
+                cache.weights.remove(&key);
+                cache.release_device(ptr, len);
+                cache.used_bytes = cache.used_bytes.saturating_sub(len);
+                return true;
+            }
+        }
+        false
     }
 
     /// Upload `weight` into VRAM if budget permits (returns true if now resident).

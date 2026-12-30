@@ -64,7 +64,7 @@ unsafe fn grid_u8_x_sign_x_vec(grid_u64: u64, signs_byte: u8, vx: __m256, sacc: 
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_iq2_xxs_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
+pub(crate) unsafe fn dot_iq2_xxs_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
     unsafe {
         let mut tot0 = _mm256_setzero_ps();
         let mut tot1 = _mm256_setzero_ps();
@@ -96,7 +96,7 @@ unsafe fn dot_iq2_xxs_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_iq2_xs_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
+pub(crate) unsafe fn dot_iq2_xs_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
     unsafe {
         let mut tot0 = _mm256_setzero_ps();
         let mut tot1 = _mm256_setzero_ps();
@@ -133,7 +133,7 @@ unsafe fn dot_iq2_xs_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_iq2_s_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
+pub(crate) unsafe fn dot_iq2_s_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
     unsafe {
         let mut tot0 = _mm256_setzero_ps();
         let mut tot1 = _mm256_setzero_ps();
@@ -174,7 +174,7 @@ unsafe fn dot_iq2_s_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_iq1_s_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
+pub(crate) unsafe fn dot_iq1_s_avx2(row_bytes: &[u8], x: &[f32]) -> f32 {
     unsafe {
         let mut tot0 = _mm256_setzero_ps();
         let mut tot1 = _mm256_setzero_ps();
@@ -330,6 +330,19 @@ pub fn dot_iq1_s_scalar(row_bytes: &[u8], x: &[f32]) -> f32 {
         }
     }
     sum
+}
+
+/// True when the CPU supports AVX2 + FMA (used to hoist per-row dispatch).
+#[inline]
+pub fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        return is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 /// `IQ2_XXS`: 256 elements / 66 bytes per block.

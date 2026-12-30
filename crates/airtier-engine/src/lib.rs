@@ -955,9 +955,12 @@ pub struct NemochonkEngine<'a, B: ComputeBackend> {
     expert_hits: Vec<Vec<u32>>,
     /// Per-layer bitmap of routed experts currently pinned in VRAM (both up & down slices).
     expert_pinned: Vec<Vec<bool>>,
+    /// Per-layer list of currently pinned expert ids (fast victim search for replacement).
+    expert_pinned_list: Vec<Vec<usize>>,
     exp_vram_hits: u64,
     exp_vram_total: u64,
     exp_vram_pinned: usize,
+    exp_vram_swaps: u64,
     /// Enable pinning once the trunk & `output.weight` have finished uploading at pos == 0.
     trunk_warmed: bool,
     /// Reusable pre-allocated per-token snapshot buffers for zero-alloc speculative rollback.
@@ -1198,6 +1201,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let output_norm_f32 = norm_or_ones("output_norm.weight", dim);
         let expert_hits = vec![vec![0u32; n_exp]; nemo_cfg.n_layers];
         let expert_pinned = vec![vec![false; n_exp]; nemo_cfg.n_layers];
+        let expert_pinned_list = vec![Vec::new(); nemo_cfg.n_layers];
 
         Ok(Self {
             gguf,
@@ -1214,9 +1218,11 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             gdp_norm_eps,
             expert_hits,
             expert_pinned,
+            expert_pinned_list,
             exp_vram_hits: 0,
             exp_vram_total: 0,
             exp_vram_pinned: 0,
+            exp_vram_swaps: 0,
             trunk_warmed: false,
             batch_snaps: Vec::new(),
             last_hidden: vec![0.0f32; dim],
@@ -1619,7 +1625,8 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             let ms_lm = t.elapsed().as_secs_f64() * 1000.0;
             let ms_tot = t_total.elapsed().as_secs_f64() * 1000.0;
             eprintln!(
-                "[nemo-prof pos={pos}] total={ms_tot:.1}ms | gdp={ms_gdp:.1} mqa={ms_mqa:.1} dense={ms_dense:.1} moe={ms_moe:.1} lm_head={ms_lm:.1}"
+                "[nemo-prof pos={pos}] total={ms_tot:.1}ms | gdp={ms_gdp:.1} mqa={ms_mqa:.1} dense={ms_dense:.1} moe={ms_moe:.1} lm_head={ms_lm:.1} swaps={}",
+                self.exp_vram_swaps
             );
         }
         Ok(logits)
@@ -1934,6 +1941,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
 
         let mut gpu_items: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         let mut cpu_items: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        let active_eids: Vec<usize> = eid_to_uses.keys().copied().collect();
         for (eid, uses) in eid_to_uses {
             let n_uses = uses.len() as u64;
             self.exp_vram_total += n_uses;
@@ -1943,13 +1951,17 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 gpu_items.push((eid, uses));
             } else if self.trunk_warmed
                 && cuda_exp_ok
-                && self.expert_hits[layer][eid] >= 2
-                && self.backend.remaining_vram_bytes() >= us + ds
-                && self.backend.cache_weight_if_fits(&ub[eid * us..(eid + 1) * us])
-                && self.backend.cache_weight_if_fits(&db[eid * ds..(eid + 1) * ds])
+                && self.expert_hits[layer][eid] >= pin_threshold()
+                && self.try_pin_or_replace(
+                    layer,
+                    eid,
+                    &ub[eid * us..(eid + 1) * us],
+                    &db[eid * ds..(eid + 1) * ds],
+                    us,
+                    ds,
+                    &active_eids,
+                )
             {
-                self.expert_pinned[layer][eid] = true;
-                self.exp_vram_pinned += 1;
                 self.exp_vram_hits += n_uses;
                 gpu_items.push((eid, uses));
             } else {
@@ -2225,53 +2237,52 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         // AFTER trunk + output.weight are fully resident (`trunk_warmed == true`).
         let mut gpu_slots: Vec<(usize, usize)> = Vec::new();
         let mut cpu_slots: Vec<(usize, usize)> = Vec::new();
+        let active_eids: Vec<usize> = weights.iter().map(|&(eid, _)| eid).collect();
+        let cuda_exp_ok = matches!(
+            ui.ggml_type,
+            GgmlType::F32
+                | GgmlType::Q8_0
+                | GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::IQ2XXS
+                | GgmlType::IQ2XS
+                | GgmlType::IQ2S
+                | GgmlType::IQ1S
+        ) && matches!(
+            di.ggml_type,
+            GgmlType::F32
+                | GgmlType::Q8_0
+                | GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::IQ2XXS
+                | GgmlType::IQ2XS
+                | GgmlType::IQ2S
+                | GgmlType::IQ1S
+        );
         for (slot, &(eid, _)) in weights.iter().enumerate() {
             self.exp_vram_total += 1;
             self.expert_hits[layer][eid] = self.expert_hits[layer][eid].saturating_add(1);
             if self.expert_pinned[layer][eid] {
                 self.exp_vram_hits += 1;
                 gpu_slots.push((slot, eid));
+            } else if self.trunk_warmed
+                && cuda_exp_ok
+                && self.expert_hits[layer][eid] >= pin_threshold()
+                && self.try_pin_or_replace(
+                    layer,
+                    eid,
+                    &ub[eid * us..(eid + 1) * us],
+                    &db[eid * ds..(eid + 1) * ds],
+                    us,
+                    ds,
+                    &active_eids,
+                )
+            {
+                self.exp_vram_hits += 1;
+                gpu_slots.push((slot, eid));
             } else {
-                if self.trunk_warmed
-                    && self.expert_hits[layer][eid] >= 2
-                    && matches!(
-                        ui.ggml_type,
-                        GgmlType::F32
-                            | GgmlType::Q8_0
-                            | GgmlType::Q4K
-                            | GgmlType::Q5K
-                            | GgmlType::Q6K
-                            | GgmlType::IQ2XXS
-                            | GgmlType::IQ2XS
-                            | GgmlType::IQ2S
-                            | GgmlType::IQ1S
-                    )
-                    && matches!(
-                        di.ggml_type,
-                        GgmlType::F32
-                            | GgmlType::Q8_0
-                            | GgmlType::Q4K
-                            | GgmlType::Q5K
-                            | GgmlType::Q6K
-                            | GgmlType::IQ2XXS
-                            | GgmlType::IQ2XS
-                            | GgmlType::IQ2S
-                            | GgmlType::IQ1S
-                    )
-                    && self.backend.remaining_vram_bytes() >= us + ds
-                {
-                    let u_s = &ub[eid * us..(eid + 1) * us];
-                    let d_s = &db[eid * ds..(eid + 1) * ds];
-                    if self.backend.cache_weight_if_fits(u_s)
-                        && self.backend.cache_weight_if_fits(d_s)
-                    {
-                        self.expert_pinned[layer][eid] = true;
-                        self.exp_vram_pinned += 1;
-                        self.exp_vram_hits += 1;
-                        gpu_slots.push((slot, eid));
-                        continue;
-                    }
-                }
                 cpu_slots.push((slot, eid));
             }
         }
@@ -2292,7 +2303,10 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 let n_cpu = cpu_slots.len();
 
                 // Load-balanced parallel MoE fan-out across ALL CPU threads for non-VRAM experts.
-                let up_slices_per_exp = 4usize;
+                // Choose enough row slices per expert so every thread gets several tasks
+                // (avoids the 24-task-on-16-thread two-wave imbalance from a fixed 4 slices).
+                let n_threads = rayon::current_num_threads().max(1);
+                let up_slices_per_exp = ((n_threads * 3 + n_cpu - 1) / n_cpu.max(1)).clamp(2, 32);
                 let up_chunk_rows = (exp_ffn + up_slices_per_exp - 1) / up_slices_per_exp;
                 let up_chunks_per_exp = (exp_ffn + up_chunk_rows - 1) / up_chunk_rows;
                 let mut h_all = vec![0.0f32; n_cpu * exp_ffn];
@@ -2320,7 +2334,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         relu2_inplace(&mut h_slice[..rows]);
                     });
 
-                let dn_slices_per_exp = 4usize;
+                let dn_slices_per_exp = up_slices_per_exp;
                 let dn_chunk_rows = (latent_dim + dn_slices_per_exp - 1) / dn_slices_per_exp;
                 let dn_chunks_per_exp = (latent_dim + dn_chunk_rows - 1) / dn_chunk_rows;
                 let mut cpu_eo_buf = vec![0.0f32; n_cpu * latent_dim];
@@ -2447,6 +2461,95 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         Ok(())
     }
 
+    fn mark_expert_pinned(&mut self, layer: usize, eid: usize) {
+        if !self.expert_pinned[layer][eid] {
+            self.expert_pinned[layer][eid] = true;
+            self.expert_pinned_list[layer].push(eid);
+            self.exp_vram_pinned += 1;
+        }
+    }
+
+    /// Pin a hot routed expert (`up`/`down` slices) into VRAM. If the budget is full, evict the
+    /// coldest pinned expert (fewest lifetime hits, and never one active in this layer right now)
+    /// when the candidate is clearly hotter (`>= victim + 2` hits). Returns true if now resident.
+    #[allow(clippy::too_many_arguments)]
+    fn try_pin_or_replace(
+        &mut self,
+        layer: usize,
+        eid: usize,
+        up_s: &[u8],
+        dn_s: &[u8],
+        us: usize,
+        ds: usize,
+        active_eids: &[usize],
+    ) -> bool {
+        if self.backend.remaining_vram_bytes() >= us + ds {
+            if self.backend.cache_weight_if_fits(up_s) {
+                if self.backend.cache_weight_if_fits(dn_s) {
+                    self.mark_expert_pinned(layer, eid);
+                    return true;
+                }
+                self.backend.free_weight(up_s);
+            }
+            return false;
+        }
+        let margin = swap_margin();
+        if margin == 0 {
+            return false;
+        }
+        let cand_hits = self.expert_hits[layer][eid];
+        let n_layers = self.expert_pinned_list.len();
+        let mut victim: Option<(u32, usize, usize)> = None;
+        for vl in 0..n_layers {
+            for &ve in &self.expert_pinned_list[vl] {
+                if vl == layer && active_eids.contains(&ve) {
+                    continue;
+                }
+                let h = self.expert_hits[vl][ve];
+                if cand_hits >= h.saturating_add(margin) {
+                    match victim {
+                        Some((bh, _, _)) if bh <= h => {}
+                        _ => victim = Some((h, vl, ve)),
+                    }
+                }
+            }
+        }
+        let Some((_vh, vl, ve)) = victim else { return false; };
+        let gguf = self.gguf;
+        let up_name = format!("blk.{vl}.ffn_up_exps.weight");
+        let dn_name = format!("blk.{vl}.ffn_down_exps.weight");
+        let vn_exp = self.expert_pinned[vl].len().max(1);
+        let (Some(vub), Some(vdb)) = (
+            gguf.tensor_bytes(&up_name),
+            gguf.tensor_bytes(&dn_name),
+        ) else {
+            return false;
+        };
+        let vus = vub.len() / vn_exp;
+        let vds = vdb.len() / vn_exp;
+        if ve * vus + vus > vub.len() || ve * vds + vds > vdb.len() {
+            return false;
+        }
+        let vup = &vub[ve * vus..(ve + 1) * vus];
+        let vdn = &vdb[ve * vds..(ve + 1) * vds];
+        self.backend.free_weight(vup);
+        self.backend.free_weight(vdn);
+        self.expert_pinned[vl][ve] = false;
+        if let Some(pos) = self.expert_pinned_list[vl].iter().position(|&e| e == ve) {
+            self.expert_pinned_list[vl].swap_remove(pos);
+        }
+        self.exp_vram_pinned = self.exp_vram_pinned.saturating_sub(1);
+        if self.backend.cache_weight_if_fits(up_s) {
+            if self.backend.cache_weight_if_fits(dn_s) {
+                self.mark_expert_pinned(layer, eid);
+                self.exp_vram_swaps += 1;
+                return true;
+            }
+            self.backend.free_weight(up_s);
+        }
+        false
+    }
+
     fn load_embedding(&self, token_id: u32, dst: &mut [f32]) -> Result<(), EngineError> {
         let name = "token_embd.weight";
         let info = self
@@ -2493,6 +2596,29 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
 fn debug_nemo() -> bool {
     static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DEBUG.get_or_init(|| std::env::var_os("AIRTIER_DEBUG_NEMO").is_some())
+}
+
+#[inline]
+fn swap_margin() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // 0 = disabled (measured: swap upload churn costs more than the hit-rate gain).
+    *M.get_or_init(|| {
+        std::env::var("AIRTIER_EXPERT_SWAP_MARGIN")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+#[inline]
+fn pin_threshold() -> u32 {
+    static T: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("AIRTIER_EXPERT_PIN_THRESHOLD")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(2)
+    })
 }
 
 #[inline]
@@ -2813,6 +2939,221 @@ fn gdp_ssm_forward<B: ComputeBackend>(
     res
 }
 
+const MQA_HEADS: usize = 16;
+const MQA_HEAD_DIM: usize = 256;
+
+#[inline]
+fn attn_has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot256_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= MQA_HEAD_DIM {
+            acc0 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a.as_ptr().add(i)),
+                _mm256_loadu_ps(b.as_ptr().add(i)),
+                acc0,
+            );
+            acc1 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a.as_ptr().add(i + 8)),
+                _mm256_loadu_ps(b.as_ptr().add(i + 8)),
+                acc1,
+            );
+            i += 16;
+        }
+        let acc = _mm256_add_ps(acc0, acc1);
+        let lo = _mm256_castps256_ps128(acc);
+        let hi = _mm256_extractf128_ps(acc, 1);
+        let mut s = _mm_add_ps(lo, hi);
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        _mm_cvtss_f32(s)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy256_avx2(dst: &mut [f32], w: f32, src: &[f32]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let vw = _mm256_set1_ps(w);
+        let mut i = 0usize;
+        while i + 8 <= MQA_HEAD_DIM {
+            let d = _mm256_loadu_ps(dst.as_ptr().add(i));
+            let s = _mm256_loadu_ps(src.as_ptr().add(i));
+            _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_fmadd_ps(vw, s, d));
+            i += 8;
+        }
+    }
+}
+
+#[inline]
+fn dot256_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = 0.0f32;
+    for i in 0..MQA_HEAD_DIM {
+        s += a[i] * b[i];
+    }
+    s
+}
+
+#[inline]
+fn axpy256_scalar(dst: &mut [f32], w: f32, src: &[f32]) {
+    for i in 0..MQA_HEAD_DIM {
+        dst[i] += w * src[i];
+    }
+}
+
+/// Exact full NoPE MQA attention for one query over `seq_len` cached K/V positions in RAM.
+///
+/// Each cached K/V vector is decoded ONCE (the old path decoded K and V once per head = 16x
+/// redundant work), positions are parallelized across CPU threads, and the 256-wide dot / axpy
+/// loops use AVX2+FMA when available. Cost is linear in `seq_len` instead of 16x linear.
+fn mqa_attention_impl(
+    kv_cache: &PagedKvCache,
+    block_table: &[usize],
+    kv_layer: usize,
+    q: &[f32],
+    seq_len: usize,
+    attn_out: &mut [f32],
+) -> Result<(), EngineError> {
+    use rayon::prelude::*;
+    attn_out.fill(0.0);
+    if seq_len == 0 {
+        return Ok(());
+    }
+    let scale = 1.0f32 / (MQA_HEAD_DIM as f32).sqrt();
+    let threads = rayon::current_num_threads().max(1);
+    let chunk = ((seq_len + threads * 2 - 1) / (threads * 2)).max(256);
+    let n_chunks = (seq_len + chunk - 1) / chunk;
+
+    // Pass 1: decode each K once and score all 16 heads for a chunk of positions.
+    let score_parts: Vec<Vec<f32>> = (0..n_chunks)
+        .into_par_iter()
+        .map(|c| -> Result<Vec<f32>, EngineError> {
+            let t0 = c * chunk;
+            let t1 = (t0 + chunk).min(seq_len);
+            let len = t1 - t0;
+            let mut local = vec![0.0f32; MQA_HEADS * len];
+            let mut k_buf = vec![0.0f32; MQA_HEAD_DIM];
+            let avx2 = attn_has_avx2_fma();
+            for (i, t) in (t0..t1).enumerate() {
+                kv_cache.read_k(block_table, kv_layer, t, &mut k_buf)?;
+                for h in 0..MQA_HEADS {
+                    let qh = &q[h * MQA_HEAD_DIM..(h + 1) * MQA_HEAD_DIM];
+                    let dot = if avx2 {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            unsafe { dot256_avx2(qh, &k_buf) }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            dot256_scalar(qh, &k_buf)
+                        }
+                    } else {
+                        dot256_scalar(qh, &k_buf)
+                    };
+                    local[h * len + i] = dot * scale;
+                }
+            }
+            Ok(local)
+        })
+        .collect::<Result<Vec<_>, EngineError>>()?;
+
+    let mut scores: Vec<Vec<f32>> = vec![vec![0.0f32; seq_len]; MQA_HEADS];
+    for (c, local) in score_parts.iter().enumerate() {
+        let t0 = c * chunk;
+        let t1 = (t0 + chunk).min(seq_len);
+        let len = t1 - t0;
+        for h in 0..MQA_HEADS {
+            scores[h][t0..t1].copy_from_slice(&local[h * len..(h + 1) * len]);
+        }
+    }
+    scores.par_iter_mut().for_each(|s| {
+        let mut m = f32::NEG_INFINITY;
+        for &v in s.iter() {
+            if v > m {
+                m = v;
+            }
+        }
+        let mut sum = 0.0f32;
+        for v in s.iter_mut() {
+            let e = (*v - m).exp();
+            *v = e;
+            sum += e;
+        }
+        if sum > 0.0 {
+            let inv = 1.0 / sum;
+            for v in s.iter_mut() {
+                *v *= inv;
+            }
+        }
+    });
+
+    // Pass 2: decode each V once and accumulate into all 16 heads (chunked reduction).
+    let acc_parts: Vec<Vec<f32>> = (0..n_chunks)
+        .into_par_iter()
+        .map(|c| -> Result<Vec<f32>, EngineError> {
+            let t0 = c * chunk;
+            let t1 = (t0 + chunk).min(seq_len);
+            let mut acc = vec![0.0f32; MQA_HEADS * MQA_HEAD_DIM];
+            let mut v_buf = vec![0.0f32; MQA_HEAD_DIM];
+            let avx2 = attn_has_avx2_fma();
+            for t in t0..t1 {
+                let mut any = false;
+                for h in 0..MQA_HEADS {
+                    if scores[h][t] > 1e-7 {
+                        any = true;
+                        break;
+                    }
+                }
+                if !any {
+                    continue;
+                }
+                kv_cache.read_v(block_table, kv_layer, t, &mut v_buf)?;
+                for h in 0..MQA_HEADS {
+                    let w = scores[h][t];
+                    if w > 1e-7 {
+                        let oh = &mut acc[h * MQA_HEAD_DIM..(h + 1) * MQA_HEAD_DIM];
+                        if avx2 {
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                unsafe { axpy256_avx2(oh, w, &v_buf) }
+                            }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            {
+                                axpy256_scalar(oh, w, &v_buf);
+                            }
+                        } else {
+                            axpy256_scalar(oh, w, &v_buf);
+                        }
+                    }
+                }
+            }
+            Ok(acc)
+        })
+        .collect::<Result<Vec<_>, EngineError>>()?;
+    for acc in &acc_parts {
+        for i in 0..attn_out.len() {
+            attn_out[i] += acc[i];
+        }
+    }
+    Ok(())
+}
+
 /// Real MQA attention (`16 Q heads : 1 KV head`, `head_dim = 256`) using the paged RAM KV cache.
 #[allow(clippy::too_many_arguments)]
 fn nemo_mqa_attention<B: ComputeBackend>(
@@ -2874,35 +3215,8 @@ fn nemo_mqa_attention<B: ComputeBackend>(
     kv_cache.write_kv(block_table, kv_layer, pos, &k, &v)?;
 
     let seq_len = pos + 1;
-    let scale = 1.0f32 / (head_dim as f32).sqrt();
     let mut attn_out = vec![0.0f32; q_dim];
-    let mut scores = vec![0.0f32; seq_len];
-    let mut k_buf = vec![0.0f32; kv_dim];
-    let mut v_buf = vec![0.0f32; kv_dim];
-
-    for h in 0..n_heads {
-        let qh = &q[h * head_dim..(h + 1) * head_dim];
-        for t in 0..seq_len {
-            kv_cache.read_k(block_table, kv_layer, t, &mut k_buf)?;
-            let mut dot = 0.0f32;
-            for i in 0..head_dim {
-                dot += qh[i] * k_buf[i];
-            }
-            scores[t] = dot * scale;
-        }
-        backend.softmax(&mut scores);
-        let oh = &mut attn_out[h * head_dim..(h + 1) * head_dim];
-        oh.fill(0.0);
-        for t in 0..seq_len {
-            let w = scores[t];
-            if w > 1e-7 {
-                kv_cache.read_v(block_table, kv_layer, t, &mut v_buf)?;
-                for i in 0..head_dim {
-                    oh[i] += w * v_buf[i];
-                }
-            }
-        }
-    }
+    mqa_attention_impl(kv_cache, block_table, kv_layer, &q, seq_len, &mut attn_out)?;
 
     proj("attn_output.weight", dim, q_dim, &attn_out, out)
 }
@@ -3137,35 +3451,25 @@ fn nemo_mqa_attention_batch<B: ComputeBackend>(
         backend.matvec_batch_same_xs(&xs, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
     }
 
-    let scale = 1.0f32 / (head_dim as f32).sqrt();
     let mut attn_outs: Vec<Vec<f32>> = (0..nb).map(|_| vec![0.0f32; q_dim]).collect();
-    let mut k_buf = vec![0.0f32; kv_dim];
-    let mut v_buf = vec![0.0f32; kv_dim];
     for b in 0..nb {
         let pos = start_pos + b;
-        kv_cache.write_kv(block_table, kv_layer, pos, &k_flat[b * kv_dim..(b + 1) * kv_dim], &v_flat[b * kv_dim..(b + 1) * kv_dim])?;
-        let seq_len = pos + 1;
+        kv_cache.write_kv(
+            block_table,
+            kv_layer,
+            pos,
+            &k_flat[b * kv_dim..(b + 1) * kv_dim],
+            &v_flat[b * kv_dim..(b + 1) * kv_dim],
+        )?;
         let q = &q_flat[b * q_dim..(b + 1) * q_dim];
-        let mut scores = vec![0.0f32; seq_len];
-        for h in 0..n_heads {
-            let qh = &q[h * head_dim..(h + 1) * head_dim];
-            for t in 0..seq_len {
-                kv_cache.read_k(block_table, kv_layer, t, &mut k_buf)?;
-                let mut dot = 0.0f32;
-                for i in 0..head_dim { dot += qh[i] * k_buf[i]; }
-                scores[t] = dot * scale;
-            }
-            backend.softmax(&mut scores);
-            let oh = &mut attn_outs[b][h * head_dim..(h + 1) * head_dim];
-            oh.fill(0.0);
-            for t in 0..seq_len {
-                let w = scores[t];
-                if w > 1e-7 {
-                    kv_cache.read_v(block_table, kv_layer, t, &mut v_buf)?;
-                    for i in 0..head_dim { oh[i] += w * v_buf[i]; }
-                }
-            }
-        }
+        mqa_attention_impl(
+            kv_cache,
+            block_table,
+            kv_layer,
+            q,
+            pos + 1,
+            &mut attn_outs[b],
+        )?;
     }
     let (ob, ot) = fetch("attn_output.weight")?;
     let mut out_flat = vec![0.0f32; nb * dim];
@@ -3327,6 +3631,39 @@ mod tests {
             assert!(
                 result.is_none() || result.map(|r| r.is_ok()).unwrap_or(false),
                 "CUDA fused path with no resident layers should return None or Ok"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn attention_long_context_microbench() {
+        let len = 262_144usize;
+        let layers = 8usize;
+        let dim = 256usize;
+        let mut cache = PagedKvCache::new(layers, dim, len, 256, KvPrecision::Q8_0);
+        let mut block_table: Vec<usize> = Vec::new();
+        let k = vec![0.01f32; dim];
+        let v = vec![0.02f32; dim];
+        for t in 0..len {
+            cache.write_kv(&mut block_table, 0, t, &k, &v).unwrap();
+        }
+        let q = vec![0.03f32; MQA_HEADS * dim];
+        let mut out = vec![0.0f32; MQA_HEADS * dim];
+        for &ctx in &[4096usize, 32768, 65536, 131072, 262144] {
+            let seq_len = ctx.min(len);
+            mqa_attention_impl(&cache, &block_table, 0, &q, seq_len, &mut out).unwrap();
+            let t0 = std::time::Instant::now();
+            let reps = if seq_len >= 65536 { 2 } else { 4 };
+            for _ in 0..reps {
+                mqa_attention_impl(&cache, &block_table, 0, &q, seq_len, &mut out).unwrap();
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+            eprintln!(
+                "attn layer0 ctx={} : {:.2} ms  (x8 layers ~ {:.1} ms)",
+                seq_len,
+                ms,
+                ms * 8.0
             );
         }
     }

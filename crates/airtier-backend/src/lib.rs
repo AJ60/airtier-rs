@@ -171,6 +171,14 @@ impl ComputeBackend for DynamicBackend {
         }
     }
 
+    fn free_weight(&self, weight: &[u8]) -> bool {
+        match self {
+            Self::Cpu(_) => false,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.free_weight(weight),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_moe_shared_and_experts(
         &self,
@@ -383,6 +391,11 @@ pub trait ComputeBackend: Send + Sync {
     /// Remaining free VRAM cache budget in bytes.
     fn remaining_vram_bytes(&self) -> usize {
         0
+    }
+
+    /// Evict a previously cached weight slice from VRAM, reclaiming its budget for a hotter one.
+    fn free_weight(&self, _weight: &[u8]) -> bool {
+        false
     }
 
     /// Optional fused GPU execution of shared expert + VRAM-resident routed experts
@@ -1168,6 +1181,9 @@ pub fn matvec_serial(
     out: &mut [f32],
 ) -> Result<(), BackendError> {
     let row_bytes = validated_row_bytes(weight_type, rows, cols, weight, x, out)?;
+    // Hoist the AVX2+FMA feature check once per slice instead of once per weight row.
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = iq_quants::has_avx2_fma();
     match weight_type {
         GgmlType::Q2_0 => {
             for (r, dst) in out.iter_mut().enumerate().take(rows) {
@@ -1221,22 +1237,34 @@ pub fn matvec_serial(
         }
         GgmlType::IQ2XXS => {
             for (r, dst) in out.iter_mut().enumerate().take(rows) {
-                *dst = iq_quants::dot_iq2_xxs_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+                let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                #[cfg(target_arch = "x86_64")]
+                if avx2 { *dst = unsafe { iq_quants::dot_iq2_xxs_avx2(row, x) }; continue; }
+                *dst = iq_quants::dot_iq2_xxs_f32(row, x);
             }
         }
         GgmlType::IQ2XS => {
             for (r, dst) in out.iter_mut().enumerate().take(rows) {
-                *dst = iq_quants::dot_iq2_xs_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+                let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                #[cfg(target_arch = "x86_64")]
+                if avx2 { *dst = unsafe { iq_quants::dot_iq2_xs_avx2(row, x) }; continue; }
+                *dst = iq_quants::dot_iq2_xs_f32(row, x);
             }
         }
         GgmlType::IQ2S => {
             for (r, dst) in out.iter_mut().enumerate().take(rows) {
-                *dst = iq_quants::dot_iq2_s_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+                let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                #[cfg(target_arch = "x86_64")]
+                if avx2 { *dst = unsafe { iq_quants::dot_iq2_s_avx2(row, x) }; continue; }
+                *dst = iq_quants::dot_iq2_s_f32(row, x);
             }
         }
         GgmlType::IQ1S => {
             for (r, dst) in out.iter_mut().enumerate().take(rows) {
-                *dst = iq_quants::dot_iq1_s_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+                let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                #[cfg(target_arch = "x86_64")]
+                if avx2 { *dst = unsafe { iq_quants::dot_iq1_s_avx2(row, x) }; continue; }
+                *dst = iq_quants::dot_iq1_s_f32(row, x);
             }
         }
         _ => return CpuBackend::new().matvec(weight, weight_type, rows, cols, x, out),
