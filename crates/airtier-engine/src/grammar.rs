@@ -9,11 +9,23 @@ pub struct JsonConstraint {
     in_string: bool,
     escaped: bool,
     stack: Vec<char>, // '{' or '['
+    /// When set, whitespace is not accepted before the opening `{`. The lenient mode allows it,
+    /// which lets a model stall emitting spaces/newlines forever under greedy sampling without
+    /// ever producing a parseable object.
+    strict_start: bool,
 }
 
 impl JsonConstraint {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Strict variant: the first sampled token must begin the object itself.
+    pub fn new_strict() -> Self {
+        Self {
+            strict_start: true,
+            ..Self::default()
+        }
     }
 
     pub fn is_complete(&self) -> bool {
@@ -47,7 +59,7 @@ impl JsonConstraint {
         }
         if !self.started {
             if ch.is_whitespace() {
-                return true;
+                return !self.strict_start;
             }
             if ch == '{' {
                 self.started = true;
@@ -129,5 +141,24 @@ mod tests {
         let mut g = JsonConstraint::new();
         assert!(g.accept("{\"msg\": \"hi \\\"world\\\"\"}"));
         assert!(g.is_complete());
+    }
+
+    #[test]
+    fn strict_start_forces_the_object_open() {
+        let mut g = JsonConstraint::new_strict();
+        assert!(
+            !g.allows(" "),
+            "strict mode must not accept leading whitespace"
+        );
+        assert!(!g.allows("\n"));
+        assert!(g.allows("{\"k\": 1}"));
+        assert!(g.accept("{\"k\": 1}"));
+        assert!(g.is_complete());
+
+        // The lenient mode keeps accepting leading whitespace (existing behavior).
+        let mut lenient = JsonConstraint::new();
+        assert!(lenient.allows("  "));
+        assert!(lenient.accept("\n{\"a\": 1}"));
+        assert!(lenient.is_complete());
     }
 }

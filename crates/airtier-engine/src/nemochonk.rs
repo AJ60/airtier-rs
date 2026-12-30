@@ -37,7 +37,12 @@ impl NemochonkConfig {
         if arch != "nemochonk" {
             return None;
         }
-        let u = |k: &str| gguf.metadata.get(&format!("nemochonk.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let u = |k: &str| {
+            gguf.metadata
+                .get(&format!("nemochonk.{k}"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize
+        };
         let f = |k: &str, d: f32| match gguf.metadata.get(&format!("nemochonk.{k}")) {
             Some(MetadataValue::Float32(v)) => *v,
             Some(MetadataValue::Float64(v)) => *v as f32,
@@ -45,9 +50,10 @@ impl NemochonkConfig {
         };
         let u_arr = |k: &str| -> Vec<usize> {
             match gguf.metadata.get(&format!("nemochonk.{k}")) {
-                Some(MetadataValue::Array(items)) => {
-                    items.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect()
-                }
+                Some(MetadataValue::Array(items)) => items
+                    .iter()
+                    .map(|v| v.as_u64().unwrap_or(0) as usize)
+                    .collect(),
                 _ => Vec::new(),
             }
         };
@@ -78,7 +84,9 @@ impl NemochonkConfig {
         let ssm_time_step_rank = u("ssm.time_step_rank");
 
         // Fixed-size recurrent state per SSM layer (constant memory regardless of 1M context!).
-        let per_ssm_state = (ssm_time_step_rank * ssm_state_size * 128 + ssm_inner_size * ssm_conv_kernel) as u64 * 4;
+        let per_ssm_state = (ssm_time_step_rank * ssm_state_size * 128
+            + ssm_inner_size * ssm_conv_kernel) as u64
+            * 4;
         let ssm_state_bytes_f32 = per_ssm_state * ssm_layers as u64;
 
         Some(Self {
