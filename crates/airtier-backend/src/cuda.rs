@@ -4,6 +4,24 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 
+/// Map `GgmlType` to the `GgmlTypeTy` enum value declared in `cuda/kernels.cu`.
+#[inline]
+fn ggml_to_cuda_ty(ty: GgmlType) -> Option<i32> {
+    match ty {
+        GgmlType::F32 => Some(0),
+        GgmlType::Q8_0 => Some(1),
+        GgmlType::Q4K => Some(2),
+        GgmlType::Q5K => Some(3),
+        GgmlType::Q6K => Some(4),
+        GgmlType::Q2_0 => Some(5),
+        _ => None,
+    }
+}
+
+/// Serializes access to the process-wide CUDA stream (`g_stream`) and pinned staging buffers
+/// (`g_h_x` / `g_h_out`) in `kernels.cu` across concurrent `CudaBackend` instances.
+static GLOBAL_STREAM_LOCK: Mutex<()> = Mutex::new(());
+
 unsafe extern "C" {
     fn airtier_cuda_device_count() -> i32;
     fn airtier_cuda_set_async_mode(enabled: i32);
@@ -58,6 +76,49 @@ unsafe extern "C" {
         rows: i32,
         cols: i32,
     ) -> i32;
+    fn airtier_cuda_rmsnorm_dev(d_x: *const f32, d_w: *const f32, d_out: *mut f32, n: i32, eps: f32) -> i32;
+    fn airtier_cuda_swiglu_dev(d_gate: *const f32, d_up: *const f32, d_out: *mut f32, n: i32) -> i32;
+    fn airtier_cuda_rope_dev(d_qk: *mut f32, head_dim: i32, pos: i32, theta_base: f32, n_heads: i32) -> i32;
+    fn airtier_cuda_upload_host(h_src: *const c_void, bytes: usize) -> *mut c_void;
+    fn airtier_cuda_download_host(d_src: *const c_void, h_dst: *mut c_void, bytes: usize);
+    fn airtier_cuda_free_bytes() -> usize;
+    fn airtier_cuda_ensure_stream();
+    fn airtier_cuda_device_synchronize();
+    fn airtier_cuda_matvec_dev_no_host(
+        d_w: *const c_void,
+        ty_code: i32,
+        d_x: *mut c_void,
+        d_out: *mut c_void,
+        rows: i32,
+        cols: i32,
+    ) -> i32;
+    fn airtier_cuda_layer_forward_dev(
+        d_attn_q: *const c_void, d_attn_k: *const c_void, d_attn_v: *const c_void, d_attn_out_w: *const c_void,
+        d_ffn_gate: *const c_void, d_ffn_up: *const c_void, d_ffn_down: *const c_void,
+        ty_q: i32, ty_k: i32, ty_v: i32, ty_attn_out: i32,
+        ty_ffn_gate: i32, ty_ffn_up: i32, ty_ffn_down: i32,
+        d_attn_norm_w: *const f32, d_ffn_norm_w: *const f32,
+        d_attn_q_norm_w: *const f32, d_attn_k_norm_w: *const f32,
+        d_post_attn_norm_w: *const f32, d_post_ffn_norm_w: *const f32,
+        has_qk_norm: i32, has_post_attn_norm: i32, has_post_ffn_norm: i32,
+        d_x: *mut f32, d_x_norm: *mut f32, d_q: *mut f32, d_k: *mut f32, d_v: *mut f32,
+        d_attn_out_buf: *mut f32, d_proj_out: *mut f32, d_gate: *mut f32, d_up: *mut f32, d_act: *mut f32,
+        dim: i32, q_dim: i32, kv_dim: i32, ffn_dim: i32,
+        head_dim: i32, n_heads: i32, n_kv_heads: i32,
+        pos: i32, theta_base: f32, rms_norm_eps: f32, post_norm_eps: f32,
+        layer: i32, seq_len: i32,
+    ) -> i32;
+    fn airtier_cuda_mamba2_ssm_step(
+        A: *const f32, D: *const f32, C: *const f32,
+        dt: *const f32, B: *const f32, x_conv: *const f32,
+        h: *mut f32, z: *const f32, out: *mut f32,
+        state_size: i32, n_groups: i32,
+    ) -> i32;
+    fn airtier_cuda_mamba2_conv1d_step(
+        weight: *const f32, x: *const f32,
+        conv_state: *mut f32, x_conv: *mut f32,
+        conv_kernel: i32, d_ssm: i32,
+    ) -> i32;
 }
 
 struct DevPtr(*mut c_void);
@@ -67,8 +128,17 @@ struct CudaCache {
     weights: HashMap<usize, (DevPtr, usize)>,
     used_bytes: usize,
     budget_bytes: usize,
+    // Persistent device activation buffers for fused layer forward (allocated once, reused).
     d_x: Option<(DevPtr, usize)>,
-    d_out: Option<(DevPtr, usize)>,
+    d_x_norm: Option<(DevPtr, usize)>,
+    d_q: Option<(DevPtr, usize)>,
+    d_k: Option<(DevPtr, usize)>,
+    d_v: Option<(DevPtr, usize)>,
+    d_attn_out: Option<(DevPtr, usize)>,
+    d_proj_out: Option<(DevPtr, usize)>,
+    d_gate: Option<(DevPtr, usize)>,
+    d_up: Option<(DevPtr, usize)>,
+    d_act: Option<(DevPtr, usize)>,
 }
 
 impl CudaCache {
@@ -103,18 +173,18 @@ impl CudaCache {
             }
             self.d_x = Some((DevPtr(ptr), x_bytes));
         }
-        let do_ok = self.d_out.as_ref().is_some_and(|(_, cap)| *cap >= out_bytes);
+        let do_ok = self.d_proj_out.as_ref().is_some_and(|(_, cap)| *cap >= out_bytes);
         if !do_ok {
-            if let Some((old, _)) = self.d_out.take() {
+            if let Some((old, _)) = self.d_proj_out.take() {
                 unsafe { airtier_cuda_free(old.0) };
             }
             let ptr = unsafe { airtier_cuda_alloc(out_bytes) };
             if ptr.is_null() {
                 return None;
             }
-            self.d_out = Some((DevPtr(ptr), out_bytes));
+            self.d_proj_out = Some((DevPtr(ptr), out_bytes));
         }
-        Some((self.d_x.as_ref()?.0.0, self.d_out.as_ref()?.0.0))
+        Some((self.d_x.as_ref()?.0.0, self.d_proj_out.as_ref()?.0.0))
     }
 }
 
@@ -123,11 +193,14 @@ impl Drop for CudaCache {
         for (_, (ptr, _)) in self.weights.drain() {
             unsafe { airtier_cuda_free(ptr.0) };
         }
-        if let Some((ptr, _)) = self.d_x.take() {
-            unsafe { airtier_cuda_free(ptr.0) };
-        }
-        if let Some((ptr, _)) = self.d_out.take() {
-            unsafe { airtier_cuda_free(ptr.0) };
+        for buf in [
+            self.d_x.take(), self.d_x_norm.take(), self.d_q.take(), self.d_k.take(), self.d_v.take(),
+            self.d_attn_out.take(), self.d_proj_out.take(), self.d_gate.take(),
+            self.d_up.take(), self.d_act.take(),
+        ] {
+            if let Some((ptr, _)) = buf {
+                unsafe { airtier_cuda_free(ptr.0) };
+            }
         }
     }
 }
@@ -140,6 +213,7 @@ pub struct CudaBackend {
     fallback: CpuBackend,
     cache: Mutex<CudaCache>,
     device_count: i32,
+    layer_cache: Mutex<HashMap<String, HashMap<String, (u64, usize, GgmlType)>>>,
 }
 
 impl CudaBackend {
@@ -155,9 +229,18 @@ impl CudaBackend {
                 used_bytes: 0,
                 budget_bytes: vram_budget_bytes,
                 d_x: None,
-                d_out: None,
+                d_x_norm: None,
+                d_q: None,
+                d_k: None,
+                d_v: None,
+                d_attn_out: None,
+                d_proj_out: None,
+                d_gate: None,
+                d_up: None,
+                d_act: None,
             }),
             device_count: count,
+            layer_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -167,6 +250,11 @@ impl CudaBackend {
 
     pub fn cached_vram_bytes(&self) -> usize {
         self.cache.lock().map(|c| c.used_bytes).unwrap_or(0)
+    }
+
+    /// Bytes used by resident (uploaded) layer weights on device.
+    pub fn resident_vram_bytes(&self) -> usize {
+        self.cached_vram_bytes()
     }
 
     /// Enable or disable zero-stall async stream pipelining (for GPU-resident layer chains).
@@ -261,69 +349,71 @@ impl ComputeBackend for CudaBackend {
             && (!matches!(weight_type, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) || cols % 256 == 0);
 
         if supported {
-            if let Ok(mut cache) = self.cache.lock() {
-                if let Some(d_w) = cache.get_or_upload(weight) {
-                    if let Some((d_x, d_out)) = cache.ensure_scratch(cols * 4, rows * 4) {
-                        let rc = match weight_type {
-                            GgmlType::F32 => unsafe {
-                                airtier_cuda_matvec_f32_dev(
-                                    d_w,
-                                    d_x,
-                                    d_out,
-                                    x.as_ptr(),
-                                    out.as_mut_ptr(),
-                                    rows as i32,
-                                    cols as i32,
-                                )
-                            },
-                            GgmlType::Q8_0 => unsafe {
-                                airtier_cuda_matvec_q8_0_dev(
-                                    d_w,
-                                    d_x,
-                                    d_out,
-                                    x.as_ptr(),
-                                    out.as_mut_ptr(),
-                                    rows as i32,
-                                    cols as i32,
-                                )
-                            },
-                            GgmlType::Q4K => unsafe {
-                                airtier_cuda_matvec_q4_k_dev(
-                                    d_w,
-                                    d_x,
-                                    d_out,
-                                    x.as_ptr(),
-                                    out.as_mut_ptr(),
-                                    rows as i32,
-                                    cols as i32,
-                                )
-                            },
-                            GgmlType::Q5K => unsafe {
-                                airtier_cuda_matvec_q5_k_dev(
-                                    d_w,
-                                    d_x,
-                                    d_out,
-                                    x.as_ptr(),
-                                    out.as_mut_ptr(),
-                                    rows as i32,
-                                    cols as i32,
-                                )
-                            },
-                            GgmlType::Q6K => unsafe {
-                                airtier_cuda_matvec_q6_k_dev(
-                                    d_w,
-                                    d_x,
-                                    d_out,
-                                    x.as_ptr(),
-                                    out.as_mut_ptr(),
-                                    rows as i32,
-                                    cols as i32,
-                                )
-                            },
-                            _ => -1,
-                        };
-                        if rc == 0 {
-                            return Ok(());
+            if let Ok(_stream_guard) = GLOBAL_STREAM_LOCK.lock() {
+                if let Ok(mut cache) = self.cache.lock() {
+                    if let Some(d_w) = cache.get_or_upload(weight) {
+                        if let Some((d_x, d_out)) = cache.ensure_scratch(cols * 4, rows * 4) {
+                            let rc = match weight_type {
+                                GgmlType::F32 => unsafe {
+                                    airtier_cuda_matvec_f32_dev(
+                                        d_w,
+                                        d_x,
+                                        d_out,
+                                        x.as_ptr(),
+                                        out.as_mut_ptr(),
+                                        rows as i32,
+                                        cols as i32,
+                                    )
+                                },
+                                GgmlType::Q8_0 => unsafe {
+                                    airtier_cuda_matvec_q8_0_dev(
+                                        d_w,
+                                        d_x,
+                                        d_out,
+                                        x.as_ptr(),
+                                        out.as_mut_ptr(),
+                                        rows as i32,
+                                        cols as i32,
+                                    )
+                                },
+                                GgmlType::Q4K => unsafe {
+                                    airtier_cuda_matvec_q4_k_dev(
+                                        d_w,
+                                        d_x,
+                                        d_out,
+                                        x.as_ptr(),
+                                        out.as_mut_ptr(),
+                                        rows as i32,
+                                        cols as i32,
+                                    )
+                                },
+                                GgmlType::Q5K => unsafe {
+                                    airtier_cuda_matvec_q5_k_dev(
+                                        d_w,
+                                        d_x,
+                                        d_out,
+                                        x.as_ptr(),
+                                        out.as_mut_ptr(),
+                                        rows as i32,
+                                        cols as i32,
+                                    )
+                                },
+                                GgmlType::Q6K => unsafe {
+                                    airtier_cuda_matvec_q6_k_dev(
+                                        d_w,
+                                        d_x,
+                                        d_out,
+                                        x.as_ptr(),
+                                        out.as_mut_ptr(),
+                                        rows as i32,
+                                        cols as i32,
+                                    )
+                                },
+                                _ => -1,
+                            };
+                            if rc == 0 {
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -331,5 +421,411 @@ impl ComputeBackend for CudaBackend {
         }
 
         self.fallback.matvec(weight, weight_type, rows, cols, x, out)
+    }
+
+    fn try_matvec_resident(
+        &self,
+        layer: &str,
+        tensor_name: &str,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        if x.len() != cols || out.len() != rows {
+            return Some(Err(BackendError::ShapeMismatch {
+                expected: cols,
+                got: x.len(),
+            }));
+        }
+
+        let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
+        let _cache = self.cache.lock().ok()?;
+        let layer_cache = self.layer_cache.lock().ok()?;
+        let resident_map = layer_cache.get(layer)?;
+        let (d_w, _w_len, w_ty) = resident_map.get(tensor_name)?;
+
+        // Map GgmlType to CUDA GgmlTypeTy code; return None to fall back to regular matvec/CPU.
+        let ty_code = match ggml_to_cuda_ty(*w_ty) {
+            Some(code) => code,
+            None => return None,
+        };
+        if (*w_ty == GgmlType::Q8_0 && cols % 32 != 0)
+            || (*w_ty == GgmlType::Q2_0 && cols % 64 != 0)
+            || (matches!(*w_ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) && cols % 256 != 0)
+        {
+            return None;
+        }
+
+        // Upload input x to device
+        let d_x = unsafe { airtier_cuda_upload_host(x.as_ptr() as *const c_void, x.len() * 4) };
+        if d_x.is_null() {
+            return Some(Err(BackendError::CudaUnavailable));
+        }
+
+        // Allocate output buffer on device
+        let d_out = unsafe { airtier_cuda_alloc(rows * 4) };
+        if d_out.is_null() {
+            unsafe { airtier_cuda_free(d_x) };
+            return Some(Err(BackendError::CudaUnavailable));
+        }
+
+        // Ensure the CUDA stream is initialized before kernel launch.
+        unsafe { airtier_cuda_ensure_stream() };
+
+        // Run device-resident matvec
+        let rc = unsafe {
+            airtier_cuda_matvec_dev_no_host(
+                *d_w as *const c_void,
+                ty_code,
+                d_x as *mut c_void,
+                d_out as *mut c_void,
+                rows as i32,
+                cols as i32,
+            )
+        };
+
+        // Synchronize device to ensure kernel completion before download.
+        unsafe { airtier_cuda_device_synchronize() };
+
+        // Download result
+        if rc == 0 {
+            unsafe {
+                airtier_cuda_download_host(
+                    d_out as *const c_void,
+                    out.as_mut_ptr() as *mut c_void,
+                    rows * 4,
+                )
+            };
+        }
+
+        // Cleanup
+        unsafe { airtier_cuda_free(d_x) };
+        unsafe { airtier_cuda_free(d_out) };
+
+        if rc != 0 {
+            Some(Err(BackendError::CudaUnavailable))
+        } else {
+            Some(Ok(()))
+        }
+    }
+
+    fn mamba2_conv1d_step(
+        &self,
+        weight: &[f32],
+        x: &[f32],
+        conv_state: &mut [f32],
+        x_conv: &mut [f32],
+        conv_kernel: usize,
+    ) -> Result<(), BackendError> {
+        let rc = unsafe {
+            airtier_cuda_mamba2_conv1d_step(
+                weight.as_ptr(),
+                x.as_ptr(),
+                conv_state.as_mut_ptr(),
+                x_conv.as_mut_ptr(),
+                conv_kernel as i32,
+                x.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(BackendError::CudaUnavailable);
+        }
+        Ok(())
+    }
+
+    fn mamba2_ssm_step(
+        &self,
+        #[allow(non_snake_case)] A: &[f32],
+        #[allow(non_snake_case)] D: &[f32],
+        #[allow(non_snake_case)] C: &[f32],
+        dt: &[f32],
+        #[allow(non_snake_case)] B: &[f32],
+        x_conv: &[f32],
+        h: &mut [f32],
+        z: Option<&[f32]>,
+        out: &mut [f32],
+        state_size: usize,
+        n_groups: usize,
+    ) -> Result<(), BackendError> {
+        let z_ptr = z.map(|z| z.as_ptr()).unwrap_or(std::ptr::null());
+        let rc = unsafe {
+            airtier_cuda_mamba2_ssm_step(
+                A.as_ptr(),
+                D.as_ptr(),
+                C.as_ptr(),
+                dt.as_ptr(),
+                B.as_ptr(),
+                x_conv.as_ptr(),
+                h.as_mut_ptr(),
+                z_ptr,
+                out.as_mut_ptr(),
+                state_size as i32,
+                n_groups as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(BackendError::CudaUnavailable);
+        }
+        Ok(())
+    }
+
+    fn upload_layer(
+        &self,
+        layer: &str,
+        tensors: &[(String, &[u8], GgmlType)],
+    ) -> bool {
+        let mut cache = match self.cache.lock() {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let total_bytes: usize = tensors.iter().map(|(_, b, _)| b.len()).sum();
+        let budget = cache.budget_bytes;
+        if total_bytes == 0 || total_bytes > budget {
+            return false;
+        }
+        while cache.used_bytes + total_bytes > budget {
+            let mut lc = match self.layer_cache.lock() {
+                Ok(lc) => lc,
+                Err(_) => return false,
+            };
+            if let Some(key) = lc.keys().next().cloned() {
+                if let Some(map) = lc.remove(&key) {
+                    for (_, (ptr, len, _)) in map {
+                        unsafe { airtier_cuda_free(ptr as *mut std::ffi::c_void) };
+                        cache.used_bytes = cache.used_bytes.saturating_sub(len);
+                    }
+                    drop(lc);
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let mut resident_map: HashMap<String, (u64, usize, GgmlType)> = HashMap::new();
+        let mut uploaded = 0usize;
+        for (name, bytes, ty) in tensors {
+            let ptr = unsafe {
+                airtier_cuda_upload(bytes.as_ptr() as *const std::ffi::c_void, bytes.len())
+            };
+            if ptr.is_null() {
+                for (_, (p, _, _)) in &resident_map {
+                    unsafe { airtier_cuda_free(*p as *mut std::ffi::c_void) };
+                }
+                return false;
+            }
+            resident_map.insert(name.clone(), (ptr as u64, bytes.len(), *ty));
+            uploaded += bytes.len();
+        }
+        cache.used_bytes += uploaded;
+        let mut lc = match self.layer_cache.lock() {
+            Ok(lc) => lc,
+            Err(_) => return false,
+        };
+        lc.insert(layer.to_string(), resident_map);
+        true
+    }
+
+    fn layer_resident(&self, layer: &str) -> bool {
+        self.layer_cache.lock().map(|lc| lc.contains_key(layer)).unwrap_or(false)
+    }
+
+    fn evict_layer(&self, layer: &str) {
+        if let Ok(mut lc) = self.layer_cache.lock() {
+            if let Some(map) = lc.remove(layer) {
+                if let Ok(mut cache) = self.cache.lock() {
+                    for (_, (ptr, len, _)) in map {
+                        unsafe { airtier_cuda_free(ptr as *mut std::ffi::c_void) };
+                        cache.used_bytes = cache.used_bytes.saturating_sub(len);
+                    }
+                }
+            }
+        }
+    }
+
+    fn fused_layer_forward_dev(
+        &self,
+        layer: usize,
+        pos: usize,
+        seq_len: usize,
+        x_in_out: &mut [f32],
+        attn_out: &[f32],
+        dim: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        ffn_dim: usize,
+        head_dim: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        theta_base: f32,
+        rms_norm_eps: f32,
+        post_norm_eps: f32,
+    ) -> Option<Result<(), BackendError>> {
+        // Fused forward is only implemented via the inherent method on CudaBackend.
+        // The trait method returns None to fall back to the regular path.
+        None
+    }
+}
+
+impl CudaBackend {
+    /// Layer-resident weight cache methods (used by fused layer forward).
+
+    pub fn budget_bytes_for_log(&self) -> usize {
+        self.cache.lock().map(|c| c.budget_bytes).unwrap_or(0)
+    }
+
+    pub fn free_vram_bytes() -> usize {
+        unsafe { airtier_cuda_free_bytes() }
+    }
+
+    pub fn get_resident_tensor(
+        &self,
+        layer: &str,
+        tensor_name: &str,
+    ) -> Option<(u64, usize, GgmlType)> {
+        let lc = self.layer_cache.lock().ok()?;
+        let map = lc.get(layer)?;
+        map.get(tensor_name).copied()
+    }
+
+    pub fn resident_layers(&self) -> Vec<String> {
+        self.layer_cache.lock().map(|lc| lc.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Fused device-resident layer forward. All activations stay on device except H2D of `x`
+    /// and `attn_out` and D2H of the result. Returns `Some(Ok(()))` on success.
+    pub fn fused_layer_forward_dev(
+        &self,
+        layer: usize,
+        pos: usize,
+        seq_len: usize,
+        x_in_out: &mut [f32],
+        attn_out: &[f32],
+        dim: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        ffn_dim: usize,
+        head_dim: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        theta_base: f32,
+        rms_norm_eps: f32,
+        post_norm_eps: f32,
+    ) -> Option<Result<(), BackendError>> {
+        let layer_name = format!("blk.{layer}");
+        let resident = self.layer_cache.lock().ok()?;
+        let resident_map = match resident.get(&layer_name) {
+            Some(m) => m.clone(),
+            None => return None,
+        };
+        let get_ptr = |name: &str| -> Option<*const c_void> {
+            resident_map.get(name).map(|(p, _, _)| *p as *const c_void)
+        };
+        let get_f32_ptr = |name: &str| -> *const f32 {
+            resident_map
+                .get(name)
+                .map(|(p, _, _)| *p as *const f32)
+                .unwrap_or(std::ptr::null())
+        };
+        let ty_of = |name: &str| -> i32 {
+            resident_map
+                .get(name)
+                .and_then(|(_, _, ty)| ggml_to_cuda_ty(*ty))
+                .unwrap_or(-1)
+        };
+        let has_qk_norm = resident_map.contains_key(&format!("{layer_name}.attn_q_norm.weight"))
+            && resident_map.contains_key(&format!("{layer_name}.attn_k_norm.weight"));
+        let has_post_attn_norm =
+            resident_map.contains_key(&format!("{layer_name}.post_attention_norm.weight"));
+        let has_post_ffn_norm =
+            resident_map.contains_key(&format!("{layer_name}.post_ffw_norm.weight"));
+
+        let bytes = dim * 4;
+
+        let mut cache = self.cache.lock().ok()?;
+        let ensure = |buf: &mut Option<(DevPtr, usize)>, cap: usize| -> Option<*mut f32> {
+            let ok = buf.as_ref().is_some_and(|(_, c)| *c >= cap);
+            if !ok {
+                if let Some((old, _)) = buf.take() {
+                    unsafe { airtier_cuda_free(old.0) };
+                }
+                let ptr = unsafe { airtier_cuda_alloc(cap) };
+                if ptr.is_null() {
+                    return None;
+                }
+                *buf = Some((DevPtr(ptr), cap));
+            }
+            Some(buf.as_ref()?.0.0 as *mut f32)
+        };
+        let _d_x = ensure(&mut cache.d_x, bytes)?;
+        let d_x_norm = ensure(&mut cache.d_x_norm, bytes)?;
+        let d_q = ensure(&mut cache.d_q, q_dim * 4)?;
+        let d_k = ensure(&mut cache.d_k, kv_dim * 4)?;
+        let d_v = ensure(&mut cache.d_v, kv_dim * 4)?;
+        let _d_attn_out_buf = ensure(&mut cache.d_attn_out, q_dim * 4)?;
+        let d_proj_out = ensure(&mut cache.d_proj_out, bytes)?;
+        let d_gate = ensure(&mut cache.d_gate, ffn_dim * 4)?;
+        let d_up = ensure(&mut cache.d_up, ffn_dim * 4)?;
+        let d_act = ensure(&mut cache.d_act, ffn_dim * 4)?;
+        drop(cache);
+
+        let cx = unsafe { airtier_cuda_upload_host(x_in_out.as_ptr() as *const c_void, bytes) };
+        if cx.is_null() {
+            return Some(Err(BackendError::CudaUnavailable));
+        }
+        let d_x_use = cx as *mut f32;
+
+        let cattn = unsafe { airtier_cuda_upload_host(attn_out.as_ptr() as *const c_void, q_dim * 4) };
+        if cattn.is_null() {
+            unsafe { airtier_cuda_free(cx) };
+            return Some(Err(BackendError::CudaUnavailable));
+        }
+        let d_attn_out_use = cattn as *mut f32;
+
+        let d_attn_q = get_ptr(&format!("{layer_name}.attn_q.weight")).unwrap_or(std::ptr::null());
+        let d_attn_k = get_ptr(&format!("{layer_name}.attn_k.weight")).unwrap_or(std::ptr::null());
+        let d_attn_v = get_ptr(&format!("{layer_name}.attn_v.weight")).unwrap_or(std::ptr::null());
+        let d_attn_out_w = get_ptr(&format!("{layer_name}.attn_output.weight")).unwrap_or(std::ptr::null());
+        let d_ffn_gate = get_ptr(&format!("{layer_name}.ffn_gate.weight")).unwrap_or(std::ptr::null());
+        let d_ffn_up = get_ptr(&format!("{layer_name}.ffn_up.weight")).unwrap_or(std::ptr::null());
+        let d_ffn_down = get_ptr(&format!("{layer_name}.ffn_down.weight")).unwrap_or(std::ptr::null());
+
+        let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
+        let rc = unsafe {
+            airtier_cuda_layer_forward_dev(
+                d_attn_q, d_attn_k, d_attn_v, d_attn_out_w,
+                d_ffn_gate, d_ffn_up, d_ffn_down,
+                ty_of(&format!("{layer_name}.attn_q.weight")),
+                ty_of(&format!("{layer_name}.attn_k.weight")),
+                ty_of(&format!("{layer_name}.attn_v.weight")),
+                ty_of(&format!("{layer_name}.attn_output.weight")),
+                ty_of(&format!("{layer_name}.ffn_gate.weight")),
+                ty_of(&format!("{layer_name}.ffn_up.weight")),
+                ty_of(&format!("{layer_name}.ffn_down.weight")),
+                get_f32_ptr(&format!("{layer_name}.attn_norm.weight")),
+                get_f32_ptr(&format!("{layer_name}.ffn_norm.weight")),
+                get_f32_ptr(&format!("{layer_name}.attn_q_norm.weight")),
+                get_f32_ptr(&format!("{layer_name}.attn_k_norm.weight")),
+                get_f32_ptr(&format!("{layer_name}.post_attention_norm.weight")),
+                get_f32_ptr(&format!("{layer_name}.post_ffw_norm.weight")),
+                has_qk_norm as i32,
+                has_post_attn_norm as i32,
+                has_post_ffn_norm as i32,
+                d_x_use, d_x_norm, d_q, d_k, d_v,
+                d_attn_out_use, d_proj_out, d_gate, d_up, d_act,
+                dim as i32, q_dim as i32, kv_dim as i32, ffn_dim as i32,
+                head_dim as i32, n_heads as i32, n_kv_heads as i32,
+                pos as i32, theta_base, rms_norm_eps, post_norm_eps,
+                layer as i32, seq_len as i32,
+            )
+        };
+        unsafe { airtier_cuda_download_host(d_x_use as *const c_void, x_in_out.as_mut_ptr() as *mut c_void, bytes) };
+        unsafe { airtier_cuda_free(cx) };
+        unsafe { airtier_cuda_free(cattn) };
+        if rc != 0 {
+            return Some(Err(BackendError::CudaUnavailable));
+        }
+        Some(Ok(()))
     }
 }

@@ -56,20 +56,32 @@ impl SafetensorsFile {
             if name == "__metadata__" {
                 continue;
             }
+            // dtype is required: silently defaulting a missing dtype to F16 would misread every
+            // byte of the tensor.
             let dtype = val
                 .get("dtype")
                 .and_then(|v| v.as_str())
-                .unwrap_or("F16")
-                .to_string();
-            let shape: Vec<usize> = val
+                .ok_or_else(|| SafetensorsError::InvalidHeader(format!("missing dtype for {name}")))?;
+            let elem_size = dtype_elem_size(dtype).ok_or_else(|| {
+                SafetensorsError::InvalidHeader(format!("unknown dtype '{dtype}' for {name}"))
+            })?;
+            // shape must be present and every entry must be a non-negative integer; the old
+            // `filter_map` silently dropped malformed entries, corrupting the shape.
+            let shape_arr = val
                 .get("shape")
                 .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_u64().map(|n| n as usize))
-                        .collect()
-                })
-                .unwrap_or_default();
+                .ok_or_else(|| SafetensorsError::InvalidHeader(format!("missing shape for {name}")))?;
+            let mut shape: Vec<usize> = Vec::with_capacity(shape_arr.len());
+            let mut num_elems: usize = 1;
+            for x in shape_arr {
+                let n = x.as_u64().ok_or_else(|| {
+                    SafetensorsError::InvalidHeader(format!("non-integer shape entry for {name}"))
+                })? as usize;
+                num_elems = num_elems.checked_mul(n).ok_or_else(|| {
+                    SafetensorsError::InvalidHeader(format!("shape overflow for {name}"))
+                })?;
+                shape.push(n);
+            }
             let offsets = val
                 .get("data_offsets")
                 .and_then(|v| v.as_array())
@@ -77,22 +89,45 @@ impl SafetensorsFile {
             if offsets.len() != 2 {
                 return Err(SafetensorsError::InvalidHeader(format!("invalid offsets for {name}")));
             }
-            let start = offsets[0].as_u64().unwrap_or(0) as usize;
-            let end = offsets[1].as_u64().unwrap_or(0) as usize;
-            if data_offset + end > mmap.len() || start > end {
+            let start = offsets[0]
+                .as_u64()
+                .ok_or_else(|| SafetensorsError::InvalidHeader(format!("non-integer offset for {name}")))?
+                as usize;
+            let end = offsets[1]
+                .as_u64()
+                .ok_or_else(|| SafetensorsError::InvalidHeader(format!("non-integer offset for {name}")))?
+                as usize;
+            if start > end {
+                return Err(SafetensorsError::OutOfBounds(name));
+            }
+            // The declared byte span must exactly match shape * dtype size; a mismatch means the
+            // header is corrupt or hostile (and would make tensor_bytes read the wrong region).
+            let len = end - start;
+            let expected = num_elems.checked_mul(elem_size).ok_or_else(|| {
+                SafetensorsError::InvalidHeader(format!("tensor size overflow for {name}"))
+            })?;
+            if len != expected {
+                return Err(SafetensorsError::InvalidHeader(format!(
+                    "tensor '{name}' declares {expected} bytes (shape {shape:?} x {dtype}) but its offsets span {len}"
+                )));
+            }
+            if data_offset.checked_add(end).map_or(true, |e| e > mmap.len()) {
                 return Err(SafetensorsError::OutOfBounds(name));
             }
             tensors.insert(
                 name.clone(),
                 SafetensorInfo {
                     name,
-                    dtype,
+                    dtype: dtype.to_string(),
                     shape,
                     start,
                     end,
                 },
             );
         }
+
+        // Two tensors sharing bytes signals corruption; reject rather than serve inconsistent views.
+        check_no_overlaps(&tensors)?;
 
         Ok(Self {
             mmap,
@@ -119,33 +154,86 @@ impl SafetensorsFile {
 
         let mut written = Vec::new();
         for (group, infos) in groups {
-            let mut header_map = serde_json::Map::new();
-            let mut cursor = 0usize;
-            for info in &infos {
-                let len = info.end - info.start;
-                header_map.insert(
-                    info.name.clone(),
-                    serde_json::json!({
-                        "dtype": info.dtype,
-                        "shape": info.shape,
-                        "data_offsets": [cursor, cursor + len],
-                    }),
-                );
-                cursor += len;
-            }
-            let header_bytes = serde_json::to_vec(&Value::Object(header_map))?;
             let path = out_dir.join(format!("{group}.safetensors"));
-            let mut f = File::create(&path)?;
-            f.write_all(&(header_bytes.len() as u64).to_le_bytes())?;
-            f.write_all(&header_bytes)?;
-            for info in &infos {
-                let slice = &self.mmap[self.data_offset + info.start..self.data_offset + info.end];
-                f.write_all(slice)?;
+            // Write to a temp file, fsync, then atomically rename. A crash or disk failure
+            // mid-write must never leave a truncated shard at the final path, which a later run
+            // would mistake for a completed split.
+            let tmp_path = out_dir.join(format!("{group}.safetensors.tmp"));
+            if let Err(e) = write_shard(&self.mmap, self.data_offset, &infos, &tmp_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
             }
+            fs::rename(&tmp_path, &path)?;
             written.push(path);
         }
         Ok(written)
     }
+}
+
+/// Write one layer shard (header + tensor bytes) to `tmp_path` and fsync it. The caller performs
+/// the atomic rename into place.
+fn write_shard(
+    mmap: &Mmap,
+    data_offset: usize,
+    infos: &[&SafetensorInfo],
+    tmp_path: &Path,
+) -> Result<(), SafetensorsError> {
+    let mut header_map = serde_json::Map::new();
+    let mut cursor = 0usize;
+    for info in infos {
+        let len = info.end - info.start;
+        header_map.insert(
+            info.name.clone(),
+            serde_json::json!({
+                "dtype": info.dtype,
+                "shape": info.shape,
+                "data_offsets": [cursor, cursor + len],
+            }),
+        );
+        cursor += len;
+    }
+    let header_bytes = serde_json::to_vec(&Value::Object(header_map))?;
+    let mut f = File::create(tmp_path)?;
+    f.write_all(&(header_bytes.len() as u64).to_le_bytes())?;
+    f.write_all(&header_bytes)?;
+    for info in infos {
+        let slice = &mmap[data_offset + info.start..data_offset + info.end];
+        f.write_all(slice)?;
+    }
+    f.flush()?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Byte width of each safetensors dtype, or `None` for an unknown/unsupported dtype string.
+fn dtype_elem_size(dtype: &str) -> Option<usize> {
+    Some(match dtype {
+        "F64" | "I64" | "U64" => 8,
+        "F32" | "I32" | "U32" => 4,
+        "F16" | "BF16" | "I16" | "U16" => 2,
+        "I8" | "U8" | "BOOL" | "F8_E4M3" | "F8_E5M2" => 1,
+        _ => return None,
+    })
+}
+
+/// Reject files whose tensor byte regions overlap (a corruption / hostile-input signal).
+fn check_no_overlaps(tensors: &BTreeMap<String, SafetensorInfo>) -> Result<(), SafetensorsError> {
+    let mut ranges: Vec<(usize, usize, &str)> = tensors
+        .values()
+        .map(|t| (t.start, t.end, t.name.as_str()))
+        .collect();
+    ranges.sort_by_key(|&(start, _, _)| start);
+    for window in ranges.windows(2) {
+        let (prev_start, prev_end, prev_name) = window[0];
+        let (cur_start, _, cur_name) = window[1];
+        // Zero-length tensors are ignored: only a strictly-interior overlap is a conflict.
+        if prev_end > prev_start && cur_start < prev_end {
+            return Err(SafetensorsError::InvalidHeader(format!(
+                "overlapping tensor regions: '{prev_name}' [{prev_start}..{prev_end}) and '{cur_name}' starts at {cur_start}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn classify_layer_group(name: &str) -> String {
@@ -206,5 +294,79 @@ mod tests {
 
         let _ = fs::remove_file(&src_path);
         let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    // --- malformed-input strictness (regressions for silent misreads & corruption) ---
+
+    fn build_safetensors(header: Value, data: &[u8]) -> Vec<u8> {
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&header_bytes);
+        buf.extend_from_slice(data);
+        buf
+    }
+
+    // `SafetensorsFile` is not `Debug` (it owns an `Mmap`), so `unwrap_err` is unavailable.
+    fn open_safetensors_err(name: &str, buf: &[u8]) -> SafetensorsError {
+        let path = std::env::temp_dir().join(format!("airtier_test_st_{name}.safetensors"));
+        let mut f = File::create(&path).unwrap();
+        f.write_all(buf).unwrap();
+        let res = match SafetensorsFile::open(&path) {
+            Ok(_) => {
+                let _ = fs::remove_file(&path);
+                panic!("expected SafetensorsFile::open to fail for {name}");
+            }
+            Err(e) => e,
+        };
+        let _ = fs::remove_file(&path);
+        res
+    }
+
+    #[test]
+    fn unknown_dtype_is_rejected() {
+        let header = serde_json::json!({
+            "w": {"dtype": "QUANTUM", "shape": [2], "data_offsets": [0, 8]}
+        });
+        let err = open_safetensors_err("baddtype", &build_safetensors(header, &vec![0u8; 8]));
+        assert!(matches!(err, SafetensorsError::InvalidHeader(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn missing_dtype_is_rejected_not_defaulted() {
+        let header = serde_json::json!({
+            "w": {"shape": [2], "data_offsets": [0, 8]}
+        });
+        let err = open_safetensors_err("nodtype", &build_safetensors(header, &vec![0u8; 8]));
+        assert!(matches!(err, SafetensorsError::InvalidHeader(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn shape_offset_mismatch_is_rejected() {
+        // shape [2] x F32 = 8 bytes expected, but the offsets span only 4.
+        let header = serde_json::json!({
+            "w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}
+        });
+        let err = open_safetensors_err("mismatch", &build_safetensors(header, &vec![0u8; 8]));
+        assert!(matches!(err, SafetensorsError::InvalidHeader(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn non_integer_shape_entry_is_rejected() {
+        let header = serde_json::json!({
+            "w": {"dtype": "F32", "shape": [2, -1], "data_offsets": [0, 8]}
+        });
+        let err = open_safetensors_err("badshape", &build_safetensors(header, &vec![0u8; 8]));
+        assert!(matches!(err, SafetensorsError::InvalidHeader(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn overlapping_tensors_are_rejected() {
+        let header = serde_json::json!({
+            "a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+            "b": {"dtype": "F32", "shape": [2], "data_offsets": [4, 12]}
+        });
+        let err = open_safetensors_err("overlap", &build_safetensors(header, &vec![0u8; 12]));
+        assert!(matches!(err, SafetensorsError::InvalidHeader(_)), "got {err:?}");
     }
 }

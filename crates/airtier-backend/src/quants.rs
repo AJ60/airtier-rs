@@ -164,6 +164,72 @@ pub fn dot_q5_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
+/// Dequantize a `Q4_0` row (32 elements / 18 bytes per block) into `out`.
+pub fn dequant_q4_0_row(row_bytes: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len() % 32, 0);
+    for (bi, ob) in out.chunks_exact_mut(32).enumerate() {
+        let b = &row_bytes[bi * 18..(bi + 1) * 18];
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let qs = &b[2..18];
+        for j in 0..16 {
+            ob[j] = d * (((qs[j] & 0x0F) as i8) - 8) as f32;
+            ob[j + 16] = d * (((qs[j] >> 4) as i8) - 8) as f32;
+        }
+    }
+}
+
+/// Dequantize a `Q4_1` row (32 elements / 20 bytes per block) into `out`.
+pub fn dequant_q4_1_row(row_bytes: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len() % 32, 0);
+    for (bi, ob) in out.chunks_exact_mut(32).enumerate() {
+        let b = &row_bytes[bi * 20..(bi + 1) * 20];
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let m = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let qs = &b[4..20];
+        for j in 0..16 {
+            ob[j] = (qs[j] & 0x0F) as f32 * d + m;
+            ob[j + 16] = (qs[j] >> 4) as f32 * d + m;
+        }
+    }
+}
+
+/// Dequantize an `IQ4_NL` row (32 elements / 18 bytes per block) into `out`.
+pub fn dequant_iq4_nl_row(row_bytes: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len() % 32, 0);
+    for (bi, ob) in out.chunks_exact_mut(32).enumerate() {
+        let b = &row_bytes[bi * 18..(bi + 1) * 18];
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let qs = &b[2..18];
+        for j in 0..16 {
+            ob[j] = d * KVALUES_IQ4NL[(qs[j] & 0x0F) as usize] as f32;
+            ob[j + 16] = d * KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32;
+        }
+    }
+}
+
+/// Dequantize an `IQ4_XS` row (256 elements / 136 bytes per block) into `out`.
+pub fn dequant_iq4_xs_row(row_bytes: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len() % 256, 0);
+    for (bi, ob) in out.chunks_exact_mut(256).enumerate() {
+        let b = &row_bytes[bi * 136..(bi + 1) * 136];
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let scales_h = u16::from_le_bytes([b[2], b[3]]);
+        let scales_l = &b[4..8];
+        let qs = &b[8..136];
+        for ib in 0..8 {
+            let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F)
+                | (((scales_h >> (2 * ib)) & 3) as u8) << 4;
+            let dl = d * ((ls as i32 - 32) as f32);
+            let q_sub = &qs[ib * 16..(ib + 1) * 16];
+            let o_sub = &mut ob[ib * 32..(ib + 1) * 32];
+            for j in 0..16 {
+                o_sub[j] = dl * KVALUES_IQ4NL[(q_sub[j] & 0x0F) as usize] as f32;
+                o_sub[j + 16] = dl * KVALUES_IQ4NL[(q_sub[j] >> 4) as usize] as f32;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

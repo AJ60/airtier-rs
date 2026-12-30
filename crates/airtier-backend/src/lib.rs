@@ -17,6 +17,57 @@ pub enum BackendError {
     ShapeMismatch { expected: usize, got: usize },
     #[error("CUDA device unavailable")]
     CudaUnavailable,
+    #[error("column count {cols} is not a multiple of the {block_elems}-element quantization block for this tensor type")]
+    InvalidBlockLayout { cols: usize, block_elems: usize },
+}
+
+/// Validate the declared matvec shape against the actual buffers and return the per-row byte
+/// stride for `weight_type`.
+///
+/// Catches up front the two failure modes that previously panicked or silently produced garbage:
+///  * `cols` not a multiple of the quantization block size — the truncating `cols / block_elems`
+///    division would drop the tail and misalign every subsequent row (and disagree with
+///    `GgmlType::byte_size`, which rounds up);
+///  * a `weight` buffer shorter than `rows * row_bytes` — slice indexing would panic / read OOB.
+fn validated_row_bytes(
+    weight_type: GgmlType,
+    rows: usize,
+    cols: usize,
+    weight: &[u8],
+    x: &[f32],
+    out: &[f32],
+) -> Result<usize, BackendError> {
+    if x.len() != cols {
+        return Err(BackendError::ShapeMismatch {
+            expected: cols,
+            got: x.len(),
+        });
+    }
+    if out.len() != rows {
+        return Err(BackendError::ShapeMismatch {
+            expected: rows,
+            got: out.len(),
+        });
+    }
+    let (block_elems, block_bytes) = weight_type.block_layout();
+    if block_elems > 1 && cols % block_elems as usize != 0 {
+        return Err(BackendError::InvalidBlockLayout {
+            cols,
+            block_elems: block_elems as usize,
+        });
+    }
+    let row_bytes = (cols as u64 / block_elems * block_bytes) as usize;
+    let required = rows.checked_mul(row_bytes).ok_or(BackendError::ShapeMismatch {
+        expected: usize::MAX,
+        got: weight.len(),
+    })?;
+    if weight.len() < required {
+        return Err(BackendError::ShapeMismatch {
+            expected: required,
+            got: weight.len(),
+        });
+    }
+    Ok(row_bytes)
 }
 
 /// Type-erased runtime backend selector so `airtier-server` can run on either CPU or CUDA.
@@ -74,6 +125,111 @@ impl ComputeBackend for DynamicBackend {
             Self::Cuda(b) => b.matvec(weight, weight_type, rows, cols, x, out),
         }
     }
+
+    fn try_matvec_resident(
+        &self,
+        layer: &str,
+        tensor_name: &str,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        match self {
+            Self::Cpu(b) => b.try_matvec_resident(layer, tensor_name, rows, cols, x, out),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.try_matvec_resident(layer, tensor_name, rows, cols, x, out),
+        }
+    }
+
+    fn upload_layer(&self, layer: &str, tensors: &[(String, &[u8], GgmlType)]) -> bool {
+        match self {
+            Self::Cpu(b) => b.upload_layer(layer, tensors),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.upload_layer(layer, tensors),
+        }
+    }
+
+    fn layer_resident(&self, layer: &str) -> bool {
+        match self {
+            Self::Cpu(b) => b.layer_resident(layer),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.layer_resident(layer),
+        }
+    }
+
+    fn evict_layer(&self, layer: &str) {
+        match self {
+            Self::Cpu(b) => b.evict_layer(layer),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.evict_layer(layer),
+        }
+    }
+
+    fn fused_layer_forward_dev(
+        &self,
+        layer: usize,
+        pos: usize,
+        seq_len: usize,
+        x_in_out: &mut [f32],
+        attn_out: &[f32],
+        dim: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        ffn_dim: usize,
+        head_dim: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        theta_base: f32,
+        rms_norm_eps: f32,
+        post_norm_eps: f32,
+    ) -> Option<Result<(), BackendError>> {
+        match self {
+            Self::Cpu(b) => {
+                b.fused_layer_forward_dev(layer, pos, seq_len, x_in_out, attn_out, dim, q_dim, kv_dim, ffn_dim, head_dim, n_heads, n_kv_heads, theta_base, rms_norm_eps, post_norm_eps)
+            }
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => {
+                b.fused_layer_forward_dev(layer, pos, seq_len, x_in_out, attn_out, dim, q_dim, kv_dim, ffn_dim, head_dim, n_heads, n_kv_heads, theta_base, rms_norm_eps, post_norm_eps)
+            }
+        }
+    }
+
+    fn mamba2_conv1d_step(
+        &self,
+        weight: &[f32],
+        x: &[f32],
+        conv_state: &mut [f32],
+        x_conv: &mut [f32],
+        conv_kernel: usize,
+    ) -> Result<(), BackendError> {
+        match self {
+            Self::Cpu(b) => b.mamba2_conv1d_step(weight, x, conv_state, x_conv, conv_kernel),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.mamba2_conv1d_step(weight, x, conv_state, x_conv, conv_kernel),
+        }
+    }
+
+    fn mamba2_ssm_step(
+        &self,
+        A: &[f32],
+        D: &[f32],
+        C: &[f32],
+        dt: &[f32],
+        B: &[f32],
+        x_conv: &[f32],
+        h: &mut [f32],
+        z: Option<&[f32]>,
+        out: &mut [f32],
+        state_size: usize,
+        n_groups: usize,
+    ) -> Result<(), BackendError> {
+        match self {
+            Self::Cpu(b) => b.mamba2_ssm_step(A, D, C, dt, B, x_conv, h, z, out, state_size, n_groups),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.mamba2_ssm_step(A, D, C, dt, B, x_conv, h, z, out, state_size, n_groups),
+        }
+    }
 }
 
 /// Hardware compute abstraction implemented by CPU (AVX2/rayon) and future CUDA (`sm_86+`).
@@ -91,6 +247,94 @@ pub trait ComputeBackend: Send + Sync {
         x: &[f32],
         out: &mut [f32],
     ) -> Result<(), BackendError>;
+
+    /// Try a resident-tensor matvec (layer-sharded VRAM cache). Returns `Some(Ok(()))` if the
+    /// tensor is resident and the matvec ran on device; `Some(Err(...))` on a device error;
+    /// `None` if the tensor is not resident (caller falls back to the host-bytes path).
+    fn try_matvec_resident(
+        &self,
+        _layer: &str,
+        _tensor_name: &str,
+        _rows: usize,
+        _cols: usize,
+        _x: &[f32],
+        _out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
+    /// Upload a full layer's weight slices to VRAM (CUDA only). Returns true on success.
+    fn upload_layer(&self, _layer: &str, _tensors: &[(String, &[u8], GgmlType)]) -> bool {
+        false
+    }
+
+    /// True if the named layer is fully resident on device.
+    fn layer_resident(&self, _layer: &str) -> bool {
+        false
+    }
+
+    /// Evict a layer from device VRAM.
+    fn evict_layer(&self, _layer: &str) {}
+
+    /// Fused device-resident layer forward: runs one full transformer layer on device using
+    /// resident weights, with `attn_out` supplied by the caller (CPU-computed attention output).
+    /// `x_in_out` is updated in place. Returns `Some(Ok(()))` on success, `Some(Err(...))` on
+    /// device error, `None` if the fused path is unavailable (e.g. layer not resident).
+    fn fused_layer_forward_dev(
+        &self,
+        _layer: usize,
+        _pos: usize,
+        _seq_len: usize,
+        _x_in_out: &mut [f32],
+        _attn_out: &[f32],
+        _dim: usize,
+        _q_dim: usize,
+        _kv_dim: usize,
+        _ffn_dim: usize,
+        _head_dim: usize,
+        _n_heads: usize,
+        _n_kv_heads: usize,
+        _theta_base: f32,
+        _rms_norm_eps: f32,
+        _post_norm_eps: f32,
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
+    /// Mamba2 Conv1D step (inference): depthwise 1D convolution with state carry.
+    /// `x` is [d_ssm] current input, `conv_state` is [conv_kernel-1, d_ssm] carry state,
+    /// `x_conv` is [d_ssm] output.
+    fn mamba2_conv1d_step(
+        &self,
+        _weight: &[f32],
+        _x: &[f32],
+        _conv_state: &mut [f32],
+        _x_conv: &mut [f32],
+        _conv_kernel: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::CudaUnavailable)
+    }
+
+    /// Mamba2 SSM selective scan step (inference): h = exp(dt*A)*h + dt*B*x_conv,
+    /// y = C*h + D*x_conv, out = y*z (gated).
+    /// All tensors are [n_groups * state_size] except A, D, C which are [state_size].
+    #[allow(non_snake_case)]
+    fn mamba2_ssm_step(
+        &self,
+        _a: &[f32],
+        _d: &[f32],
+        _c: &[f32],
+        _dt: &[f32],
+        _b: &[f32],
+        _x_conv: &[f32],
+        _h: &mut [f32],
+        _z: Option<&[f32]>,
+        _out: &mut [f32],
+        _state_size: usize,
+        _n_groups: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::CudaUnavailable)
+    }
 }
 
 /// Multi-threaded CPU reference backend using `rayon`.
@@ -193,6 +437,100 @@ pub fn dot_q6_k_f32(row_bytes: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
+/// Dequantize a `Q5_K` super-block row (256 elements / 176 bytes per block) into `out`.
+pub fn dequant_q5_k_row(row_bytes: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len() % 256, 0);
+    for (block_idx, ob) in out.chunks_exact_mut(256).enumerate() {
+        let b = &row_bytes[block_idx * 176..(block_idx + 1) * 176];
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let scales = &b[4..16];
+        let qh = &b[16..48];
+        let qs = &b[48..176];
+        let mut is = 0usize;
+        let mut q_off = 0usize;
+        let mut u1: u8 = 1;
+        let mut u2: u8 = 2;
+        for j in (0..256).step_by(64) {
+            let (sc0, m0) = get_scale_min_k4(is, scales);
+            let (sc1, m1) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * sc0 as f32;
+            let min1 = dmin * m0 as f32;
+            let d2 = d * sc1 as f32;
+            let min2 = dmin * m1 as f32;
+            for l in 0..32 {
+                let q = ((qs[q_off + l] & 0x0F) + if qh[l] & u1 != 0 { 16 } else { 0 }) as f32;
+                ob[j + l] = d1 * q - min1;
+            }
+            for l in 0..32 {
+                let q = ((qs[q_off + l] >> 4) + if qh[l] & u2 != 0 { 16 } else { 0 }) as f32;
+                ob[j + 32 + l] = d2 * q - min2;
+            }
+            q_off += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
+/// Dequantize `bytes` (one or more contiguous blocks of `ty`) into f32 `out`.
+///
+/// `out.len()` must be a whole number of blocks for `ty`, and `bytes` must hold at least
+/// one full block per `block_elems` outputs. Unsupported/undecodable types return
+/// [`BackendError::UnsupportedType`].
+pub fn dequantize_row(ty: GgmlType, bytes: &[u8], out: &mut [f32]) -> Result<(), BackendError> {
+    let (block_elems, block_bytes) = ty.block_layout();
+    let block_elems = block_elems as usize;
+    let block_bytes = block_bytes as usize;
+    if block_elems == 0 || out.len() % block_elems != 0 {
+        return Err(BackendError::InvalidBlockLayout {
+            cols: out.len(),
+            block_elems,
+        });
+    }
+    let blocks = out.len() / block_elems;
+    let need = blocks
+        .checked_mul(block_bytes)
+        .ok_or(BackendError::ShapeMismatch {
+            expected: usize::MAX,
+            got: bytes.len(),
+        })?;
+    if bytes.len() < need {
+        return Err(BackendError::ShapeMismatch {
+            expected: need,
+            got: bytes.len(),
+        });
+    }
+    match ty {
+        GgmlType::F32 => {
+            for (o, c) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+                *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        GgmlType::F16 => {
+            for (o, c) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+                *o = f16::from_le_bytes([c[0], c[1]]).to_f32();
+            }
+        }
+        GgmlType::BF16 => {
+            for (o, c) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+                *o = half::bf16::from_le_bytes([c[0], c[1]]).to_f32();
+            }
+        }
+        GgmlType::Q8_0 => dequant_q8_0_row(bytes, out),
+        GgmlType::Q4_0 => quants::dequant_q4_0_row(bytes, out),
+        GgmlType::Q4_1 => quants::dequant_q4_1_row(bytes, out),
+        GgmlType::Q4K => dequant_q4_k_row(bytes, out),
+        GgmlType::Q5K => dequant_q5_k_row(bytes, out),
+        GgmlType::Q6K => dequant_q6_k_row(bytes, out),
+        GgmlType::IQ4NL => quants::dequant_iq4_nl_row(bytes, out),
+        GgmlType::IQ4XS => quants::dequant_iq4_xs_row(bytes, out),
+        other => return Err(BackendError::UnsupportedType(other)),
+    }
+    Ok(())
+}
+
 /// Dequantize a single `Q8_0` block (32 elements, 2-byte f16 scale + 32 i8 quants = 34 bytes).
 pub fn dequant_q8_0_row(bytes: &[u8], out: &mut [f32]) {
     debug_assert_eq!(out.len() % 32, 0);
@@ -271,6 +609,118 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
+/// One `Q8_K` activation block (256 elements): `d` scale, signed quants, and per-16-element
+/// sums used by the `Q4_K` min-correction term. Mirrors `block_q8_K` in ggml.
+#[derive(Clone)]
+pub struct Q8KBlock {
+    pub d: f32,
+    pub qs: [i8; 256],
+    pub bsums: [i16; 16],
+}
+
+/// Round to nearest integer exactly like ggml's `nearest_int` (round-to-nearest-even via the
+/// 1.5·2^23 magic constant).
+#[inline]
+pub fn nearest_int(fval: f32) -> i32 {
+    let val = fval + 12_582_912.0f32;
+    let bits = val.to_bits() as i32;
+    (bits & 0x007f_ffff) - 0x0040_0000
+}
+
+/// Quantize an f32 activation vector to `Q8_K` blocks (`x.len()` must be a multiple of 256).
+///
+/// This reproduces `quantize_row_q8_K_ref` in ggml so that `Q4_K` matvecs can use the same
+/// integer-dot path as llama.cpp (both for speed and numerical parity).
+pub fn quantize_row_q8_k(x: &[f32], out: &mut Vec<Q8KBlock>) {
+    assert_eq!(x.len() % 256, 0, "Q8_K quantization requires 256-element blocks");
+    out.clear();
+    out.reserve(x.len() / 256);
+    for xb in x.chunks_exact(256) {
+        let mut max = 0.0f32;
+        let mut amax = 0.0f32;
+        for &v in xb {
+            let ax = v.abs();
+            if ax > amax {
+                amax = ax;
+                max = v;
+            }
+        }
+        if amax == 0.0 {
+            out.push(Q8KBlock {
+                d: 0.0,
+                qs: [0; 256],
+                bsums: [0; 16],
+            });
+            continue;
+        }
+        let iscale = -127.0f32 / max;
+        let mut qs = [0i8; 256];
+        for (dst, &v) in qs.iter_mut().zip(xb) {
+            let q = nearest_int(iscale * v).min(127);
+            *dst = q as i8;
+        }
+        let mut bsums = [0i16; 16];
+        for (j, sum) in bsums.iter_mut().enumerate() {
+            let mut s = 0i32;
+            for &q in &qs[j * 16..(j + 1) * 16] {
+                s += q as i32;
+            }
+            *sum = s as i16;
+        }
+        out.push(Q8KBlock {
+            d: 1.0 / iscale,
+            qs,
+            bsums,
+        });
+    }
+}
+
+/// Dot product of a `Q4_K` row against `Q8_K`-quantized activations (scalar reference matching
+/// ggml's `ggml_vec_dot_q4_K_q8_K_generic`).
+pub fn dot_q4_k_q8_k(row_bytes: &[u8], y: &[Q8KBlock]) -> f32 {
+    let mut sumf = 0.0f32;
+    for (bi, yb) in y.iter().enumerate() {
+        let b = &row_bytes[bi * 144..(bi + 1) * 144];
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let scales = &b[4..16];
+        let qs = &b[16..144];
+
+        let mut sum_sc = 0i32;
+        let mut sum_min = 0i32;
+        for g in 0..8 {
+            let (sc, m) = get_scale_min_k4(g, scales);
+            let q_off = (g / 2) * 32;
+            let q8 = &yb.qs[g * 32..(g + 1) * 32];
+            let mut dot = 0i32;
+            if g % 2 == 0 {
+                for l in 0..32 {
+                    dot += (qs[q_off + l] & 0x0F) as i32 * q8[l] as i32;
+                }
+            } else {
+                for l in 0..32 {
+                    dot += (qs[q_off + l] >> 4) as i32 * q8[l] as i32;
+                }
+            }
+            sum_sc += sc as i32 * dot;
+            let bsum = yb.bsums[2 * g] as i32 + yb.bsums[2 * g + 1] as i32;
+            sum_min += m as i32 * bsum;
+        }
+        let yd = yb.d;
+        sumf += yd * (d * sum_sc as f32 - dmin * sum_min as f32);
+    }
+    sumf
+}
+
+/// Whether to quantize `Q4_K` activations to `Q8_K` in the CPU matvec (llama.cpp-compatible path).
+/// Controlled by `AIRTIER_ACT_Q8K` (`0`/`off` disables; any other value enables).
+pub fn act_q8k_enabled() -> bool {
+    match std::env::var("AIRTIER_ACT_Q8K") {
+        Ok(v) => !matches!(v.as_str(), "0" | "off" | "false" | ""),
+        Err(_) => false,
+    }
+}
+
 impl ComputeBackend for CpuBackend {
     fn rmsnorm(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<(), BackendError> {
         if x.len() != weight.len() || x.len() != out.len() {
@@ -342,21 +792,7 @@ impl ComputeBackend for CpuBackend {
         x: &[f32],
         out: &mut [f32],
     ) -> Result<(), BackendError> {
-        if x.len() != cols {
-            return Err(BackendError::ShapeMismatch {
-                expected: cols,
-                got: x.len(),
-            });
-        }
-        if out.len() != rows {
-            return Err(BackendError::ShapeMismatch {
-                expected: rows,
-                got: out.len(),
-            });
-        }
-
-        let (block_elems, block_bytes) = weight_type.block_layout();
-        let row_bytes = ((cols as u64) / block_elems * block_bytes) as usize;
+        let row_bytes = validated_row_bytes(weight_type, rows, cols, weight, x, out)?;
 
         let use_avx2 = simd::has_avx2_fma();
         match weight_type {
@@ -364,7 +800,11 @@ impl ComputeBackend for CpuBackend {
                 out.par_iter_mut().enumerate().for_each(|(r, dst)| {
                     let row = &weight[r * row_bytes..(r + 1) * row_bytes];
                     #[cfg(target_arch = "x86_64")]
-                    if use_avx2 {
+                    // Only build the `&[f32]` view when the row is genuinely 4-byte aligned:
+                    // `from_raw_parts` on an unaligned pointer is UB even though the AVX2 kernel
+                    // itself uses unaligned loads. GGUF tensors are alignment-padded so this is the
+                    // common case, but a caller handing us an offset slice must not trap.
+                    if use_avx2 && row.as_ptr() as usize % core::mem::align_of::<f32>() == 0 {
                         let wf = unsafe {
                             std::slice::from_raw_parts(row.as_ptr() as *const f32, cols)
                         };
@@ -402,15 +842,32 @@ impl ComputeBackend for CpuBackend {
                 });
             }
             GgmlType::Q4K => {
-                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
-                    let row = &weight[r * row_bytes..(r + 1) * row_bytes];
-                    #[cfg(target_arch = "x86_64")]
-                    if use_avx2 {
-                        *dst = unsafe { simd::dot_q4_k_f32_avx2(row, x) };
-                        return;
-                    }
-                    *dst = dot_q4_k_f32(row, x);
-                });
+                if act_q8k_enabled() && cols % 256 == 0 {
+                    // llama.cpp quantizes the activation row to Q8_K once and runs an integer dot
+                    // against each Q4_K row. This is cheaper than dequant+float dot and (since
+                    // llama.cpp does the same) keeps greedy tokens closer to llama.cpp.
+                    let mut xq = Vec::new();
+                    quantize_row_q8_k(x, &mut xq);
+                    out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                        let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                        #[cfg(target_arch = "x86_64")]
+                        if use_avx2 {
+                            *dst = unsafe { simd::dot_q4_k_q8_k_avx2(row, &xq) };
+                            return;
+                        }
+                        *dst = dot_q4_k_q8_k(row, &xq);
+                    });
+                } else {
+                    out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                        let row = &weight[r * row_bytes..(r + 1) * row_bytes];
+                        #[cfg(target_arch = "x86_64")]
+                        if use_avx2 {
+                            *dst = unsafe { simd::dot_q4_k_f32_avx2(row, x) };
+                            return;
+                        }
+                        *dst = dot_q4_k_f32(row, x);
+                    });
+                }
             }
             GgmlType::Q6K => {
                 out.par_iter_mut().enumerate().for_each(|(r, dst)| {
@@ -501,8 +958,7 @@ pub fn matvec_serial(
     x: &[f32],
     out: &mut [f32],
 ) -> Result<(), BackendError> {
-    let (block_elems, block_bytes) = weight_type.block_layout();
-    let row_bytes = ((cols as u64) / block_elems * block_bytes) as usize;
+    let row_bytes = validated_row_bytes(weight_type, rows, cols, weight, x, out)?;
     match weight_type {
         GgmlType::IQ2XXS => {
             for (r, dst) in out.iter_mut().enumerate().take(rows) {
@@ -576,5 +1032,190 @@ mod tests {
         assert!(out[0].abs() < 1e-6);
         let expected = (2.0f32 / (1.0 + (-2.0f32).exp())) * 3.0;
         assert!((out[1] - expected).abs() < 1e-5);
+    }
+
+    // --- matvec shape/layout validation (regressions for panics & silent garbage) ---
+
+    #[test]
+    fn matvec_truncated_weight_is_rejected_not_panics() {
+        let backend = CpuBackend::new();
+        // F32, 2 rows x 4 cols needs 2*4*4 = 32 bytes; hand it 20.
+        let weight = vec![0u8; 20];
+        let x = vec![1.0f32; 4];
+        let mut out = [0.0f32; 2];
+        let err = backend
+            .matvec(&weight, GgmlType::F32, 2, 4, &x, &mut out)
+            .unwrap_err();
+        assert!(matches!(err, BackendError::ShapeMismatch { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn matvec_cols_not_multiple_of_block_is_rejected() {
+        let backend = CpuBackend::new();
+        // Q8_0 quantization blocks are 32 elements; cols = 33 is malformed.
+        let weight = vec![0u8; 64];
+        let x = vec![1.0f32; 33];
+        let mut out = [0.0f32; 1];
+        let err = backend
+            .matvec(&weight, GgmlType::Q8_0, 1, 33, &x, &mut out)
+            .unwrap_err();
+        assert!(
+            matches!(err, BackendError::InvalidBlockLayout { cols: 33, block_elems: 32 }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn matvec_serial_validates_shape_too() {
+        let weight = vec![0u8; 20];
+        let x = vec![1.0f32; 4];
+        let mut out = [0.0f32; 2];
+        let err = matvec_serial(&weight, GgmlType::F32, 2, 4, &x, &mut out).unwrap_err();
+        assert!(matches!(err, BackendError::ShapeMismatch { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn matvec_f32_unaligned_weight_still_correct() {
+        let backend = CpuBackend::new();
+        let (rows, cols) = (2usize, 8usize);
+        // Deterministic weight values, then shift the buffer by one byte so every row pointer is
+        // unaligned for f32. The AVX2 `from_raw_parts` view must be skipped (scalar fallback)
+        // rather than invoking UB; the result must still be exactly right.
+        let vals: Vec<f32> = (0..rows * cols).map(|i| (i as f32) * 0.1).collect();
+        let mut buf = vec![0u8; 1 + rows * cols * 4];
+        for (i, v) in vals.iter().enumerate() {
+            buf[1 + i * 4..1 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let weight = &buf[1..];
+        let x = vec![1.0f32; cols];
+        let mut out = [0.0f32; 2];
+        backend
+            .matvec(weight, GgmlType::F32, rows, cols, &x, &mut out)
+            .unwrap();
+        for r in 0..rows {
+            let expected: f32 = vals[r * cols..(r + 1) * cols].iter().sum();
+            assert!(
+                (out[r] - expected).abs() < 1e-4,
+                "row {r}: got {} expected {expected}",
+                out[r]
+            );
+        }
+    }
+
+    #[test]
+    fn matvec_f32_aligned_weight_matches_dot_product() {
+        let backend = CpuBackend::new();
+        let (rows, cols) = (3usize, 16usize);
+        let vals: Vec<f32> = (0..rows * cols).map(|i| ((i % 7) as f32) - 3.0).collect();
+        let mut weight = Vec::with_capacity(rows * cols * 4);
+        for v in &vals {
+            weight.extend_from_slice(&v.to_le_bytes());
+        }
+        let x: Vec<f32> = (0..cols).map(|c| (c as f32) * 0.05).collect();
+        let mut out = vec![0.0f32; rows];
+        backend
+            .matvec(&weight, GgmlType::F32, rows, cols, &x, &mut out)
+            .unwrap();
+        for r in 0..rows {
+            let expected: f32 = vals[r * cols..(r + 1) * cols]
+                .iter()
+                .zip(x.iter())
+                .map(|(w, xv)| w * xv)
+                .sum();
+            assert!(
+                (out[r] - expected).abs() < 1e-3,
+                "row {r}: got {} expected {expected}",
+                out[r]
+            );
+        }
+    }
+
+    /// dequantize_row must reproduce the same values as the corresponding dot kernel:
+    /// `sum(dequant(block) * x) == dot(block, x)` for every supported block type.
+    fn assert_dequant_matches_dot(ty: GgmlType, blocks: usize, make_x: fn(usize) -> Vec<f32>) {
+        let (block_elems, block_bytes) = ty.block_layout();
+        let elems = blocks * block_elems as usize;
+        let mut bytes = Vec::with_capacity(blocks * block_bytes as usize);
+        for b in 0..blocks {
+            let mut blk = vec![0u8; block_bytes as usize];
+            // f16 scale 0.25 (0x3400) in bytes 0..2, then deterministic payload.
+            blk[0] = 0x00;
+            blk[1] = 0x34;
+            for (i, v) in blk.iter_mut().enumerate().skip(2) {
+                *v = ((i * 37 + b * 11 + 5) % 251) as u8;
+            }
+            // Overwrite the remaining f16 scale fields with a finite 0.25 so the test data
+            // never decodes to NaN/Inf.
+            match ty {
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q4_1 => {
+                    blk[2] = 0x00;
+                    blk[3] = 0x34;
+                }
+                GgmlType::Q6K => {
+                    blk[208] = 0x00;
+                    blk[209] = 0x34;
+                }
+                _ => {}
+            }
+            bytes.extend_from_slice(&blk);
+        }
+        let x = make_x(elems);
+        let mut deq = vec![0.0f32; elems];
+        dequantize_row(ty, &bytes, &mut deq).unwrap();
+        let got: f32 = deq.iter().zip(x.iter()).map(|(d, xv)| d * xv).sum();
+        // Compare against the CpuBackend matvec path (which dispatches to the dot kernel).
+        let backend = CpuBackend::new();
+        let mut out = vec![0.0f32; 1];
+        backend
+            .matvec(&bytes, ty, 1, elems, &x, &mut out)
+            .unwrap();
+        let denom = out[0].abs().max(got.abs()).max(1.0);
+        assert!(
+            (got - out[0]).abs() / denom < 2e-3,
+            "{ty:?}: dequant-dot {got} != matvec {}",
+            out[0]
+        );
+    }
+
+    #[test]
+    fn dequantize_row_matches_dot_kernels() {
+        let make_x = |n: usize| -> Vec<f32> {
+            (0..n).map(|i| ((i % 17) as f32 - 8.0) * 0.125).collect()
+        };
+        assert_dequant_matches_dot(GgmlType::Q8_0, 2, make_x);
+        assert_dequant_matches_dot(GgmlType::Q4K, 2, make_x);
+        assert_dequant_matches_dot(GgmlType::Q5K, 2, make_x);
+        assert_dequant_matches_dot(GgmlType::Q6K, 2, make_x);
+        assert_dequant_matches_dot(GgmlType::Q4_0, 2, make_x);
+        assert_dequant_matches_dot(GgmlType::Q4_1, 2, make_x);
+        assert_dequant_matches_dot(GgmlType::IQ4NL, 2, make_x);
+        assert_dequant_matches_dot(GgmlType::IQ4XS, 1, make_x);
+    }
+
+    #[test]
+    fn dequantize_row_q8_0_reads_scale_prefix() {
+        // Regression: Q8_0 stores the f16 scale FIRST (bytes 0..2), then 32 int8 quants.
+        let mut blk = vec![0u8; 34];
+        blk[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        for i in 0..32 {
+            blk[2 + i] = 2;
+        }
+        let mut out = vec![0.0f32; 32];
+        dequantize_row(GgmlType::Q8_0, &blk, &mut out).unwrap();
+        assert!(out.iter().all(|v| (*v - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn dequantize_row_rejects_unsupported_and_short_buffers() {
+        let mut out = vec![0.0f32; 256];
+        assert!(matches!(
+            dequantize_row(GgmlType::IQ2XXS, &vec![0u8; 66], &mut out),
+            Err(BackendError::UnsupportedType(GgmlType::IQ2XXS))
+        ));
+        let mut out = vec![0.0f32; 256];
+        assert!(matches!(
+            dequantize_row(GgmlType::Q4K, &vec![0u8; 100], &mut out),
+            Err(BackendError::ShapeMismatch { .. })
+        ));
     }
 }

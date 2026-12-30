@@ -14,6 +14,8 @@ pub enum KvError {
     LengthMismatch { expected: usize, got: usize },
     #[error("position {pos} out of range for sequence length {len}")]
     PositionOutOfRange { pos: usize, len: usize },
+    #[error("layer {layer} out of range for model with {n_layers} layers")]
+    InvalidLayer { layer: usize, n_layers: usize },
 }
 
 /// Storage precision for cached keys & values.
@@ -87,12 +89,27 @@ impl StoredVector {
 }
 
 /// One physical page holding up to `block_size` tokens of K and V across all layers.
+///
+/// Ownership model (fixes the previous `ref_count` conflation):
+/// * `lease_count` counts the sequences *currently referencing* this block. A freshly allocated
+///   block starts with one lease held by its allocating sequence; `match_prefix` adds a lease per
+///   matching sequence; `release_block` drops one.
+/// * `cached` marks the block as pinned by the prefix cache. A cached block is **kept allocated**
+///   (and remains in `prefix_table`) even when `lease_count` drops to 0, so a committed prefix
+///   survives the request that created it and can be reused by later turns. Previously the cache
+///   took no reference of its own, so the first `release_block` evicted every committed block and
+///   the prefix cache never actually hit across requests.
+/// * `evict_seq` is a monotonically increasing last-used stamp used to choose an LRU victim when
+///   the pool is full and a new block is needed. Only blocks with `cached && lease_count == 0`
+///   are eligible for eviction, so an in-use or freshly matched block is never recycled.
 struct KvBlock {
     /// Indexed by `[layer][slot]`
     keys: Vec<Vec<Option<StoredVector>>>,
     values: Vec<Vec<Option<StoredVector>>>,
     prefix_hash: Option<u64>,
-    ref_count: usize,
+    lease_count: usize,
+    cached: bool,
+    evict_seq: u64,
 }
 
 impl KvBlock {
@@ -101,7 +118,9 @@ impl KvBlock {
             keys: (0..n_layers).map(|_| vec![None; block_size]).collect(),
             values: (0..n_layers).map(|_| vec![None; block_size]).collect(),
             prefix_hash: None,
-            ref_count: 1,
+            lease_count: 1,
+            cached: false,
+            evict_seq: 0,
         }
     }
 
@@ -113,7 +132,9 @@ impl KvBlock {
             layer.fill(None);
         }
         self.prefix_hash = None;
-        self.ref_count = 1;
+        self.lease_count = 1;
+        self.cached = false;
+        self.evict_seq = 0;
     }
 }
 
@@ -131,6 +152,8 @@ pub struct PagedKvCache {
     free_list: Vec<usize>,
     /// Maps cumulative block prefix hash -> physical block id.
     prefix_table: HashMap<u64, usize>,
+    /// Monotonic counter backing `evict_seq` LRU stamps.
+    evict_counter: u64,
     pub prefix_hits: usize,
     pub prefix_misses: usize,
 }
@@ -154,6 +177,7 @@ impl PagedKvCache {
             pool: Vec::new(),
             free_list: Vec::new(),
             prefix_table: HashMap::new(),
+            evict_counter: 1,
             prefix_hits: 0,
             prefix_misses: 0,
         }
@@ -175,6 +199,13 @@ impl PagedKvCache {
         self.pool.len()
     }
 
+    /// Total outstanding sequence leases across the pool. Once every in-flight request has
+    /// released its block table this returns to zero; tests and `/health` use it to detect
+    /// lease leaks on error or abort paths.
+    pub fn active_leases(&self) -> usize {
+        self.pool.iter().map(|b| b.lease_count).sum()
+    }
+
     /// Approximate KV memory budget in bytes if all blocks are filled.
     pub fn max_bytes(&self) -> usize {
         let per_vec = self.precision.bytes_per_element(self.kv_dim);
@@ -183,30 +214,83 @@ impl PagedKvCache {
     }
 
     /// Compute prefix hashes for every complete block in `tokens` and return matched block IDs.
+    ///
+    /// Each matched block gains one lease for the caller, which **must** be balanced by a matching
+    /// `release_block` (the server releases the whole block table when the request ends). Matched
+    /// blocks are cache-pinned, so releasing them keeps the data alive for future turns.
     pub fn match_prefix(&mut self, tokens: &[u32]) -> (Vec<usize>, usize) {
         let mut matched = Vec::new();
         let mut prev_hash = 0u64;
         for chunk in tokens.chunks_exact(self.block_size) {
             let h = hash_block(prev_hash, chunk);
-            if let Some(&block_id) = self.prefix_table.get(&h) {
-                self.pool[block_id].ref_count += 1;
-                matched.push(block_id);
-                self.prefix_hits += 1;
-                prev_hash = h;
-            } else {
-                self.prefix_misses += 1;
-                break;
-            }
+            let block_id = match self.prefix_table.get(&h) {
+                Some(&id) => id,
+                None => {
+                    self.prefix_misses += 1;
+                    break;
+                }
+            };
+            let seq = self.evict_counter;
+            self.evict_counter += 1;
+            let block = &mut self.pool[block_id];
+            block.lease_count += 1;
+            block.evict_seq = seq;
+            matched.push(block_id);
+            self.prefix_hits += 1;
+            prev_hash = h;
         }
         let matched_tokens = matched.len() * self.block_size;
         (matched, matched_tokens)
     }
 
+    /// Chain hash across every *complete* block in `tokens`.
+    ///
+    /// The server uses this to seed the commit hash chain after a prefix match: newly committed
+    /// blocks must chain onto the matched prefix (`chain_hash(matched_tokens)`) rather than
+    /// restart from 0, otherwise `match_prefix` would never reproduce their hashes and the prefix
+    /// cache would silently stop working beyond the first request.
+    pub fn chain_hash(&self, tokens: &[u32]) -> u64 {
+        let mut prev = 0u64;
+        for chunk in tokens.chunks_exact(self.block_size) {
+            prev = hash_block(prev, chunk);
+        }
+        prev
+    }
+
     /// Register a completed full block's token chunk in the prefix cache.
+    ///
+    /// Idempotent: re-committing identical content to an already-cached block is a no-op. The
+    /// `prefix_table` mapping is *owned* by whichever block first claimed a hash: a block never
+    /// hijacks another block's entry, and a stale mapping is dropped only when this block still
+    /// owns it. Without this, two blocks holding the same content would clobber each other's
+    /// table entry and a later eviction could delete the wrong (still-living) block's mapping.
     pub fn commit_prefix_block(&mut self, block_id: usize, prev_hash: u64, tokens: &[u32]) -> u64 {
         let h = hash_block(prev_hash, tokens);
-        self.pool[block_id].prefix_hash = Some(h);
-        self.prefix_table.insert(h, block_id);
+        if block_id >= self.pool.len() {
+            // Out-of-range ids are ignored rather than panicking: the server must stay alive even
+            // on a buggy caller. The COW / match paths only ever hand back valid ids.
+            return h;
+        }
+        {
+            let block = &mut self.pool[block_id];
+            if block.cached && block.prefix_hash == Some(h) {
+                return h;
+            }
+            if let Some(old_h) = block.prefix_hash {
+                if old_h != h && self.prefix_table.get(&old_h) == Some(&block_id) {
+                    self.prefix_table.remove(&old_h);
+                }
+            }
+            block.prefix_hash = Some(h);
+            block.cached = true;
+            let seq = self.evict_counter;
+            self.evict_counter += 1;
+            block.evict_seq = seq;
+        }
+        // Only claim the table slot when the hash is unclaimed or already ours.
+        if !matches!(self.prefix_table.get(&h), Some(&owner) if owner != block_id) {
+            self.prefix_table.insert(h, block_id);
+        }
         h
     }
 
@@ -215,29 +299,95 @@ impl PagedKvCache {
             self.pool[id].reset();
             return Ok(id);
         }
-        if self.pool.len() >= self.max_blocks {
-            return Err(KvError::OutOfBlocks {
-                capacity: self.max_blocks,
-            });
+        if self.pool.len() < self.max_blocks {
+            let id = self.pool.len();
+            self.pool.push(KvBlock::new(self.n_layers, self.block_size));
+            return Ok(id);
         }
-        let id = self.pool.len();
-        self.pool.push(KvBlock::new(self.n_layers, self.block_size));
-        Ok(id)
+        // Pool is full: recycle the least-recently-used cache-pinned block that no sequence holds.
+        if let Some(id) = self.evict_lru() {
+            self.pool[id].reset();
+            return Ok(id);
+        }
+        Err(KvError::OutOfBlocks {
+            capacity: self.max_blocks,
+        })
     }
 
+    /// Drop one lease from `block_id`. The block is returned to the free list only when no lease
+    /// remains *and* it is not pinned by the prefix cache; a pinned block stays allocated so the
+    /// committed prefix remains reusable. Out-of-range ids are ignored (never panic the server).
     pub fn release_block(&mut self, block_id: usize) {
-        let block = &mut self.pool[block_id];
-        if block.ref_count > 1 {
-            block.ref_count -= 1;
+        if block_id >= self.pool.len() {
+            // Out-of-range ids are ignored rather than panicking the server (see commit_prefix_block).
             return;
         }
-        if let Some(h) = block.prefix_hash.take() {
-            self.prefix_table.remove(&h);
+        {
+            let block = &mut self.pool[block_id];
+            block.lease_count = block.lease_count.saturating_sub(1);
+            if block.lease_count == 0 {
+                if block.cached {
+                    let seq = self.evict_counter;
+                    self.evict_counter += 1;
+                    block.evict_seq = seq;
+                } else {
+                    self.free_list.push(block_id);
+                }
+            }
         }
-        self.free_list.push(block_id);
+    }
+
+    /// Choose the LRU cache-pinned block with no active lease and unpin it. Returns its id, or
+    /// `None` when every allocated block is in use or uncommitted.
+    fn evict_lru(&mut self) -> Option<usize> {
+        let mut victim: Option<(u64, usize)> = None;
+        for (id, block) in self.pool.iter().enumerate() {
+            if block.cached && block.lease_count == 0 {
+                match victim {
+                    Some((best_seq, _)) if best_seq <= block.evict_seq => {}
+                    _ => victim = Some((block.evict_seq, id)),
+                }
+            }
+        }
+        let (_, id) = victim?;
+        if let Some(h) = self.pool[id].prefix_hash.take() {
+            // Only drop the mapping if it still points at this block; another block may have
+            // claimed the hash since (see commit_prefix_block ownership rules).
+            if self.prefix_table.get(&h) == Some(&id) {
+                self.prefix_table.remove(&h);
+            }
+        }
+        self.pool[id].cached = false;
+        Some(id)
+    }
+
+    /// Remove every cache-pinned block that no sequence currently holds. In-use blocks are left
+    /// untouched. Useful for tests and for freeing prefix memory between unrelated workloads.
+    pub fn clear_prefix_cache(&mut self) {
+        let mut to_free = Vec::new();
+        for (id, block) in self.pool.iter().enumerate() {
+            if block.cached && block.lease_count == 0 {
+                if let Some(h) = block.prefix_hash {
+                    if self.prefix_table.get(&h) == Some(&id) {
+                        self.prefix_table.remove(&h);
+                    }
+                }
+                to_free.push(id);
+            }
+        }
+        for id in to_free {
+            let block = &mut self.pool[id];
+            block.cached = false;
+            block.prefix_hash = None;
+            self.free_list.push(id);
+        }
     }
 
     /// Write a single token's K/V vectors for `layer` into the sequence's block table.
+    ///
+    /// Copy-on-write: if the target block is cache-pinned or shared with another lease, it is
+    /// cloned into a private block first (and the shared lease dropped) so a diverging continuation
+    /// can never corrupt the cached prefix other sequences are reading.
     pub fn write_kv(
         &mut self,
         block_table: &mut Vec<usize>,
@@ -252,12 +402,41 @@ impl PagedKvCache {
                 got: k.len().max(v.len()),
             });
         }
+        if layer >= self.n_layers {
+            return Err(KvError::InvalidLayer {
+                layer,
+                n_layers: self.n_layers,
+            });
+        }
         let block_idx = pos / self.block_size;
         let slot = pos % self.block_size;
         while block_table.len() <= block_idx {
             let new_id = self.allocate_block()?;
             block_table.push(new_id);
         }
+
+        // Copy-on-write a shared / cache-pinned block before mutating it.
+        let phys = block_table[block_idx];
+        if self.pool[phys].cached || self.pool[phys].lease_count > 1 {
+            let new_id = self.allocate_block()?;
+            let (keys, values) = {
+                let src = &self.pool[phys];
+                (src.keys.clone(), src.values.clone())
+            };
+            {
+                let dst = &mut self.pool[new_id];
+                dst.keys = keys;
+                dst.values = values;
+                dst.prefix_hash = None;
+                dst.cached = false;
+                dst.lease_count = 1;
+                dst.evict_seq = 0;
+            }
+            block_table[block_idx] = new_id;
+            // Drop this sequence's lease on the shared original; it stays pinned by the cache.
+            self.release_block(phys);
+        }
+
         let phys = block_table[block_idx];
         self.pool[phys].keys[layer][slot] = Some(StoredVector::encode(k, self.precision));
         self.pool[phys].values[layer][slot] = Some(StoredVector::encode(v, self.precision));
@@ -272,6 +451,12 @@ impl PagedKvCache {
         pos: usize,
         dst: &mut [f32],
     ) -> Result<(), KvError> {
+        if layer >= self.n_layers {
+            return Err(KvError::InvalidLayer {
+                layer,
+                n_layers: self.n_layers,
+            });
+        }
         let block_idx = pos / self.block_size;
         let slot = pos % self.block_size;
         let phys = *block_table
@@ -280,12 +465,13 @@ impl PagedKvCache {
                 pos,
                 len: block_table.len() * self.block_size,
             })?;
-        let vec = self.pool[phys].keys[layer][slot]
-            .as_ref()
-            .ok_or(KvError::PositionOutOfRange {
-                pos,
-                len: block_table.len() * self.block_size,
-            })?;
+        let vec =
+            self.pool[phys].keys[layer][slot]
+                .as_ref()
+                .ok_or(KvError::PositionOutOfRange {
+                    pos,
+                    len: block_table.len() * self.block_size,
+                })?;
         vec.decode_into(dst);
         Ok(())
     }
@@ -298,6 +484,12 @@ impl PagedKvCache {
         pos: usize,
         dst: &mut [f32],
     ) -> Result<(), KvError> {
+        if layer >= self.n_layers {
+            return Err(KvError::InvalidLayer {
+                layer,
+                n_layers: self.n_layers,
+            });
+        }
         let block_idx = pos / self.block_size;
         let slot = pos % self.block_size;
         let phys = *block_table
@@ -306,12 +498,13 @@ impl PagedKvCache {
                 pos,
                 len: block_table.len() * self.block_size,
             })?;
-        let vec = self.pool[phys].values[layer][slot]
-            .as_ref()
-            .ok_or(KvError::PositionOutOfRange {
-                pos,
-                len: block_table.len() * self.block_size,
-            })?;
+        let vec =
+            self.pool[phys].values[layer][slot]
+                .as_ref()
+                .ok_or(KvError::PositionOutOfRange {
+                    pos,
+                    len: block_table.len() * self.block_size,
+                })?;
         vec.decode_into(dst);
         Ok(())
     }
@@ -343,8 +536,18 @@ mod tests {
         cache.read_v(&table, 0, 5, &mut v_out).unwrap();
 
         for i in 0..64 {
-            assert!((k[i] - k_out[i]).abs() < 0.03, "k[{i}]: {} vs {}", k[i], k_out[i]);
-            assert!((v[i] - v_out[i]).abs() < 0.03, "v[{i}]: {} vs {}", v[i], v_out[i]);
+            assert!(
+                (k[i] - k_out[i]).abs() < 0.03,
+                "k[{i}]: {} vs {}",
+                k[i],
+                k_out[i]
+            );
+            assert!(
+                (v[i] - v_out[i]).abs() < 0.03,
+                "v[{i}]: {} vs {}",
+                v[i],
+                v_out[i]
+            );
         }
     }
 
@@ -378,5 +581,285 @@ mod tests {
         let q8_cache = PagedKvCache::new(32, 1024, 16384, 16, KvPrecision::Q8_0);
         let ratio = q8_cache.max_bytes() as f64 / f16_cache.max_bytes() as f64;
         assert!(ratio < 0.56, "expected ~0.53, got {ratio}");
+    }
+
+    // --- ownership / prefix-cache-survival tests (regressions for the ref_count conflation) ---
+
+    /// A committed block must survive the release of the request that created it and be reusable.
+    #[test]
+    fn committed_block_survives_release_and_is_reused() {
+        let mut cache = PagedKvCache::new(1, 32, 128, 16, KvPrecision::F16);
+        let prompt: Vec<u32> = (1..=16).collect();
+
+        // Turn 1: allocate, fill, commit, then release (as the server does at end of request).
+        let b0 = cache.allocate_block().unwrap();
+        let k: Vec<f32> = (0..32).map(|i| i as f32 * 0.1).collect();
+        let mut table = vec![b0];
+        cache.write_kv(&mut table, 0, 0, &k, &k).unwrap();
+        cache.commit_prefix_block(b0, 0, &prompt);
+        cache.release_block(b0);
+
+        // The block is still allocated (pinned) and still matchable.
+        assert_eq!(cache.allocated_blocks(), 1);
+        let (matched, matched_tokens) = cache.match_prefix(&prompt);
+        assert_eq!(
+            matched,
+            vec![b0],
+            "committed prefix must survive request release"
+        );
+        assert_eq!(matched_tokens, 16);
+        assert_eq!(cache.prefix_hits, 1);
+
+        // The cached K/V data is still intact after release + rematch.
+        let mut k_out = vec![0.0f32; 32];
+        cache.read_k(&matched, 0, 0, &mut k_out).unwrap();
+        for i in 0..32 {
+            assert!(
+                (k[i] - k_out[i]).abs() < 1e-3,
+                "k[{i}] corrupted after release"
+            );
+        }
+    }
+
+    /// Two sequences matching the same prefix must not corrupt each other via copy-on-write.
+    #[test]
+    fn copy_on_write_isolates_diverging_continuations() {
+        let mut cache = PagedKvCache::new(1, 32, 256, 16, KvPrecision::F16);
+        let prompt: Vec<u32> = (1..=16).collect();
+
+        // Establish a cached prefix block with known K/V.
+        let b0 = cache.allocate_block().unwrap();
+        let k0: Vec<f32> = vec![1.0; 32];
+        let v0: Vec<f32> = vec![2.0; 32];
+        let mut t0 = vec![b0];
+        cache.write_kv(&mut t0, 0, 0, &k0, &v0).unwrap();
+        cache.commit_prefix_block(b0, 0, &prompt);
+        cache.release_block(b0);
+
+        // Sequence A matches and writes a *different* V at pos 0 (diverging continuation).
+        let (mut table_a, _) = cache.match_prefix(&prompt);
+        let v_a: Vec<f32> = vec![9.0; 32];
+        cache.write_kv(&mut table_a, 0, 0, &k0, &v_a).unwrap();
+
+        // Sequence B matches the same prefix and must still see the original cached V.
+        let (table_b, _) = cache.match_prefix(&prompt);
+        let mut v_b_out = vec![0.0f32; 32];
+        cache.read_v(&table_b, 0, 0, &mut v_b_out).unwrap();
+        for &x in &v_b_out {
+            assert!(
+                (x - 2.0).abs() < 1e-3,
+                "B saw A's write: prefix was corrupted ({x})"
+            );
+        }
+
+        // A sees its own written value.
+        let mut a_out = vec![0.0f32; 32];
+        cache.read_v(&table_a, 0, 0, &mut a_out).unwrap();
+        for &x in &a_out {
+            assert!((x - 9.0).abs() < 1e-3, "A's own write lost ({x})");
+        }
+
+        // Releasing both leases leaves the pinned prefix intact and reusable.
+        for b in table_a {
+            cache.release_block(b);
+        }
+        for b in table_b {
+            cache.release_block(b);
+        }
+        let (matched, _) = cache.match_prefix(&prompt);
+        assert!(
+            !matched.is_empty(),
+            "prefix must remain reusable after both sequences release"
+        );
+    }
+
+    /// When the pool is full, eviction must recycle an unpinned cached block, never an in-use one.
+    #[test]
+    fn lru_eviction_prefers_unpinned_blocks() {
+        // max_blocks = 2 -> pool can hold exactly two blocks.
+        let mut cache = PagedKvCache::new(1, 32, 32, 16, KvPrecision::F16);
+        let b0 = cache.allocate_block().unwrap(); // slot 0
+        let b1 = cache.allocate_block().unwrap(); // slot 1 (pool now full)
+
+        // Commit b0 then release it: b0 becomes cache-pinned with zero leases (evictable).
+        let prompt0: Vec<u32> = (1..=16).collect();
+        cache.commit_prefix_block(b0, 0, &prompt0);
+        cache.release_block(b0); // b0 lease 1 -> 0, still cached
+
+        // b1 is still leased (in use), so it must NOT be evicted. Allocating forces eviction of b0.
+        let b2 = cache.allocate_block().unwrap();
+        assert_ne!(b2, b1, "in-use block must never be evicted");
+        assert_eq!(
+            b2, b0,
+            "the unpinned cached block should be the eviction victim"
+        );
+
+        // b0's prefix mapping is gone (it was evicted), b1's data is untouched.
+        let (matched, _) = cache.match_prefix(&prompt0);
+        assert!(
+            matched.is_empty(),
+            "evicted block must no longer be matchable"
+        );
+    }
+
+    /// Re-committing identical content is a no-op; re-committing different content drops the old map.
+    #[test]
+    fn commit_is_idempotent_and_drops_stale_mapping() {
+        let mut cache = PagedKvCache::new(1, 32, 128, 16, KvPrecision::F16);
+        let b0 = cache.allocate_block().unwrap();
+        let tokens_a: Vec<u32> = (1..=16).collect();
+        let tokens_b: Vec<u32> = (100..=115).collect();
+
+        let h_a = cache.commit_prefix_block(b0, 0, &tokens_a);
+        let h_a_again = cache.commit_prefix_block(b0, 0, &tokens_a);
+        assert_eq!(
+            h_a, h_a_again,
+            "re-commit of identical content must be idempotent"
+        );
+        assert_eq!(cache.match_prefix(&tokens_a).1, 16);
+
+        // Re-commit different content: the old hash must be removed (no orphan).
+        let h_b = cache.commit_prefix_block(b0, 0, &tokens_b);
+        assert_ne!(h_a, h_b);
+        assert_eq!(
+            cache.match_prefix(&tokens_a).1,
+            0,
+            "stale hash must no longer match"
+        );
+        assert_eq!(cache.match_prefix(&tokens_b).1, 16, "new hash must match");
+    }
+
+    /// Out-of-range / invalid inputs must not panic the (server) process.
+    #[test]
+    fn invalid_inputs_are_rejected_not_panics() {
+        let mut cache = PagedKvCache::new(1, 32, 64, 16, KvPrecision::F16);
+        let b0 = cache.allocate_block().unwrap();
+        let _ = cache.commit_prefix_block(b0, 0, &(1..=16).collect::<Vec<u32>>());
+
+        // Out-of-range release/commit are ignored, not panics.
+        cache.release_block(999);
+        let _ = cache.commit_prefix_block(999, 0, &(1..=16).collect::<Vec<u32>>());
+
+        // Wrong layer on write/read returns an error instead of indexing out of bounds.
+        let k = vec![0.0f32; 32];
+        let mut table = Vec::new();
+        let err = cache.write_kv(&mut table, 5, 0, &k, &k);
+        assert!(matches!(
+            err,
+            Err(KvError::InvalidLayer {
+                layer: 5,
+                n_layers: 1
+            })
+        ));
+
+        let mut dst = vec![0.0f32; 32];
+        assert!(cache.read_k(&table, 5, 0, &mut dst).is_err());
+        assert!(cache.read_v(&table, 5, 0, &mut dst).is_err());
+    }
+
+    /// clear_prefix_cache drops unpinned cached blocks but leaves in-use blocks allocated.
+    #[test]
+    fn clear_prefix_cache_respects_active_leases() {
+        let mut cache = PagedKvCache::new(1, 32, 128, 16, KvPrecision::F16);
+        let prompt0: Vec<u32> = (1..=16).collect();
+        let prompt1: Vec<u32> = (100..=115).collect();
+
+        let b0 = cache.allocate_block().unwrap();
+        cache.commit_prefix_block(b0, 0, &prompt0);
+        cache.release_block(b0); // b0 pinned, lease 0
+
+        let b1 = cache.allocate_block().unwrap();
+        cache.commit_prefix_block(b1, 0, &prompt1);
+        // b1 still leased (not released) -> must survive clear.
+        cache.clear_prefix_cache();
+
+        assert_eq!(
+            cache.allocated_blocks(),
+            2,
+            "in-use b1 must remain allocated"
+        );
+        assert!(
+            cache.match_prefix(&prompt1).0.contains(&b1),
+            "leased b1 still matchable"
+        );
+        // b0 was unpinned+cached -> evicted by clear; re-match returns it to the free pool.
+        let b2 = cache.allocate_block().unwrap();
+        assert_eq!(b2, b0, "cleared block should be reusable");
+    }
+
+    /// `chain_hash` must equal the running hash a caller gets by committing blocks in order.
+    #[test]
+    fn chain_hash_matches_sequential_commit_chain() {
+        let mut cache = PagedKvCache::new(1, 32, 256, 16, KvPrecision::F16);
+        let tokens: Vec<u32> = (1..=48).collect(); // 3 blocks of 16
+        let mut prev = 0u64;
+        let b0 = cache.allocate_block().unwrap();
+        prev = cache.commit_prefix_block(b0, prev, &tokens[0..16]);
+        let b1 = cache.allocate_block().unwrap();
+        prev = cache.commit_prefix_block(b1, prev, &tokens[16..32]);
+        let b2 = cache.allocate_block().unwrap();
+        let final_prev = cache.commit_prefix_block(b2, prev, &tokens[32..48]);
+        assert_eq!(
+            cache.chain_hash(&tokens),
+            final_prev,
+            "chain_hash must equal the running sequential commit chain"
+        );
+    }
+
+    /// The server seeds post-match commits with `chain_hash(matched)`. Without that seeding the
+    /// new blocks hash from 0 and can never be matched again, so the prefix cache silently dies
+    /// after the first request. This reproduces the multi-request flow end to end.
+    #[test]
+    fn partial_match_commit_chains_onto_matched_prefix() {
+        let mut cache = PagedKvCache::new(1, 32, 256, 16, KvPrecision::F16);
+        let tokens: Vec<u32> = (1..=64).collect(); // 4 blocks
+
+        // Request 1: commit only the first two blocks (a 32-token prompt).
+        let b0 = cache.allocate_block().unwrap();
+        let prev = cache.commit_prefix_block(b0, 0, &tokens[0..16]);
+        let b1 = cache.allocate_block().unwrap();
+        let _ = cache.commit_prefix_block(b1, prev, &tokens[16..32]);
+        cache.release_block(b0);
+        cache.release_block(b1);
+
+        // Request 2: a 64-token prompt. Blocks 0-1 match; seed prev from the matched prefix
+        // (the fix) and commit blocks 2-3 onto that chain.
+        let (mut tbl, matched) = cache.match_prefix(&tokens);
+        assert_eq!(matched, 32);
+        let mut prev = cache.chain_hash(&tokens[..matched]);
+        for bi in 2..4 {
+            let b = cache.allocate_block().unwrap();
+            prev = cache.commit_prefix_block(b, prev, &tokens[bi * 16..(bi + 1) * 16]);
+            tbl.push(b);
+        }
+        for b in &tbl {
+            cache.release_block(*b);
+        }
+
+        // Request 3: the full 64-token prompt must now match all four blocks.
+        let (m, mt) = cache.match_prefix(&tokens);
+        assert_eq!(
+            mt, 64,
+            "blocks committed after a partial match must chain onto the matched prefix"
+        );
+        assert_eq!(m.len(), 4);
+    }
+
+    /// Two blocks holding identical content must not clobber each other's table entry: the first
+    /// committer keeps ownership, so a later eviction can never delete the wrong block's mapping.
+    #[test]
+    fn duplicate_content_commit_does_not_hijack_owner() {
+        let mut cache = PagedKvCache::new(1, 32, 128, 16, KvPrecision::F16);
+        let tokens: Vec<u32> = (1..=16).collect();
+        let a = cache.allocate_block().unwrap();
+        let b = cache.allocate_block().unwrap();
+        cache.commit_prefix_block(a, 0, &tokens); // a owns hash h
+        cache.commit_prefix_block(b, 0, &tokens); // same content; b must NOT hijack a's entry
+        let (matched, _) = cache.match_prefix(&tokens);
+        assert_eq!(
+            matched,
+            vec![a],
+            "the first committer must keep ownership of the hash"
+        );
     }
 }

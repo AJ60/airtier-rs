@@ -30,7 +30,22 @@ pub enum FormatError {
     TensorOutOfBounds(String),
     #[error("integer overflow in GGUF layout")]
     Overflow,
+    #[error("duplicate tensor name '{0}' in GGUF")]
+    DuplicateTensor(String),
+    #[error("invalid tensor header: {0}")]
+    InvalidTensorHeader(String),
 }
+
+/// GGUF tensors never carry more than a handful of dimensions (embeddings 2, packed MoE 3).
+/// A file-controlled `n_dims` is used to pre-allocate and to bound a read loop, so an
+/// absurd value is rejected up front instead of triggering a huge allocation or a slow scan.
+const MAX_TENSOR_DIMS: usize = 64;
+/// Pre-allocation cap for the dims vector; the loop is EOF-bounded regardless, so a small
+/// initial capacity is plenty and keeps a malformed header from aborting on a giant alloc.
+const DIMS_PREALLOC_CAP: usize = 8;
+/// Ceiling on the shard count parsed out of a `*-00001-of-NNNNN.gguf` filename. Guards the
+/// pre-allocation and existence-scan loop in `discover_split_parts` against hostile names.
+const MAX_SPLIT_PARTS: usize = 4096;
 
 /// GGML tensor quantization / storage types (subset of llama.cpp enum values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -265,7 +280,15 @@ impl GgufFile {
         for _ in 0..tensor_count {
             let name = cursor.read_string()?;
             let n_dims = cursor.read_u32()? as usize;
-            let mut dims = Vec::with_capacity(n_dims);
+            // `n_dims` is file-controlled: bound it before using it to pre-allocate or to drive
+            // a read loop, so a malformed header cannot abort on a giant allocation or stall on
+            // an effectively infinite scan.
+            if n_dims > MAX_TENSOR_DIMS {
+                return Err(FormatError::InvalidTensorHeader(format!(
+                    "tensor '{name}' declares {n_dims} dimensions (max {MAX_TENSOR_DIMS})"
+                )));
+            }
+            let mut dims = Vec::with_capacity(n_dims.min(DIMS_PREALLOC_CAP));
             let mut num_elems = 1u64;
             for _ in 0..n_dims {
                 let d = cursor.read_u64()?;
@@ -275,6 +298,11 @@ impl GgufFile {
             let ggml_type = GgmlType::from_u32(cursor.read_u32()?)?;
             let offset = cursor.read_u64()?;
             let byte_len = ggml_type.byte_size(num_elems)?;
+            // Tensor names are keys; a duplicate signals a corrupted or hostile file and would
+            // otherwise silently overwrite the earlier entry.
+            if tensors.contains_key(&name) {
+                return Err(FormatError::DuplicateTensor(name));
+            }
             tensors.insert(
                 name.clone(),
                 TensorInfo {
@@ -446,7 +474,10 @@ fn discover_split_parts(path: &Path) -> Vec<std::path::PathBuf> {
     let Ok(total) = total_str.parse::<usize>() else {
         return vec![path.to_path_buf()];
     };
-    if total <= 1 {
+    // `total` comes from the filename; a hostile name like `-00001-of-999999999999.gguf` would
+    // otherwise drive a giant `with_capacity` and a near-infinite existence-scan loop. Real
+    // checkpoints split into far fewer parts than this generous ceiling.
+    if total <= 1 || total > MAX_SPLIT_PARTS {
         return vec![path.to_path_buf()];
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -614,5 +645,79 @@ mod tests {
         let last = f32::from_le_bytes(raw[12..16].try_into().unwrap());
         assert_eq!(first, 1.0);
         assert_eq!(last, 4.0);
+    }
+
+    // --- malformed-input strictness (regressions for DoS / silent overwrite) ---
+
+    fn gguf_header(tensor_count: u64, kv_count: u64) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version
+        buf.extend_from_slice(&tensor_count.to_le_bytes());
+        buf.extend_from_slice(&kv_count.to_le_bytes());
+        buf
+    }
+
+    fn write_tmp_gguf(name: &str, buf: &[u8]) -> std::path::PathBuf {
+        let tmp = std::env::temp_dir().join(format!("airtier_test_{name}.gguf"));
+        let mut f = File::create(&tmp).unwrap();
+        f.write_all(buf).unwrap();
+        tmp
+    }
+
+    // `GgufFile` is not `Debug` (it owns an `Mmap`), so `unwrap_err` is unavailable; this gives
+    // the error back without that bound.
+    fn open_err(path: &std::path::Path) -> FormatError {
+        match GgufFile::open(path) {
+            Ok(_) => panic!("expected GgufFile::open to fail for {}", path.display()),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn duplicate_tensor_names_are_rejected() {
+        let mut buf = gguf_header(2, 0);
+        for _ in 0..2 {
+            write_gguf_string(&mut buf, "dup.weight");
+            buf.extend_from_slice(&1u32.to_le_bytes()); // n_dims = 1
+            buf.extend_from_slice(&4u64.to_le_bytes()); // dim = 4
+            buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+            buf.extend_from_slice(&0u64.to_le_bytes()); // offset = 0
+        }
+        let tmp = write_tmp_gguf("dup", &buf);
+        let err = open_err(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            matches!(err, FormatError::DuplicateTensor(ref n) if n == "dup.weight"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn absurd_dim_count_is_rejected_before_allocating() {
+        let mut buf = gguf_header(1, 0);
+        write_gguf_string(&mut buf, "bad.weight");
+        // n_dims far above MAX_TENSOR_DIMS; the parser must reject before reading dims or
+        // pre-allocating, so no dim payload is needed in the file.
+        buf.extend_from_slice(&((MAX_TENSOR_DIMS as u32) + 1).to_le_bytes());
+        let tmp = write_tmp_gguf("baddims", &buf);
+        let err = open_err(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            matches!(err, FormatError::InvalidTensorHeader(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_file_returns_eof_not_hang() {
+        // Header claims one KV pair, but the string value is missing -> EOF while parsing.
+        let mut buf = gguf_header(1, 1);
+        write_gguf_string(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes()); // value type = string, payload absent
+        let tmp = write_tmp_gguf("truncated", &buf);
+        let err = open_err(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(matches!(err, FormatError::UnexpectedEof(_)), "got {err:?}");
     }
 }
