@@ -467,7 +467,9 @@ impl ComputeBackend for CudaBackend {
                 | GgmlType::IQ2S
                 | GgmlType::MXFP4
                 | GgmlType::IQ4XS
+                | GgmlType::Q2_0
         ) && (!matches!(weight_type, GgmlType::Q8_0 | GgmlType::MXFP4) || cols % 32 == 0)
+            && (weight_type != GgmlType::Q2_0 || cols % 64 == 0)
             && (!matches!(
                 weight_type,
                 GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S | GgmlType::IQ4XS
@@ -479,7 +481,7 @@ impl ComputeBackend for CudaBackend {
                     if let Some(d_w) = cache.get_or_upload(weight) {
                         if let Some((d_x, d_out)) = cache.ensure_scratch(cols * 4, rows * 4) {
                             let rc = match weight_type {
-                                GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S | GgmlType::MXFP4 | GgmlType::IQ4XS => {
+                                GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S | GgmlType::MXFP4 | GgmlType::IQ4XS | GgmlType::Q2_0 => {
                                     let Some(ty_code) = ggml_to_cuda_ty(weight_type) else {
                                         return self.fallback.matvec(weight, weight_type, rows, cols, x, out);
                                     };
@@ -604,7 +606,9 @@ impl ComputeBackend for CudaBackend {
                     | GgmlType::IQ1S
                     | GgmlType::MXFP4
                     | GgmlType::IQ4XS
+                    | GgmlType::Q2_0
             ) && (!matches!(*ty, GgmlType::Q8_0 | GgmlType::MXFP4) || cols % 32 == 0)
+                && (*ty != GgmlType::Q2_0 || cols % 64 == 0)
                 && (!matches!(
                     *ty,
                     GgmlType::Q4K

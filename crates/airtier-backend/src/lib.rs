@@ -744,6 +744,20 @@ pub fn dequantize_row(ty: GgmlType, bytes: &[u8], out: &mut [f32]) -> Result<(),
         GgmlType::Q6K => dequant_q6_k_row(bytes, out),
         GgmlType::IQ4NL => quants::dequant_iq4_nl_row(bytes, out),
         GgmlType::IQ4XS => quants::dequant_iq4_xs_row(bytes, out),
+        GgmlType::Q2_0 => {
+            for (bi, oc) in out.chunks_exact_mut(64).enumerate() {
+                let b = &bytes[bi * 18..(bi + 1) * 18];
+                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+                let qs = &b[2..18];
+                for j in 0..16 {
+                    let byte = qs[j];
+                    oc[j * 4] = ((byte & 0x03) as i8 - 1) as f32 * d;
+                    oc[j * 4 + 1] = (((byte >> 2) & 0x03) as i8 - 1) as f32 * d;
+                    oc[j * 4 + 2] = (((byte >> 4) & 0x03) as i8 - 1) as f32 * d;
+                    oc[j * 4 + 3] = (((byte >> 6) & 0x03) as i8 - 1) as f32 * d;
+                }
+            }
+        }
         other => return Err(BackendError::UnsupportedType(other)),
     }
     Ok(())
@@ -1315,11 +1329,120 @@ pub fn matvec_q8k_serial(
                 }
                 return Ok(());
             }
+            GgmlType::Q2_0 if cols % 256 == 0 => {
+                for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                    *dst = unsafe { iq_quants::dot_q2_0_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k) };
+                }
+                return Ok(());
+            }
             _ => {}
         }
     }
     let _ = y_q8k;
     matvec_serial(weight, weight_type, rows, cols, x_f32, out)
+}
+
+/// Parallel matvec reusing a caller-supplied pre-quantized `Q8KRow` for CPU-tier layers
+/// (`Q2_0`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S` when `cols % 256 == 0`). Keeps
+/// `CpuBackend::matvec` strictly exact `f32` so CUDA parity tests stay unchanged.
+pub fn matvec_q8k_parallel(
+    weight: &[u8],
+    weight_type: GgmlType,
+    rows: usize,
+    cols: usize,
+    x_f32: &[f32],
+    y_q8k: &iq_quants::Q8KRow,
+    out: &mut [f32],
+) -> Result<(), BackendError> {
+    let row_bytes = validated_row_bytes(weight_type, rows, cols, weight, x_f32, out)?;
+    #[cfg(target_arch = "x86_64")]
+    if iq_quants::has_avx2_fma() && cols % 256 == 0 {
+        match weight_type {
+            GgmlType::Q2_0 => {
+                let chunk = 128usize;
+                out.par_chunks_mut(chunk).enumerate().for_each(|(ci, dst)| {
+                    let r0 = ci * chunk;
+                    for (j, o) in dst.iter_mut().enumerate() {
+                        let r = r0 + j;
+                        *o = unsafe {
+                            iq_quants::dot_q2_0_q8_k_avx2(
+                                &weight[r * row_bytes..(r + 1) * row_bytes],
+                                y_q8k,
+                            )
+                        };
+                    }
+                });
+                return Ok(());
+            }
+            GgmlType::IQ2XXS => {
+                let chunk = 64usize;
+                out.par_chunks_mut(chunk).enumerate().for_each(|(ci, dst)| {
+                    let r0 = ci * chunk;
+                    for (j, o) in dst.iter_mut().enumerate() {
+                        let r = r0 + j;
+                        *o = unsafe {
+                            iq_quants::dot_iq2_xxs_q8_k_avx2(
+                                &weight[r * row_bytes..(r + 1) * row_bytes],
+                                y_q8k,
+                            )
+                        };
+                    }
+                });
+                return Ok(());
+            }
+            GgmlType::IQ2XS => {
+                let chunk = 64usize;
+                out.par_chunks_mut(chunk).enumerate().for_each(|(ci, dst)| {
+                    let r0 = ci * chunk;
+                    for (j, o) in dst.iter_mut().enumerate() {
+                        let r = r0 + j;
+                        *o = unsafe {
+                            iq_quants::dot_iq2_xs_q8_k_avx2(
+                                &weight[r * row_bytes..(r + 1) * row_bytes],
+                                y_q8k,
+                            )
+                        };
+                    }
+                });
+                return Ok(());
+            }
+            GgmlType::IQ2S => {
+                let chunk = 64usize;
+                out.par_chunks_mut(chunk).enumerate().for_each(|(ci, dst)| {
+                    let r0 = ci * chunk;
+                    for (j, o) in dst.iter_mut().enumerate() {
+                        let r = r0 + j;
+                        *o = unsafe {
+                            iq_quants::dot_iq2_s_q8_k_avx2(
+                                &weight[r * row_bytes..(r + 1) * row_bytes],
+                                y_q8k,
+                            )
+                        };
+                    }
+                });
+                return Ok(());
+            }
+            GgmlType::IQ1S => {
+                let chunk = 64usize;
+                out.par_chunks_mut(chunk).enumerate().for_each(|(ci, dst)| {
+                    let r0 = ci * chunk;
+                    for (j, o) in dst.iter_mut().enumerate() {
+                        let r = r0 + j;
+                        *o = unsafe {
+                            iq_quants::dot_iq1_s_q8_k_avx2(
+                                &weight[r * row_bytes..(r + 1) * row_bytes],
+                                y_q8k,
+                            )
+                        };
+                    }
+                });
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let _ = y_q8k;
+    CpuBackend::new().matvec(weight, weight_type, rows, cols, x_f32, out)
 }
 
 /// Single-threaded multi-X matmul reading each quantized weight row ONCE across `xs`.

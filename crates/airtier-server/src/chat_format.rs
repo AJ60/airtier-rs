@@ -26,6 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub enum ChatFormat {
     Generic,
     Atem,
+    ChatMl,
 }
 
 /// Decide which chat protocol a model speaks from its vocabulary's special tokens.
@@ -33,9 +34,27 @@ pub fn detect_chat_format(tokenizer: &GgufTokenizer) -> ChatFormat {
     let has = |s: &str| tokenizer.token_id(s).is_some();
     if has("<|start|>") && has("<|message|>") && has("<|eot|>") && has("<|eom|>") {
         ChatFormat::Atem
+    } else if has("<|im_start|>") && has("<|im_end|>") {
+        ChatFormat::ChatMl
     } else {
         ChatFormat::Generic
     }
+}
+
+/// Render messages in ChatML format (`<|im_start|>role\ncontent<|im_end|>\n`).
+pub fn render_chatml_prompt(messages: &[ChatMessage]) -> String {
+    let mut out = String::new();
+    for m in messages {
+        out.push_str("<|im_start|>");
+        out.push_str(&m.role);
+        out.push('\n');
+        if let Some(ref c) = m.content {
+            out.push_str(c);
+        }
+        out.push_str("<|im_end|>\n");
+    }
+    out.push_str("<|im_start|>assistant\n");
+    out
 }
 
 /// Streaming channel markers of the ATEM protocol.

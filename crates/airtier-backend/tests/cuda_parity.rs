@@ -339,6 +339,103 @@ fn iq4_xs_parity() {
 }
 
 #[test]
+fn q2_0_parity() {
+    let cuda = match CudaBackend::new(256 * 1024 * 1024) {
+        Ok(c) => c,
+        Err(_) => {
+            eprintln!("SKIP: no CUDA device available");
+            return;
+        }
+    };
+    let cpu = CpuBackend::new();
+    let (rows, cols) = (256usize, 1024usize);
+    let bpr = cols / 64;
+    let mut weight = vec![0u8; rows * bpr * 18];
+    let mut rng = Rng(0x5132_5F30_CAFE_BABE);
+    for row in weight.chunks_exact_mut(bpr * 18) {
+        for blk in row.chunks_exact_mut(18) {
+            let d = half::f16::from_f32(0.05 + rng.next_f32().abs() * 0.1);
+            blk[0..2].copy_from_slice(&d.to_le_bytes());
+            for b in &mut blk[2..] {
+                *b = (rng.0 & 0xFF) as u8;
+                rng.0 ^= rng.0 >> 12; rng.0 ^= rng.0 << 25; rng.0 ^= rng.0 >> 27;
+            }
+        }
+    }
+    let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+    let mut out_cpu = vec![0.0f32; rows];
+    let mut out_cuda = vec![0.0f32; rows];
+    cpu.matvec(&weight, GgmlType::Q2_0, rows, cols, &x, &mut out_cpu).unwrap();
+    cuda.matvec(&weight, GgmlType::Q2_0, rows, cols, &x, &mut out_cuda).unwrap();
+    let mut worst = 0.0f32;
+    for r in 0..rows {
+        let s = out_cpu[r].abs().max(1.0);
+        let d = (out_cpu[r] - out_cuda[r]).abs() / s;
+        worst = worst.max(d);
+        assert!(d <= 1e-4, "Q2_0 row {r}: cpu={} cuda={} rel={d}", out_cpu[r], out_cuda[r]);
+    }
+    eprintln!("OK: Q2_0 parity rows={rows} cols={cols} worst_rel_err={worst:.2e}");
+}
+
+#[test]
+#[ignore]
+fn q2_0_gpu_bw_bench() {
+    use std::time::Instant;
+    let cuda = CudaBackend::new(512 * 1024 * 1024).expect("cuda init");
+    let cpu = CpuBackend::new();
+    let (rows, cols) = (17408usize, 5120usize);
+    let bpr = cols / 64;
+    let row_bytes = bpr * 18;
+    let mut weight = vec![0x6Cu8; rows * row_bytes];
+    let d = half::f16::from_f32(0.01).to_le_bytes();
+    for blk in weight.chunks_exact_mut(18) { blk[0..2].copy_from_slice(&d); }
+    let x = vec![0.1f32; cols];
+    let mut out = vec![0.0f32; rows];
+    // Warmup (includes VRAM upload)
+    cuda.matvec(&weight, GgmlType::Q2_0, rows, cols, &x, &mut out).unwrap();
+    let iters = 50usize;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        cuda.matvec(&weight, GgmlType::Q2_0, rows, cols, &x, &mut out).unwrap();
+    }
+    let dt_gpu = t0.elapsed().as_secs_f64();
+    let bytes = (rows * row_bytes) as f64;
+    eprintln!("GPU Q2_0 ({:.2} MiB): {:.3} ms => {:.2} GB/s", bytes / 1048576.0, dt_gpu * 1000.0 / iters as f64, bytes * iters as f64 / dt_gpu / 1e9);
+
+    let t1 = Instant::now();
+    for _ in 0..20 {
+        cpu.matvec(&weight, GgmlType::Q2_0, rows, cols, &x, &mut out).unwrap();
+    }
+    let dt_cpu = t1.elapsed().as_secs_f64();
+    eprintln!("CPU Q2_0 ({:.2} MiB): {:.3} ms => {:.2} GB/s", bytes / 1048576.0, dt_cpu * 1000.0 / 20.0, bytes * 20.0 / dt_cpu / 1e9);
+
+    // Check dp4a accuracy vs exact CPU f32 on real matrix size.
+    let mut out_gpu = vec![0.0f32; rows];
+    cuda.matvec(&weight, GgmlType::Q2_0, rows, cols, &x, &mut out_gpu).unwrap();
+    let mut worst_rel = 0.0f32;
+    for r in 0..rows {
+        let s = out[r].abs().max(1.0);
+        worst_rel = worst_rel.max((out_gpu[r] - out[r]).abs() / s);
+    }
+    eprintln!("GPU Q2_0 dp4a vs CPU f32 worst_rel_err={worst_rel:.2e}");
+
+    // Compare against Q4_K of similar byte size (~24 MiB) to confirm GPU VRAM peak bandwidth.
+    let (q4_rows, q4_cols) = (8704usize, 5120usize);
+    let q4_rb = (q4_cols / 256) * 144;
+    let mut w4 = vec![0x33u8; q4_rows * q4_rb];
+    for blk in w4.chunks_exact_mut(144) { blk[0..2].copy_from_slice(&d); }
+    let mut out4 = vec![0.0f32; q4_rows];
+    cuda.matvec(&w4, GgmlType::Q4K, q4_rows, q4_cols, &x, &mut out4).unwrap();
+    let t2 = Instant::now();
+    for _ in 0..iters {
+        cuda.matvec(&w4, GgmlType::Q4K, q4_rows, q4_cols, &x, &mut out4).unwrap();
+    }
+    let dt4 = t2.elapsed().as_secs_f64();
+    let b4 = (q4_rows * q4_rb) as f64;
+    eprintln!("GPU Q4_K ({:.2} MiB): {:.3} ms => {:.2} GB/s", b4 / 1048576.0, dt4 * 1000.0 / iters as f64, b4 * iters as f64 / dt4 / 1e9);
+}
+
+#[test]
 fn mxfp4_parity() {
     let cuda = match CudaBackend::new(256 * 1024 * 1024) {
         Ok(c) => c,

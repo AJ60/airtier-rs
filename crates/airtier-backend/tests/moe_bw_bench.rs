@@ -105,6 +105,40 @@ fn bench_iq2xs_iq1s_cpu_vs_ram() {
     let dt3 = t3.elapsed().as_secs_f64();
     eprintln!("DRAM-bound 10-exp load-bal ({:.2} MiB, slices={slices}): {:.3} ms/layer => {:.2} GB/s", tot_bytes as f64 / 1048576.0, dt3 * 1000.0 / iters as f64, (tot_bytes as f64 * iters as f64) / dt3 / 1e9);
 
+    // Also benchmark Q2_0 (Ternary-Bonsai ffn_gate 17408x5120 = 23.9 MiB) f32 LUT vs Q8_K integer AVX2
+    let (q2_rows, q2_cols) = (17408usize, 5120usize);
+    let q2_rb = (q2_cols / 64) * 18;
+    let q2_bytes = q2_rows * q2_rb;
+    let mut q2_w = vec![0x6Cu8; q2_bytes];
+    for blk in q2_w.chunks_exact_mut(18) { blk[0..2].copy_from_slice(&d); }
+    let x_q2 = vec![0.1f32; q2_cols];
+    let y_q2 = airtier_backend::iq_quants::quantize_row_q8_k(&x_q2);
+    let mut out_q2 = vec![0.0f32; q2_rows];
+    let q2_iters = 20usize;
+    let t_q2_f32 = Instant::now();
+    for _ in 0..q2_iters {
+        out_q2.par_chunks_mut(256).enumerate().for_each(|(ci, dst)| {
+            let r0 = ci * 256;
+            let nr = dst.len();
+            let off = r0 * q2_rb;
+            let _ = airtier_backend::matvec_serial(&q2_w[off..off + nr * q2_rb], GgmlType::Q2_0, nr, q2_cols, &x_q2, dst);
+        });
+    }
+    let dt_q2_f32 = t_q2_f32.elapsed().as_secs_f64();
+    eprintln!("Q2_0 f32 LUT ({:.2} MiB): {:.3} ms => {:.2} GB/s", q2_bytes as f64 / 1048576.0, dt_q2_f32 * 1000.0 / q2_iters as f64, q2_bytes as f64 * q2_iters as f64 / dt_q2_f32 / 1e9);
+
+    let t_q2_q8k = Instant::now();
+    for _ in 0..q2_iters {
+        out_q2.par_chunks_mut(256).enumerate().for_each(|(ci, dst)| {
+            let r0 = ci * 256;
+            let nr = dst.len();
+            let off = r0 * q2_rb;
+            let _ = airtier_backend::matvec_q8k_serial(&q2_w[off..off + nr * q2_rb], GgmlType::Q2_0, nr, q2_cols, &x_q2, &y_q2, dst);
+        });
+    }
+    let dt_q2_q8k = t_q2_q8k.elapsed().as_secs_f64();
+    eprintln!("Q2_0 Q8_K AVX2 ({:.2} MiB): {:.3} ms => {:.2} GB/s", q2_bytes as f64 / 1048576.0, dt_q2_q8k * 1000.0 / q2_iters as f64, q2_bytes as f64 * q2_iters as f64 / dt_q2_q8k / 1e9);
+
     let y_lat = airtier_backend::iq_quants::quantize_row_q8_k(&x_lat);
     let y_ffn = airtier_backend::iq_quants::quantize_row_q8_k(&x_ffn);
     let t4 = Instant::now();

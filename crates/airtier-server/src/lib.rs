@@ -894,6 +894,16 @@ pub fn render_chat_prompt(
         chat_format::ChatFormat::Atem => {
             chat_format::render_atem_prompt(messages, tools, json_mode, forced_tool)
         }
+        chat_format::ChatFormat::ChatMl => {
+            let mut prompt = String::new();
+            if !tools.is_empty() {
+                prompt.push_str("<|im_start|>system\n");
+                prompt.push_str(&render_tool_instructions(tools));
+                prompt.push_str("<|im_end|>\n");
+            }
+            prompt.push_str(&chat_format::render_chatml_prompt(messages));
+            prompt
+        }
         chat_format::ChatFormat::Generic => {
             let mut prompt = String::new();
             if !tools.is_empty() {

@@ -1,7 +1,7 @@
 use airtier_backend::CpuBackend;
 use airtier_core::{DType, ModelSpec};
 use airtier_engine::speculative::{NgramDrafter, SpeculativeStats, verify_draft_greedy};
-use airtier_engine::{ForwardEngine, GgufTokenizer, NemochonkEngine, SamplingParams, TransformerEngine, sample_token};
+use airtier_engine::{ForwardEngine, GgufTokenizer, NemochonkEngine, Qwen35Engine, SamplingParams, TransformerEngine, sample_token};
 use airtier_format::safetensors::SafetensorsFile;
 use airtier_format::{GgufFile, MultipartGguf};
 use airtier_kv::KvPrecision;
@@ -488,6 +488,38 @@ fn main() -> Result<()> {
                                 eprintln!("[airtier] warning: failed to save expert-heat cache: {e}");
                             }
                             return Ok(());
+                        } else if gguf
+                            .metadata
+                            .get("general.architecture")
+                            .and_then(|v| v.as_str())
+                            == Some("qwen35")
+                        {
+                            let mut engine = Qwen35Engine::new(
+                                &gguf,
+                                cuda,
+                                max_tokens + 2048,
+                                kv_precision,
+                            )?;
+                            log_cuda_init(&engine.backend, &path);
+                            let tokenizer =
+                                GgufTokenizer::from_gguf(&gguf, engine.config());
+                            let prompt = if chat {
+                                wrap_chat_prompt(&tokenizer, &prompt, system.as_deref())
+                            } else {
+                                prompt
+                            };
+                            run_generation(
+                                &mut engine as &mut dyn ForwardEngine,
+                                &tokenizer,
+                                &prompt,
+                                max_tokens,
+                                params,
+                                kv_precision,
+                                "CUDA",
+                                spec_mode,
+                                draft_k,
+                            )?;
+                            return Ok(());
                         } else {
                             let mut engine = TransformerEngine::new(
                                 &gguf,
@@ -548,6 +580,35 @@ fn main() -> Result<()> {
                 if let Some(ref mg) = mtp_gguf {
                     engine.attach_mtp(mg, max_tokens + 2048, kv_precision)?;
                 }
+                let tokenizer = GgufTokenizer::from_gguf(&gguf, engine.config());
+                let prompt = if chat {
+                    wrap_chat_prompt(&tokenizer, &prompt, system.as_deref())
+                } else {
+                    prompt
+                };
+                run_generation(
+                    &mut engine as &mut dyn ForwardEngine,
+                    &tokenizer,
+                    &prompt,
+                    max_tokens,
+                    params,
+                    kv_precision,
+                    "CPU",
+                    spec_mode,
+                    draft_k,
+                )?;
+            } else if gguf
+                .metadata
+                .get("general.architecture")
+                .and_then(|v| v.as_str())
+                == Some("qwen35")
+            {
+                let mut engine = Qwen35Engine::new(
+                    &gguf,
+                    CpuBackend::new(),
+                    max_tokens + 2048,
+                    kv_precision,
+                )?;
                 let tokenizer = GgufTokenizer::from_gguf(&gguf, engine.config());
                 let prompt = if chat {
                     wrap_chat_prompt(&tokenizer, &prompt, system.as_deref())

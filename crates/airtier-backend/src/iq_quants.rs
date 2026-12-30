@@ -117,6 +117,74 @@ unsafe fn hsum256_epi32(v: __m256i) -> i32 {
     }
 }
 
+/// Exact integer AVX2 `Q2_0 x Q8_K` dot product (64 elems / 18 bytes, zero LUT loads).
+/// Signed `Q2_0` weights are `(q - 1)` for `q in 0..3`, so:
+///   `sum((q - 1) * q8) = sum(q * q8) - sum(q8)`
+/// where `sum(q8)` comes directly from precomputed `y.bsums[0..4]` (0 multiplies).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn dot_q2_0_q8_k_avx2(row_bytes: &[u8], y: &Q8KRow) -> f32 {
+    unsafe {
+        let nb = y.d.len();
+        let mask3 = _mm_set1_epi8(0x03);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut total = 0.0f32;
+        for bi in 0..nb {
+            let d8 = y.d[bi];
+            if d8 == 0.0 {
+                continue;
+            }
+            let q8_base = y.qs.as_ptr().add(bi * 256);
+            let bsums = &y.bsums[bi * 16..(bi + 1) * 16];
+            let mut bsum_f = 0.0f32;
+            for sb in 0..4 {
+                let b = row_bytes.as_ptr().add((bi * 4 + sb) * 18);
+                let raw_d = u16::from_le_bytes([*b, *b.add(1)]);
+                let d = f16::from_bits(raw_d).to_f32();
+                if d == 0.0 {
+                    continue;
+                }
+                let qs = _mm_loadu_si128(b.add(2) as *const __m128i);
+                let v0 = _mm_and_si128(qs, mask3);
+                let v1 = _mm_and_si128(_mm_srli_epi16(qs, 2), mask3);
+                let v2 = _mm_and_si128(_mm_srli_epi16(qs, 4), mask3);
+                let v3 = _mm_and_si128(_mm_srli_epi16(qs, 6), mask3);
+
+                let p01_lo = _mm_unpacklo_epi8(v0, v1);
+                let p01_hi = _mm_unpackhi_epi8(v0, v1);
+                let p23_lo = _mm_unpacklo_epi8(v2, v3);
+                let p23_hi = _mm_unpackhi_epi8(v2, v3);
+
+                let r0 = _mm_unpacklo_epi16(p01_lo, p23_lo);
+                let r1 = _mm_unpackhi_epi16(p01_lo, p23_lo);
+                let r2 = _mm_unpacklo_epi16(p01_hi, p23_hi);
+                let r3 = _mm_unpackhi_epi16(p01_hi, p23_hi);
+
+                let u0 = _mm256_set_m128i(r1, r0);
+                let u1 = _mm256_set_m128i(r3, r2);
+                let x0 = _mm256_loadu_si256(q8_base.add(sb * 64) as *const __m256i);
+                let x1 = _mm256_loadu_si256(q8_base.add(sb * 64 + 32) as *const __m256i);
+
+                let prod0 = _mm256_maddubs_epi16(u0, x0);
+                let prod1 = _mm256_maddubs_epi16(u1, x1);
+                let acc32 = _mm256_add_epi32(
+                    _mm256_madd_epi16(prod0, ones16),
+                    _mm256_madd_epi16(prod1, ones16),
+                );
+                let q_dot = hsum256_epi32(acc32);
+                let g = sb * 4;
+                let x_sum = bsums[g] as i32
+                    + bsums[g + 1] as i32
+                    + bsums[g + 2] as i32
+                    + bsums[g + 3] as i32;
+                bsum_f += d * ((q_dot - x_sum) as f32);
+            }
+            total += d8 * bsum_f;
+        }
+        total
+    }
+}
+
 /// Exact integer AVX2 `IQ2_XXS x Q8_K` dot product (32 elems per `_mm256_maddubs_epi16`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -952,6 +1020,17 @@ mod tests {
             assert!((q_xs - d_xs).abs() < 1e-3, "IQ2_XS Q8K {q_xs} vs {d_xs}");
             assert!((q_s - d_s).abs() < 1e-3, "IQ2_S Q8K {q_s} vs {d_s}");
             assert!((q_1s - d_1s).abs() < 1e-3, "IQ1_S Q8K {q_1s} vs {d_1s}");
+
+            let mut b_q2 = vec![0u8; 4 * 18];
+            for sb in 0..4 {
+                b_q2[sb * 18..sb * 18 + 2].copy_from_slice(&f16::from_f32(0.25 + sb as f32 * 0.1).to_le_bytes());
+                for j in 2..18 {
+                    b_q2[sb * 18 + j] = ((sb * 71 + j * 37 + 5) & 0xFF) as u8;
+                }
+            }
+            let q_q2 = unsafe { dot_q2_0_q8_k_avx2(&b_q2, &y) };
+            let d_q2 = crate::quants::dot_q2_0_f32(&b_q2, &x_dq);
+            assert!((q_q2 - d_q2).abs() < 1e-3, "Q2_0 Q8K {q_q2} vs {d_q2}");
         }
     }
 }

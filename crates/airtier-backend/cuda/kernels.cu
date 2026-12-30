@@ -951,32 +951,37 @@ __global__ void k_vec_add_dev(float* dst, const float* src, int n) {
 }
 
 // Q2_0 matvec kernels (block-per-row and warp-per-row).
+// Exact llama.cpp-prism layout: QK2_0 = 64 elems / 18 bytes: f16 scale `d` at [0..2],
+// packed 2-bit codes at [2..18] (4 per byte, LSB first), signed value = ((int)q - 1) * d.
 __global__ void k_matvec_q2_0(const uint8_t* w, const float* x, float* out, int rows, int cols) {
     int r = blockIdx.x;
     if (r >= rows) return;
-    int num_blocks = cols / 32;
-    size_t row_bytes = (size_t)num_blocks * 10;
+    int num_blocks = cols / 64;
+    size_t row_bytes = (size_t)num_blocks * 18;
     const uint8_t* row = w + (size_t)r * row_bytes;
 
     int tid = threadIdx.x;
     float sum = 0.0f;
     for (int bi = tid; bi < num_blocks; bi += blockDim.x) {
-        const uint8_t* b = row + (size_t)bi * 10;
-        const uint8_t* qs = b;
-        uint16_t raw_d = (uint16_t)b[8] | ((uint16_t)b[9] << 8);
+        const uint8_t* b = row + (size_t)bi * 18;
+        uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
         float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
-        const float* xb = x + (size_t)bi * 32;
-        for (int l = 0; l < 32; l += 4) {
-            uint8_t qb = qs[l / 4];
-            int q0 = (int)(qb & 0x03);
-            int q1 = (int)((qb >> 2) & 0x03);
-            int q2 = (int)((qb >> 4) & 0x03);
-            int q3 = (int)((qb >> 6) & 0x03);
-            sum += d * (float)q0 * xb[l];
-            sum += d * (float)q1 * xb[l + 1];
-            sum += d * (float)q2 * xb[l + 2];
-            sum += d * (float)q3 * xb[l + 3];
+        const uint8_t* qs = b + 2;
+        const float* xb = x + (size_t)bi * 64;
+        float bsum = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            uint8_t qb = qs[j];
+            float q0 = (float)((int)(qb & 0x03u) - 1);
+            float q1 = (float)((int)((qb >> 2) & 0x03u) - 1);
+            float q2 = (float)((int)((qb >> 4) & 0x03u) - 1);
+            float q3 = (float)((int)((qb >> 6) & 0x03u) - 1);
+            bsum += q0 * xb[j * 4]
+                  + q1 * xb[j * 4 + 1]
+                  + q2 * xb[j * 4 + 2]
+                  + q3 * xb[j * 4 + 3];
         }
+        sum += d * bsum;
     }
     float total = block_reduce_sum_warp(sum);
     if (tid == 0) out[r] = total;
@@ -987,33 +992,236 @@ __global__ void k_matvec_q2_0_wpr(const uint8_t* w, const float* x, float* out, 
     int lane = threadIdx.x & 31;
     int r = blockIdx.x * 4 + warp;
     if (r >= rows) return;
-    int num_blocks = cols / 32;
-    size_t row_bytes = (size_t)num_blocks * 10;
+    int num_blocks = cols / 64;
+    size_t row_bytes = (size_t)num_blocks * 18;
     const uint8_t* row = w + (size_t)r * row_bytes;
 
+    // Coalesced per-warp tile staging (32 blocks = 576 bytes = 288 uint16_t = 9 uint16_t/lane).
+    // Turns 18B-strided uncoalesced byte loads into sequential coalesced 16/32-bit bursts!
+    __shared__ __align__(16) uint8_t s_row[4][576];
+    uint8_t* sb = s_row[warp];
+
     float sum = 0.0f;
-    for (int bi = lane; bi < num_blocks; bi += 32) {
-        const uint8_t* b = row + (size_t)bi * 10;
-        const uint8_t* qs = b;
-        uint16_t raw_d = (uint16_t)b[8] | ((uint16_t)b[9] << 8);
-        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
-        const float* xb = x + (size_t)bi * 32;
-        for (int l = 0; l < 32; l += 4) {
-            uint8_t qb = qs[l / 4];
-            int q0 = (int)(qb & 0x03);
-            int q1 = (int)((qb >> 2) & 0x03);
-            int q2 = (int)((qb >> 4) & 0x03);
-            int q3 = (int)((qb >> 6) & 0x03);
-            sum += d * (float)q0 * xb[l];
-            sum += d * (float)q1 * xb[l + 1];
-            sum += d * (float)q2 * xb[l + 2];
-            sum += d * (float)q3 * xb[l + 3];
+    for (int base = 0; base < num_blocks; base += 32) {
+        int cnt = num_blocks - base;
+        if (cnt > 32) cnt = 32;
+        int tile_bytes = cnt * 18;
+        const uint8_t* src = row + (size_t)base * 18;
+        if ((tile_bytes & 3) == 0 && (((uintptr_t)src) & 3) == 0) {
+            int n32 = tile_bytes >> 2;
+            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src);
+            uint32_t* d32 = reinterpret_cast<uint32_t*>(sb);
+            for (int i = lane; i < n32; i += 32) {
+                d32[i] = __ldg(&s32[i]);
+            }
+        } else {
+            int n16 = tile_bytes >> 1;
+            const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
+            uint16_t* d16 = reinterpret_cast<uint16_t*>(sb);
+            for (int i = lane; i < n16; i += 32) {
+                d16[i] = __ldg(&s16[i]);
+            }
         }
+        __syncwarp();
+
+        if (lane < cnt) {
+            const uint8_t* b = sb + lane * 18;
+            uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8);
+            float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+            const uint8_t* qs = b + 2;
+            const float4* xf4 = reinterpret_cast<const float4*>(x + (size_t)(base + lane) * 64);
+            float bsum = 0.0f;
+            float xsum = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                uint32_t qw = (uint32_t)qs[g * 4]
+                            | ((uint32_t)qs[g * 4 + 1] << 8)
+                            | ((uint32_t)qs[g * 4 + 2] << 16)
+                            | ((uint32_t)qs[g * 4 + 3] << 24);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float4 xv = __ldg(&xf4[g * 4 + k]);
+                    uint32_t qb = (qw >> (k * 8)) & 0xFFu;
+                    bsum += (float)(qb & 3u) * xv.x
+                          + (float)((qb >> 2) & 3u) * xv.y
+                          + (float)((qb >> 4) & 3u) * xv.z
+                          + (float)((qb >> 6) & 3u) * xv.w;
+                    xsum += (xv.x + xv.y) + (xv.z + xv.w);
+                }
+            }
+            sum += d * (bsum - xsum);
+        }
+        __syncwarp();
     }
-    sum = block_reduce_sum_warp(sum);
+    sum = warp_reduce_sum(sum);
     if (lane == 0) out[r] = sum;
 }
 
+// Fast on-GPU Q8_1 quantization (group 64) for Q2_0 __dp4a matvec.
+// 1 block of 64 threads per 64-element block.
+__global__ void k_quant_q8_64(const float* x, int32_t* q8_packed, float* ds, int32_t* qsums, int num_blocks) {
+    int bi = blockIdx.x;
+    if (bi >= num_blocks) return;
+    int tid = threadIdx.x; // 0..63
+    float val = x[(size_t)bi * 64 + tid];
+    float amax = fabsf(val);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    __shared__ float s_amax[2];
+    if ((tid & 31) == 0) s_amax[tid >> 5] = amax;
+    __syncthreads();
+    amax = fmaxf(s_amax[0], s_amax[1]);
+    float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(val * inv);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+
+    // Pack 4 int8 values per uint32 via warp shuffle.
+    int32_t sum = q;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    }
+    __shared__ int32_t s_sum[2];
+    if ((tid & 31) == 0) s_sum[tid >> 5] = sum;
+    __shared__ int8_t s_q[64];
+    s_q[tid] = (int8_t)q;
+    __syncthreads();
+    if (tid < 16) {
+        uint8_t q0 = (uint8_t)s_q[tid * 4];
+        uint8_t q1 = (uint8_t)s_q[tid * 4 + 1];
+        uint8_t q2 = (uint8_t)s_q[tid * 4 + 2];
+        uint8_t q3 = (uint8_t)s_q[tid * 4 + 3];
+        q8_packed[(size_t)bi * 16 + tid] = (int32_t)(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+    }
+    if (tid == 0) {
+        ds[bi] = d;
+        qsums[bi] = s_sum[0] + s_sum[1];
+    }
+}
+
+// 4-row-tiled Q2_0 x Q8_1 __dp4a kernel: coalesced uint16/uint32 staging or direct __ldg,
+// loads q8_packed/ds/qsums ONCE and reuses across 4 output rows simultaneously!
+// 1 warp (32 lanes) computes 4 rows; 4 warps/block = 16 rows/block.
+// Each lane handles a distinct 64-elem block `bi = lane, lane+32, ...`.
+__global__ void k_matvec_q2_0_dp4a_r4(
+    const uint8_t* w,
+    const int32_t* q8_packed,
+    const float* ds,
+    const int32_t* qsums,
+    float* out,
+    int rows,
+    int cols
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 4;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 64;
+    size_t row_bytes = (size_t)num_blocks * 18;
+
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    const uint8_t* r0 = w + (size_t)r_base * row_bytes;
+    const uint8_t* r1 = (r_base + 1 < rows) ? (r0 + row_bytes) : r0;
+    const uint8_t* r2 = (r_base + 2 < rows) ? (r1 + row_bytes) : r0;
+    const uint8_t* r3 = (r_base + 3 < rows) ? (r2 + row_bytes) : r0;
+
+    for (int bi = lane; bi < num_blocks; bi += 32) {
+        float d8 = __ldg(&ds[bi]);
+        int32_t qs_sum = __ldg(&qsums[bi]);
+        const int32_t* qp = q8_packed + (size_t)bi * 16;
+
+        // Preload 16 packed int32 activations into registers once for all 4 rows.
+        int32_t xv[16];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) xv[j] = __ldg(&qp[j]);
+
+        const uint16_t* b0 = reinterpret_cast<const uint16_t*>(r0 + (size_t)bi * 18);
+        const uint16_t* b1 = reinterpret_cast<const uint16_t*>(r1 + (size_t)bi * 18);
+        const uint16_t* b2 = reinterpret_cast<const uint16_t*>(r2 + (size_t)bi * 18);
+        const uint16_t* b3 = reinterpret_cast<const uint16_t*>(r3 + (size_t)bi * 18);
+
+        uint16_t hd0 = __ldg(&b0[0]), hd1 = __ldg(&b1[0]), hd2 = __ldg(&b2[0]), hd3 = __ldg(&b3[0]);
+        float d0 = __half2float(*reinterpret_cast<const __half*>(&hd0));
+        float d1 = __half2float(*reinterpret_cast<const __half*>(&hd1));
+        float d2 = __half2float(*reinterpret_cast<const __half*>(&hd2));
+        float d3 = __half2float(*reinterpret_cast<const __half*>(&hd3));
+
+        int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            uint16_t w0 = __ldg(&b0[1 + g]);
+            uint16_t w1 = __ldg(&b1[1 + g]);
+            uint16_t w2 = __ldg(&b2[1 + g]);
+            uint16_t w3 = __ldg(&b3[1 + g]);
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                uint32_t c0 = (w0 >> (k * 8)) & 0xFFu;
+                uint32_t c1 = (w1 >> (k * 8)) & 0xFFu;
+                uint32_t c2 = (w2 >> (k * 8)) & 0xFFu;
+                uint32_t c3 = (w3 >> (k * 8)) & 0xFFu;
+                int32_t u0 = (int32_t)((c0 & 3u) | (((c0 >> 2) & 3u) << 8) | (((c0 >> 4) & 3u) << 16) | (((c0 >> 6) & 3u) << 24));
+                int32_t u1 = (int32_t)((c1 & 3u) | (((c1 >> 2) & 3u) << 8) | (((c1 >> 4) & 3u) << 16) | (((c1 >> 6) & 3u) << 24));
+                int32_t u2 = (int32_t)((c2 & 3u) | (((c2 >> 2) & 3u) << 8) | (((c2 >> 4) & 3u) << 16) | (((c2 >> 6) & 3u) << 24));
+                int32_t u3 = (int32_t)((c3 & 3u) | (((c3 >> 2) & 3u) << 8) | (((c3 >> 4) & 3u) << 16) | (((c3 >> 6) & 3u) << 24));
+                int32_t xw = xv[g * 2 + k];
+                a0 = __dp4a(u0, xw, a0);
+                a1 = __dp4a(u1, xw, a1);
+                a2 = __dp4a(u2, xw, a2);
+                a3 = __dp4a(u3, xw, a3);
+            }
+        }
+        sum0 += d0 * d8 * (float)(a0 - qs_sum);
+        sum1 += d1 * d8 * (float)(a1 - qs_sum);
+        sum2 += d2 * d8 * (float)(a2 - qs_sum);
+        sum3 += d3 * d8 * (float)(a3 - qs_sum);
+    }
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    sum2 = warp_reduce_sum(sum2);
+    sum3 = warp_reduce_sum(sum3);
+    if (lane == 0) {
+        out[r_base] = sum0;
+        if (r_base + 1 < rows) out[r_base + 1] = sum1;
+        if (r_base + 2 < rows) out[r_base + 2] = sum2;
+        if (r_base + 3 < rows) out[r_base + 3] = sum3;
+    }
+}
+
+// Persistent device scratch for Q8_1 quantization (allocated lazily once).
+static int32_t* g_q8_packed = nullptr;
+static float*   g_q8_ds = nullptr;
+static int32_t* g_q8_sums = nullptr;
+static int      g_q8_blocks_cap = 0;
+
+static inline bool ensure_q8_scratch(int num_blocks) {
+    if (num_blocks <= g_q8_blocks_cap) return true;
+    if (g_q8_packed) { cudaFree(g_q8_packed); g_q8_packed = nullptr; }
+    if (g_q8_ds)     { cudaFree(g_q8_ds);     g_q8_ds = nullptr; }
+    if (g_q8_sums)   { cudaFree(g_q8_sums);   g_q8_sums = nullptr; }
+    if (cudaMalloc(&g_q8_packed, (size_t)num_blocks * 16 * sizeof(int32_t)) != cudaSuccess) return false;
+    if (cudaMalloc(&g_q8_ds,     (size_t)num_blocks * sizeof(float)) != cudaSuccess) return false;
+    if (cudaMalloc(&g_q8_sums,   (size_t)num_blocks * sizeof(int32_t)) != cudaSuccess) return false;
+    g_q8_blocks_cap = num_blocks;
+    return true;
+}
+
+extern "C" int airtier_cuda_matvec_q2_0_dp4a_dev(
+    const void* d_w, const float* d_x, float* d_out, int rows, int cols
+) {
+    int num_blocks = cols / 64;
+    if (!ensure_q8_scratch(num_blocks)) return -1;
+    k_quant_q8_64<<<num_blocks, 64, 0, g_stream>>>(d_x, g_q8_packed, g_q8_ds, g_q8_sums, num_blocks);
+    int grid = (rows + 15) / 16;
+    k_matvec_q2_0_dp4a_r4<<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, g_q8_packed, g_q8_ds, g_q8_sums, d_out, rows, cols);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+// Coalesced Q2_0 x Q8_1 __dp4a: 1 warp loads 32 blocks (576B) sequentially via uint32_t
+// or uint16_t? Actually test r4 above first!
 int airtier_cuda_h2d_async(void* d_dst, const float* h_src, size_t bytes) {
     ensure_stream_and_pinned(bytes, 0);
     memcpy(g_h_x, h_src, bytes);
@@ -1042,6 +1250,8 @@ int airtier_cuda_matvec_dev_no_host(const void* d_w, int ty_code, void* d_x, voi
         k_matvec_mxfp4_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (ty_code == GGML_IQ4_XS) {
         k_matvec_iq4_xs_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    } else if (ty_code == GGML_Q2_0 && rows >= 1024) {
+        return airtier_cuda_matvec_q2_0_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (rows >= 1024 && (ty_code == GGML_Q4_K || ty_code == GGML_Q5_K || ty_code == GGML_Q6_K)) {
         switch (ty_code) {
             case GGML_Q4_K: k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;

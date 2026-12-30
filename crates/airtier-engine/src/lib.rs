@@ -1,11 +1,13 @@
 pub mod grammar;
 pub mod moe;
 pub mod nemochonk;
+pub mod qwen35;
 pub mod speculative;
 pub mod tokenizer;
 
 pub use tokenizer::{DecodeState, GgufTokenizer, TokenizerModel};
 pub use nemochonk::{NemochonkConfig, NemochonkLayerKind};
+pub use qwen35::{PrismHadamard, Qwen35Config, Qwen35Engine};
 
 use airtier_backend::{BackendError, ComputeBackend};
 use airtier_format::{GgmlType, GgufFile, MetadataValue};
