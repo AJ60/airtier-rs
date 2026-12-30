@@ -56,6 +56,11 @@ pub struct ModelConfig {
     pub logit_scale: f32,
     pub final_logit_softcap: Option<f32>,
     pub post_norm_eps: f32,
+    /// True for models using split-half GPT-NeoX RoPE (`LLAMA_ROPE_TYPE_NEOX`: `muse-glimmer`, `qwen*`, `gemma*`, `phi3`).
+    pub use_neox_rope: bool,
+    /// Optional sliding-window attention span (tokens) when `sliding_window_pattern[layer]` is true.
+    pub sliding_window: Option<usize>,
+    pub sliding_window_pattern: Vec<bool>,
     /// Nemochonk-specific config (Some when architecture == "nemochonk").
     pub nemochonk: Option<NemochonkConfig>,
 }
@@ -162,6 +167,15 @@ impl ModelConfig {
             gguf.metadata
                 .get(&format!("{arch}.attention.key_length"))
                 .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    // Derive head_dim from blk.0.attn_q.weight output dim when key_length is omitted
+                    // (e.g. Muse-Glimmer: dim=6656, n_heads=32, q_dim=4096 -> head_dim=128).
+                    gguf.tensors
+                        .get("blk.0.attn_q.weight")
+                        .and_then(|t| t.dims.get(1).copied())
+                        .filter(|&q_dim| n_heads > 0 && q_dim % n_heads as u64 == 0)
+                        .map(|q_dim| q_dim / n_heads as u64)
+                })
                 .unwrap_or(dim as u64 / n_heads.max(1) as u64)
         };
         let max_ctx: u64 = if is_nemo {
@@ -208,14 +222,41 @@ impl ModelConfig {
             .unwrap_or(0) as usize;
         let expert_used_count = gguf
             .metadata
-            .get(&format!("nemochonk.expert_used_count"))
+            .get(&format!("{arch}.expert_used_count"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
         let logit_scale = get_f32_or("logit_scale", 1.0);
-        let final_logit_softcap = match gguf.metadata.get(&format!("nemochonk.final_logit_softcap")) {
-            Some(MetadataValue::Float32(v)) if *v > 0.0 => Some(*v),
-            Some(MetadataValue::Float64(v)) if *v > 0.0 => Some(*v as f32),
-            _ => None,
+        let final_logit_softcap = gguf
+            .metadata
+            .get(&format!("{arch}.final_logit_softcapping"))
+            .or_else(|| gguf.metadata.get(&format!("{arch}.final_logit_softcap")))
+            .and_then(|v| match v {
+                MetadataValue::Float32(x) if *x > 0.0 => Some(*x),
+                MetadataValue::Float64(x) if *x > 0.0 => Some(*x as f32),
+                _ => None,
+            });
+
+        let use_neox_rope = matches!(
+            arch.as_str(),
+            "qwen2" | "qwen3" | "qwen35" | "qwen4exp" | "gemma" | "gemma2" | "gemma3" | "phi3"
+        );
+        let post_norm_eps = if arch == "muse-glimmer" {
+            1e-8f32
+        } else {
+            get_f32_or("attention.layer_norm_rms_epsilon", 1e-5)
+        };
+        let sliding_window = gguf
+            .metadata
+            .get(&format!("{arch}.attention.sliding_window"))
+            .and_then(|v| v.as_u64())
+            .filter(|&w| w > 0)
+            .map(|w| w as usize);
+        let sliding_window_pattern = match gguf.metadata.get(&format!("{arch}.attention.sliding_window_pattern")) {
+            Some(MetadataValue::Array(items)) => items
+                .iter()
+                .map(|v| matches!(v, MetadataValue::Bool(true)))
+                .collect(),
+            _ => Vec::new(),
         };
 
         let nemochonk = if arch == "nemochonk" {
@@ -236,13 +277,16 @@ impl ModelConfig {
             max_ctx: max_ctx as usize,
             rope_theta: get_f32_or("rope.freq_base", 10_000.0),
             rms_norm_eps: get_f32_or("attention.layer_norm_rms_epsilon", 1e-5),
-            post_norm_eps: get_f32_or("attention.layer_norm_rms_epsilon", 1e-5),
+            post_norm_eps,
             eos_token_id,
             bos_token_id,
             expert_count,
             expert_used_count,
             logit_scale,
             final_logit_softcap,
+            use_neox_rope,
+            sliding_window,
+            sliding_window_pattern,
             nemochonk,
         })
     }
@@ -557,6 +601,7 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 format!("{prefix}.attn_q.weight"),
                 format!("{prefix}.attn_k.weight"),
                 format!("{prefix}.attn_v.weight"),
+                format!("{prefix}.attn_gate.weight"),
                 format!("{prefix}.attn_output.weight"),
                 format!("{prefix}.ffn_gate.weight"),
                 format!("{prefix}.ffn_up.weight"),
@@ -667,6 +712,12 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
         let mut v_tmp = vec![0.0f32; kv_dim];
 
         self.load_embedding(token_id, &mut x)?;
+        if cfg.architecture == "muse-glimmer" {
+            let ones = vec![1.0f32; cfg.dim];
+            let mut normed = vec![0.0f32; cfg.dim];
+            self.backend.rmsnorm(&x, &ones, cfg.rms_norm_eps, &mut normed)?;
+            x.copy_from_slice(&normed);
+        }
 
         for layer in 0..cfg.n_layers {
             let slot = self.staging_ring.start_prefetch(layer);
@@ -698,11 +749,13 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 None => {} // fall through to regular path
             }
 
-            let norm_w = self.tensor_f32(&format!("blk.{layer}.attn_norm.weight"))?;
+            let norm_w = &self.layer_cache[layer].attn_norm;
             self.backend
-                .rmsnorm(&x, &norm_w, cfg.rms_norm_eps, &mut x_norm)?;
+                .rmsnorm(&x, norm_w, cfg.rms_norm_eps, &mut x_norm)?;
 
             let q_name = format!("blk.{layer}.attn_q.weight");
+            let k_name = format!("blk.{layer}.attn_k.weight");
+            let v_name = format!("blk.{layer}.attn_v.weight");
             let q_info = self
                 .gguf
                 .tensors
@@ -712,6 +765,31 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 .gguf
                 .tensor_bytes(&q_name)
                 .ok_or_else(|| EngineError::MissingTensor(q_name.clone()))?;
+            let k_info = self
+                .gguf
+                .tensors
+                .get(&k_name)
+                .ok_or_else(|| EngineError::MissingTensor(k_name.clone()))?;
+            let k_raw = self
+                .gguf
+                .tensor_bytes(&k_name)
+                .ok_or_else(|| EngineError::MissingTensor(k_name.clone()))?;
+            let v_info = self
+                .gguf
+                .tensors
+                .get(&v_name)
+                .ok_or_else(|| EngineError::MissingTensor(v_name.clone()))?;
+            let v_raw = self
+                .gguf
+                .tensor_bytes(&v_name)
+                .ok_or_else(|| EngineError::MissingTensor(v_name.clone()))?;
+
+            // Use resident-layer VRAM path first (avoids double-uploading weights into CudaCache).
+            let mut attn_gate_buf = if self.layer_cache[layer].has_attn_gate {
+                vec![0.0f32; q_dim]
+            } else {
+                Vec::new()
+            };
             self.matvec_resident_or_fallback(
                 &format!("blk.{layer}"),
                 &q_name,
@@ -722,17 +800,6 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 &x_norm,
                 &mut q,
             )?;
-
-            let k_name = format!("blk.{layer}.attn_k.weight");
-            let k_info = self
-                .gguf
-                .tensors
-                .get(&k_name)
-                .ok_or_else(|| EngineError::MissingTensor(k_name.clone()))?;
-            let k_raw = self
-                .gguf
-                .tensor_bytes(&k_name)
-                .ok_or_else(|| EngineError::MissingTensor(k_name.clone()))?;
             self.matvec_resident_or_fallback(
                 &format!("blk.{layer}"),
                 &k_name,
@@ -743,17 +810,6 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 &x_norm,
                 &mut k,
             )?;
-
-            let v_name = format!("blk.{layer}.attn_v.weight");
-            let v_info = self
-                .gguf
-                .tensors
-                .get(&v_name)
-                .ok_or_else(|| EngineError::MissingTensor(v_name.clone()))?;
-            let v_raw = self
-                .gguf
-                .tensor_bytes(&v_name)
-                .ok_or_else(|| EngineError::MissingTensor(v_name.clone()))?;
             self.matvec_resident_or_fallback(
                 &format!("blk.{layer}"),
                 &v_name,
@@ -764,32 +820,116 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 &x_norm,
                 &mut v,
             )?;
+            if !attn_gate_buf.is_empty() {
+                let ag_name = format!("blk.{layer}.attn_gate.weight");
+                if let (Some(ag_info), Some(ag_raw)) = (
+                    self.gguf.tensors.get(&ag_name),
+                    self.gguf.tensor_bytes(&ag_name),
+                ) {
+                    self.matvec_resident_or_fallback(
+                        &format!("blk.{layer}"),
+                        &ag_name,
+                        ag_raw,
+                        ag_info.ggml_type,
+                        q_dim,
+                        cfg.dim,
+                        &x_norm,
+                        &mut attn_gate_buf,
+                    )?;
+                } else {
+                    attn_gate_buf.clear();
+                }
+            }
 
-            self.backend.rope(&mut q, cfg.head_dim, pos, cfg.rope_theta);
-            self.backend.rope(&mut k, cfg.head_dim, pos, cfg.rope_theta);
+            // Apply optional per-head Q/K RMSNorm before RoPE (e.g. Qwen3 / Muse-Glimmer).
+            if let Some(ref qn) = self.layer_cache[layer].attn_q_norm {
+                if qn.len() == cfg.head_dim {
+                    let mut tmp = vec![0.0f32; cfg.head_dim];
+                    for h in 0..cfg.n_heads {
+                        let hs = &mut q[h * cfg.head_dim..(h + 1) * cfg.head_dim];
+                        self.backend.rmsnorm(hs, qn, cfg.rms_norm_eps, &mut tmp)?;
+                        hs.copy_from_slice(&tmp);
+                    }
+                }
+            }
+            if let Some(ref kn) = self.layer_cache[layer].attn_k_norm {
+                if kn.len() == cfg.head_dim {
+                    let mut tmp = vec![0.0f32; cfg.head_dim];
+                    for h in 0..cfg.n_kv_heads {
+                        let hs = &mut k[h * cfg.head_dim..(h + 1) * cfg.head_dim];
+                        self.backend.rmsnorm(hs, kn, cfg.rms_norm_eps, &mut tmp)?;
+                        hs.copy_from_slice(&tmp);
+                    }
+                }
+            }
+
+            let is_swa = cfg
+                .sliding_window_pattern
+                .get(layer)
+                .copied()
+                .unwrap_or(!cfg.sliding_window_pattern.is_empty());
+            let apply_rope = if cfg.architecture == "muse-glimmer" {
+                is_swa
+            } else {
+                true
+            };
+            if apply_rope {
+                if cfg.use_neox_rope {
+                    rope_neox_inplace(&mut q, cfg.head_dim, pos, cfg.rope_theta);
+                    rope_neox_inplace(&mut k, cfg.head_dim, pos, cfg.rope_theta);
+                } else {
+                    self.backend.rope(&mut q, cfg.head_dim, pos, cfg.rope_theta);
+                    self.backend.rope(&mut k, cfg.head_dim, pos, cfg.rope_theta);
+                }
+            }
 
             self.kv_cache.write_kv(block_table, layer, pos, &k, &v)?;
 
+            // Single-decode GQA attention (with optional sliding window): decode each cached K/V
+            // vector ONCE per position `t` instead of `n_heads` times (up to 32x less KV decode!).
             let scale = 1.0 / (cfg.head_dim as f32).sqrt();
             attn_out.fill(0.0);
-            let mut scores = vec![0.0f32; pos + 1];
-            for h in 0..cfg.n_heads {
-                let kv_h = h / kv_group;
-                let q_head = &q[h * cfg.head_dim..(h + 1) * cfg.head_dim];
-                for t in 0..=pos {
-                    self.kv_cache.read_k(block_table, layer, t, &mut k_tmp)?;
+            let start_t = if is_swa {
+                cfg.sliding_window
+                    .map(|w| (pos + 1).saturating_sub(w))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let att_len = (pos + 1) - start_t;
+            let mut all_scores = vec![0.0f32; cfg.n_heads * att_len];
+            for (idx, t) in (start_t..=pos).enumerate() {
+                self.kv_cache.read_k(block_table, layer, t, &mut k_tmp)?;
+                for h in 0..cfg.n_heads {
+                    let kv_h = h / kv_group;
+                    let q_head = &q[h * cfg.head_dim..(h + 1) * cfg.head_dim];
                     let k_head = &k_tmp[kv_h * cfg.head_dim..(kv_h + 1) * cfg.head_dim];
                     let dot: f32 = q_head.iter().zip(k_head.iter()).map(|(a, b)| a * b).sum();
-                    scores[t] = dot * scale;
+                    all_scores[h * att_len + idx] = dot * scale;
                 }
-                self.backend.softmax(&mut scores);
-                let out_head = &mut attn_out[h * cfg.head_dim..(h + 1) * cfg.head_dim];
-                for (t, &w) in scores.iter().enumerate() {
-                    self.kv_cache.read_v(block_table, layer, t, &mut v_tmp)?;
-                    let v_head = &v_tmp[kv_h * cfg.head_dim..(kv_h + 1) * cfg.head_dim];
-                    for d in 0..cfg.head_dim {
-                        out_head[d] += w * v_head[d];
+            }
+            for h in 0..cfg.n_heads {
+                self.backend.softmax(&mut all_scores[h * att_len..(h + 1) * att_len]);
+            }
+            for (idx, t) in (start_t..=pos).enumerate() {
+                self.kv_cache.read_v(block_table, layer, t, &mut v_tmp)?;
+                for h in 0..cfg.n_heads {
+                    let w = all_scores[h * att_len + idx];
+                    if w > 0.0 {
+                        let kv_h = h / kv_group;
+                        let v_head = &v_tmp[kv_h * cfg.head_dim..(kv_h + 1) * cfg.head_dim];
+                        let out_head = &mut attn_out[h * cfg.head_dim..(h + 1) * cfg.head_dim];
+                        for d in 0..cfg.head_dim {
+                            out_head[d] += w * v_head[d];
+                        }
                     }
+                }
+            }
+
+            // Optional gated attention (`attn_out *= sigmoid(attn_gate)`).
+            if !attn_gate_buf.is_empty() {
+                for i in 0..q_dim {
+                    attn_out[i] *= 1.0 / (1.0 + (-attn_gate_buf[i]).exp());
                 }
             }
 
@@ -813,14 +953,27 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 &attn_out,
                 &mut proj_out,
             )?;
-            for i in 0..cfg.dim {
-                x[i] += proj_out[i];
+            if !self.layer_cache[layer].post_attention_norm.is_empty() {
+                self.backend.rmsnorm(
+                    &proj_out,
+                    &self.layer_cache[layer].post_attention_norm,
+                    cfg.post_norm_eps,
+                    &mut x_norm,
+                )?;
+                for i in 0..cfg.dim {
+                    x[i] += x_norm[i];
+                }
+            } else {
+                for i in 0..cfg.dim {
+                    x[i] += proj_out[i];
+                }
             }
 
-            // SwiGLU FFN
+            // SwiGLU FFN (batch gate + up sharing `x_norm` into ONE sync!)
             self.backend.rmsnorm(&x, &self.layer_cache[layer].ffn_norm, cfg.rms_norm_eps, &mut x_norm)?;
 
             let gate_name = format!("blk.{layer}.ffn_gate.weight");
+            let up_name = format!("blk.{layer}.ffn_up.weight");
             let gate_info = self
                 .gguf
                 .tensors
@@ -830,6 +983,15 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 .gguf
                 .tensor_bytes(&gate_name)
                 .ok_or_else(|| EngineError::MissingTensor(gate_name.clone()))?;
+            let up_info = self
+                .gguf
+                .tensors
+                .get(&up_name)
+                .ok_or_else(|| EngineError::MissingTensor(up_name.clone()))?;
+            let up_raw = self
+                .gguf
+                .tensor_bytes(&up_name)
+                .ok_or_else(|| EngineError::MissingTensor(up_name.clone()))?;
             self.matvec_resident_or_fallback(
                 &format!("blk.{layer}"),
                 &gate_name,
@@ -840,17 +1002,6 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 &x_norm,
                 &mut gate,
             )?;
-
-            let up_name = format!("blk.{layer}.ffn_up.weight");
-            let up_info = self
-                .gguf
-                .tensors
-                .get(&up_name)
-                .ok_or_else(|| EngineError::MissingTensor(up_name.clone()))?;
-            let up_raw = self
-                .gguf
-                .tensor_bytes(&up_name)
-                .ok_or_else(|| EngineError::MissingTensor(up_name.clone()))?;
             self.matvec_resident_or_fallback(
                 &format!("blk.{layer}"),
                 &up_name,
@@ -884,8 +1035,15 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
                 &act,
                 &mut proj_out,
             )?;
-            for i in 0..cfg.dim {
-                x[i] += proj_out[i];
+            if let Some(ref pfn) = self.layer_cache[layer].post_ffw_norm {
+                self.backend.rmsnorm(&proj_out, pfn, cfg.post_norm_eps, &mut x_norm)?;
+                for i in 0..cfg.dim {
+                    x[i] += x_norm[i];
+                }
+            } else {
+                for i in 0..cfg.dim {
+                    x[i] += proj_out[i];
+                }
             }
         }
 
@@ -918,7 +1076,36 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
             &x_norm,
             &mut logits,
         )?;
+        if cfg.logit_scale != 1.0 {
+            let s = cfg.logit_scale;
+            for v in &mut logits {
+                *v *= s;
+            }
+        }
+        if let Some(cap) = cfg.final_logit_softcap {
+            let inv_cap = 1.0 / cap;
+            for v in &mut logits {
+                *v = cap * (*v * inv_cap).tanh();
+            }
+        }
         Ok(logits)
+    }
+}
+
+/// Split-half GPT-NeoX RoPE (`LLAMA_ROPE_TYPE_NEOX`: pairs `(i, i + head_dim/2)`),
+/// required by `muse-glimmer`, `qwen2`/`qwen3`/`qwen35`/`qwen4exp`, `gemma*`, and `phi3`.
+#[inline]
+fn rope_neox_inplace(qk: &mut [f32], head_dim: usize, pos: usize, theta_base: f32) {
+    let half = head_dim / 2;
+    for head in qk.chunks_exact_mut(head_dim) {
+        for i in 0..half {
+            let freq = theta_base.powf(-((2 * i) as f32) / (head_dim as f32));
+            let (sin, cos) = ((pos as f32) * freq).sin_cos();
+            let x0 = head[i];
+            let x1 = head[i + half];
+            head[i] = x0 * cos - x1 * sin;
+            head[i + half] = x0 * sin + x1 * cos;
+        }
     }
 }
 
