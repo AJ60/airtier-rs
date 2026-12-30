@@ -78,6 +78,7 @@ pub enum DynamicBackend {
     Cuda(cuda::CudaBackend),
 }
 
+#[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
 impl ComputeBackend for DynamicBackend {
     fn rmsnorm(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<(), BackendError> {
         match self {
@@ -1271,6 +1272,54 @@ pub fn matvec_serial(
         _ => return CpuBackend::new().matvec(weight, weight_type, rows, cols, x, out),
     }
     Ok(())
+}
+
+/// Single-threaded matvec reusing a caller-supplied pre-quantized `Q8KRow`
+/// (eliminates redundant `quantize_row_q8_k` calls & heap allocations across MoE row slices).
+pub fn matvec_q8k_serial(
+    weight: &[u8],
+    weight_type: GgmlType,
+    rows: usize,
+    cols: usize,
+    x_f32: &[f32],
+    y_q8k: &iq_quants::Q8KRow,
+    out: &mut [f32],
+) -> Result<(), BackendError> {
+    let row_bytes = validated_row_bytes(weight_type, rows, cols, weight, x_f32, out)?;
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = iq_quants::has_avx2_fma();
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        match weight_type {
+            GgmlType::IQ2XXS => {
+                for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                    *dst = unsafe { iq_quants::dot_iq2_xxs_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k) };
+                }
+                return Ok(());
+            }
+            GgmlType::IQ2XS => {
+                for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                    *dst = unsafe { iq_quants::dot_iq2_xs_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k) };
+                }
+                return Ok(());
+            }
+            GgmlType::IQ2S => {
+                for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                    *dst = unsafe { iq_quants::dot_iq2_s_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k) };
+                }
+                return Ok(());
+            }
+            GgmlType::IQ1S => {
+                for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                    *dst = unsafe { iq_quants::dot_iq1_s_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k) };
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let _ = y_q8k;
+    matvec_serial(weight, weight_type, rows, cols, x_f32, out)
 }
 
 /// Single-threaded multi-X matmul reading each quantized weight row ONCE across `xs`.

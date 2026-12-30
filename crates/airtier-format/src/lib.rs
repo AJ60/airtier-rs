@@ -233,6 +233,8 @@ pub struct GgufSummary {
 /// Zero-copy memory-mapped GGUF v2/v3 file.
 pub struct GgufFile {
     mmap: Mmap,
+    extra_shards: Vec<GgufFile>,
+    tensor_to_shard: BTreeMap<String, usize>,
     pub version: u32,
     pub alignment: u64,
     pub data_offset: usize,
@@ -246,6 +248,29 @@ impl GgufFile {
         // Safety: GGUF files are read-only immutable model artifacts.
         let mmap = unsafe { Mmap::map(&file)? };
         Self::parse_mmap(mmap)
+    }
+
+    /// Open a single GGUF or automatically attach sibling split shards (`*-00001-of-NNNNN.gguf`)
+    /// so every downstream engine and server transparently accesses all tensors via `tensor_bytes`.
+    pub fn open_auto_split<P: AsRef<Path>>(path: P) -> Result<Self, FormatError> {
+        let paths = discover_split_parts(path.as_ref());
+        let mut primary = Self::open(&paths[0])?;
+        for (extra_idx, extra_path) in paths.iter().skip(1).enumerate() {
+            let shard = Self::open(extra_path)?;
+            for (name, info) in &shard.tensors {
+                if !primary.tensors.contains_key(name) {
+                    primary.tensors.insert(name.clone(), info.clone());
+                    primary.tensor_to_shard.insert(name.clone(), extra_idx);
+                }
+            }
+            primary.extra_shards.push(shard);
+        }
+        Ok(primary)
+    }
+
+    /// Number of GGUF shard files backing this handle (1 for single-file models).
+    pub fn shard_count(&self) -> usize {
+        1 + self.extra_shards.len()
     }
 
     fn parse_mmap(mmap: Mmap) -> Result<Self, FormatError> {
@@ -332,6 +357,8 @@ impl GgufFile {
 
         Ok(Self {
             mmap,
+            extra_shards: Vec::new(),
+            tensor_to_shard: BTreeMap::new(),
             version,
             alignment,
             data_offset,
@@ -340,8 +367,11 @@ impl GgufFile {
         })
     }
 
-    /// Zero-copy slice view into a tensor's raw bytes inside the mmap.
+    /// Zero-copy slice view into a tensor's raw bytes inside the mmap (or attached split shard).
     pub fn tensor_bytes(&self, name: &str) -> Option<&[u8]> {
+        if let Some(&shard_idx) = self.tensor_to_shard.get(name) {
+            return self.extra_shards.get(shard_idx)?.tensor_bytes(name);
+        }
         let info = self.tensors.get(name)?;
         let start = self.data_offset + info.offset as usize;
         let end = start + info.byte_len as usize;
@@ -813,5 +843,38 @@ mod tests {
         let err = open_err(&tmp);
         let _ = std::fs::remove_file(&tmp);
         assert!(matches!(err, FormatError::UnexpectedEof(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn open_auto_split_merges_two_synthetic_shards() {
+        let dir = std::env::temp_dir().join(format!("airtier_split_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let make_shard = |name: &str, val: f32| {
+            let mut b = gguf_header(1, 0);
+            write_gguf_string(&mut b, name);
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&4u64.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // F32
+            b.extend_from_slice(&0u64.to_le_bytes());
+            while b.len() % 32 != 0 {
+                b.push(0);
+            }
+            for _ in 0..4 {
+                b.extend_from_slice(&val.to_le_bytes());
+            }
+            b
+        };
+        let p1 = dir.join("model-00001-of-00002.gguf");
+        let p2 = dir.join("model-00002-of-00002.gguf");
+        std::fs::write(&p1, make_shard("a.weight", 1.5)).unwrap();
+        std::fs::write(&p2, make_shard("b.weight", -2.25)).unwrap();
+        let g = GgufFile::open_auto_split(&p1).unwrap();
+        assert_eq!(g.shard_count(), 2);
+        assert_eq!(g.tensors.len(), 2);
+        let a = f32::from_le_bytes(g.tensor_bytes("a.weight").unwrap()[0..4].try_into().unwrap());
+        let b = f32::from_le_bytes(g.tensor_bytes("b.weight").unwrap()[0..4].try_into().unwrap());
+        assert_eq!(a, 1.5);
+        assert_eq!(b, -2.25);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

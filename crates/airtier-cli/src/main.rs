@@ -392,8 +392,11 @@ fn main() -> Result<()> {
             chat,
             system,
         } => {
-            let gguf = GgufFile::open(&path)
+            let gguf = GgufFile::open_auto_split(&path)
                 .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
+            if gguf.shard_count() > 1 {
+                eprintln!("[airtier] opened {} split GGUF shards", gguf.shard_count());
+            }
             let kv_precision = parse_kv_precision(&kv_dtype)?;
             log_saved_profile();
             if !temp.is_finite() || temp < 0.0 {
@@ -412,6 +415,7 @@ fn main() -> Result<()> {
             #[cfg(not(feature = "cuda"))]
             let _ = vram_mb;
             let backend = parse_backend(&backend)?;
+            #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
             let experts_only = vram_policy_experts_only(&vram_policy)?;
             let spec_mode = parse_spec_mode(&speculative, draft_k)?;
             if system.is_some() && !chat {
@@ -1188,9 +1192,12 @@ fn main() -> Result<()> {
             conversation_idle_seconds,
         } => {
             let gguf = Box::leak(Box::new(
-                GgufFile::open(&path)
+                GgufFile::open_auto_split(&path)
                     .with_context(|| format!("failed to open GGUF file {}", path.display()))?,
             ));
+            if gguf.shard_count() > 1 {
+                eprintln!("[airtier] opened {} split GGUF shards", gguf.shard_count());
+            }
             log_saved_profile();
             let kv_precision = parse_kv_precision(&kv_dtype)?;
             let _spec_mode = parse_spec_mode(&speculative, draft_k)?;
@@ -1207,6 +1214,7 @@ fn main() -> Result<()> {
             #[cfg(not(feature = "cuda"))]
             let _ = vram_mb;
             let backend = parse_backend(&backend)?;
+            #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
             let experts_only = vram_policy_experts_only(&vram_policy)?;
             #[cfg(feature = "cuda")]
             let mut cuda_opt: Option<airtier_backend::cuda::CudaBackend> = None;

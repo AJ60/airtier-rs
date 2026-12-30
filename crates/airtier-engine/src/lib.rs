@@ -2741,6 +2741,16 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 let d_row_bytes = (exp_ffn as u64 / d_be * d_bb) as usize;
                 let n_cpu = cpu_slots.len();
 
+                // Pre-quantize latent_in ONCE per layer for all IQ2_*/IQ1_S CPU up-projection slices.
+                let lat_is_iq = matches!(
+                    ui.ggml_type,
+                    GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
+                );
+                let latent_q8k = if lat_is_iq {
+                    Some(airtier_backend::iq_quants::quantize_row_q8_k(&latent_in))
+                } else {
+                    None
+                };
                 // Load-balanced parallel MoE fan-out across ALL CPU threads for non-VRAM experts.
                 // Choose enough row slices per expert so every thread gets several tasks
                 // (avoids the 24-task-on-16-thread two-wave imbalance from a fixed 4 slices).
@@ -2762,17 +2772,46 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         let eid = cpu_slots[cidx].1;
                         let u_off = eid * us + row_start * u_row_bytes;
                         let u_s = &ub[u_off..u_off + rows * u_row_bytes];
-                        let _ = airtier_backend::matvec_serial(
-                            u_s,
-                            ui.ggml_type,
-                            rows,
-                            latent_dim,
-                            &latent_in,
-                            &mut h_slice[..rows],
-                        );
+                        if let Some(ref y) = latent_q8k {
+                            let _ = airtier_backend::matvec_q8k_serial(
+                                u_s,
+                                ui.ggml_type,
+                                rows,
+                                latent_dim,
+                                &latent_in,
+                                y,
+                                &mut h_slice[..rows],
+                            );
+                        } else {
+                            let _ = airtier_backend::matvec_serial(
+                                u_s,
+                                ui.ggml_type,
+                                rows,
+                                latent_dim,
+                                &latent_in,
+                                &mut h_slice[..rows],
+                            );
+                        }
                         relu2_inplace(&mut h_slice[..rows]);
                     });
 
+                // Pre-quantize each expert's ReLU² hidden vector ONCE for all down-projection slices.
+                let dn_is_iq = matches!(
+                    di.ggml_type,
+                    GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
+                );
+                let h_q8k: Vec<airtier_backend::iq_quants::Q8KRow> = if dn_is_iq {
+                    (0..n_cpu)
+                        .into_par_iter()
+                        .map(|cidx| {
+                            airtier_backend::iq_quants::quantize_row_q8_k(
+                                &h_all[cidx * exp_ffn..(cidx + 1) * exp_ffn],
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let dn_slices_per_exp = up_slices_per_exp;
                 let dn_chunk_rows = (latent_dim + dn_slices_per_exp - 1) / dn_slices_per_exp;
                 let dn_chunks_per_exp = (latent_dim + dn_chunk_rows - 1) / dn_chunk_rows;
@@ -2791,14 +2830,26 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         let d_off = eid * ds + row_start * d_row_bytes;
                         let d_s = &db[d_off..d_off + rows * d_row_bytes];
                         let h_ref = &h_all[cidx * exp_ffn..(cidx + 1) * exp_ffn];
-                        let _ = airtier_backend::matvec_serial(
-                            d_s,
-                            di.ggml_type,
-                            rows,
-                            exp_ffn,
-                            h_ref,
-                            &mut eo_slice[..rows],
-                        );
+                        if dn_is_iq {
+                            let _ = airtier_backend::matvec_q8k_serial(
+                                d_s,
+                                di.ggml_type,
+                                rows,
+                                exp_ffn,
+                                h_ref,
+                                &h_q8k[cidx],
+                                &mut eo_slice[..rows],
+                            );
+                        } else {
+                            let _ = airtier_backend::matvec_serial(
+                                d_s,
+                                di.ggml_type,
+                                rows,
+                                exp_ffn,
+                                h_ref,
+                                &mut eo_slice[..rows],
+                            );
+                        }
                     });
 
                 for (cidx, &(slot, _)) in cpu_slots.iter().enumerate() {

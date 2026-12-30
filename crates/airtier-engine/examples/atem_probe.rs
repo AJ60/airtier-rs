@@ -29,6 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // only active when built with `--features cuda`). `ATEM_PROBE_VRAM_MB` overrides the 3 GiB
     // budget (clamped to free VRAM by CudaBackend).
     let backend_choice = std::env::var("ATEM_PROBE_BACKEND").unwrap_or_default();
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
     let cuda_requested =
         backend_choice.eq_ignore_ascii_case("cuda") || backend_choice.eq_ignore_ascii_case("auto");
     #[cfg(feature = "cuda")]
