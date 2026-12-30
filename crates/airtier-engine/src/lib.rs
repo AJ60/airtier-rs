@@ -796,15 +796,20 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
     }
 }
 
-/// Nemochonk engine: handles hybrid Mamba2 + Sparse MLA + MoE architecture.
+/// Nemochonk engine: real hybrid Gated DeltaProduct (GDP) + Sparse MLA/MQA + Latent MoE +
+/// Hyper-Connections (`n_hc = 3`) architecture matching `NemoChonk-Nano-95B-A7B-Preview`.
 pub struct NemochonkEngine<'a, B: ComputeBackend> {
     gguf: &'a GgufFile,
     config: ModelConfig,
     nemo_cfg: NemochonkConfig,
     backend: B,
     kv_cache: PagedKvCache,
+    /// Per-layer Gated DeltaProduct recurrent matrix state `[n_heads][k_dim * v_dim]`.
     ssm_states: Vec<Vec<f32>>,
+    /// Per-layer depthwise causal conv1d ring buffer `[(conv_kernel - 1) * conv_ch]`.
     conv_states: Vec<Vec<f32>>,
+    /// Per-layer KV cache index mapping (only attention layers consume KV pages).
+    attn_layer_map: Vec<Option<usize>>,
 }
 
 impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
@@ -820,67 +825,61 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             .clone()
             .ok_or_else(|| EngineError::InvalidConfig("Nemochonk config missing".into()))?;
 
-        let kv_dim = config.n_kv_heads * config.head_dim;
+        // Map only Sparse MLA/MQA attention layers into compact RAM KV cache pages.
+        let mut attn_layer_map = vec![None; nemo_cfg.n_layers];
+        let mut n_attn_layers = 0usize;
+        for (i, &k) in nemo_cfg.layer_kinds.iter().enumerate() {
+            if matches!(
+                k,
+                NemochonkLayerKind::SparseMlaDense | NemochonkLayerKind::SparseMlaMoe
+            ) {
+                attn_layer_map[i] = Some(n_attn_layers);
+                n_attn_layers += 1;
+            }
+        }
+        let kv_dim = 256usize; // 1 KV head * 256 head_dim for MQA attention layers
         let kv_cache = PagedKvCache::new(
-            config.n_layers,
+            n_attn_layers.max(1),
             kv_dim,
             max_tokens.min(config.max_ctx),
             DEFAULT_BLOCK_SIZE,
             kv_precision,
         );
 
+        let n_ssm_heads = nemo_cfg.ssm_time_step_rank.max(1);
+        let ssm_k_dim = nemo_cfg.ssm_state_size.max(128);
+        let ssm_v_dim = (nemo_cfg.ssm_inner_size / n_ssm_heads).max(1);
+        let conv_kernel = nemo_cfg.ssm_conv_kernel.max(1);
+
         let mut ssm_states = Vec::with_capacity(nemo_cfg.n_layers);
         let mut conv_states = Vec::with_capacity(nemo_cfg.n_layers);
-        for _layer in 0..nemo_cfg.n_layers {
-            let state_size = nemo_cfg.ssm_state_size;
-            let n_groups = nemo_cfg.dim / state_size;
-            let ssm_state_len = n_groups * state_size;
-            ssm_states.push(vec![0.0f32; ssm_state_len]);
-
-            let conv_kernel = nemo_cfg.ssm_conv_kernel;
-            let d_ssm = nemo_cfg.ssm_inner_size;
-            conv_states.push(vec![0.0f32; (conv_kernel - 1) * d_ssm]);
-        }
-
-        // Upload per-layer tensors to the backend (resident layer cache).
-        for layer in 0..nemo_cfg.n_layers {
-            let prefix = format!("blk.{layer}");
-            let upload_names = [
-                format!("{prefix}.attn_q.weight"),
-                format!("{prefix}.attn_k.weight"),
-                format!("{prefix}.attn_v.weight"),
-                format!("{prefix}.attn_output.weight"),
-                format!("{prefix}.ffn_gate.weight"),
-                format!("{prefix}.ffn_up.weight"),
-                format!("{prefix}.ffn_down.weight"),
-                format!("{prefix}.attn_norm.weight"),
-                format!("{prefix}.ffn_norm.weight"),
-            ];
-            let mut upload_list: Vec<(String, Vec<u8>, GgmlType)> = Vec::new();
-            for tn in &upload_names {
-                if let Some(info) = gguf.tensors.get(tn) {
-                    if let Some(raw) = gguf.tensor_bytes(tn) {
-                        upload_list.push((tn.clone(), raw.to_vec(), info.ggml_type));
-                    }
-                }
-            }
-            if !upload_list.is_empty() {
-                let refs: Vec<(String, &[u8], GgmlType)> = upload_list
-                    .iter()
-                    .map(|(n, b, t)| (n.clone(), b.as_slice(), *t))
-                    .collect();
-                backend.upload_layer(&prefix, &refs);
+        for (layer, &kind) in nemo_cfg.layer_kinds.iter().enumerate() {
+            if matches!(
+                kind,
+                NemochonkLayerKind::Mamba2Dense | NemochonkLayerKind::Mamba2Moe
+            ) {
+                ssm_states.push(vec![0.0f32; n_ssm_heads * ssm_k_dim * ssm_v_dim]);
+                let conv_ch = gguf
+                    .tensors
+                    .get(&format!("blk.{layer}.ssm_conv1d.weight"))
+                    .map(|t| t.dims[1] as usize)
+                    .unwrap_or(nemo_cfg.ssm_inner_size);
+                conv_states.push(vec![0.0f32; conv_kernel.saturating_sub(1) * conv_ch]);
+            } else {
+                ssm_states.push(Vec::new());
+                conv_states.push(Vec::new());
             }
         }
 
         Ok(Self {
             gguf,
-            config: config.clone(),
-            nemo_cfg: nemo_cfg.clone(),
+            config,
+            nemo_cfg,
             backend,
             kv_cache,
             ssm_states,
             conv_states,
+            attn_layer_map,
         })
     }
 
@@ -890,130 +889,141 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         token_id: u32,
         pos: usize,
     ) -> Result<Vec<f32>, EngineError> {
-        // Copy all config values out upfront so we don't hold immutable borrows of self
-        // during the mutable borrows inside the loop.
         let dim = self.config.dim;
-        let ffn_dim = self.config.ffn_dim;
         let rms_norm_eps = self.config.rms_norm_eps;
         let vocab_size = self.config.vocab_size;
-        let (n_layers, layer_kinds) = {
-            let nc = &self.nemo_cfg;
-            (nc.n_layers, nc.layer_kinds.clone())
-        };
+        let n_hc = self.nemo_cfg.hyper_connection_count.max(1);
+        let n_layers = self.nemo_cfg.n_layers;
+        let layer_kinds = self.nemo_cfg.layer_kinds.clone();
 
+        // Initialize multi-stream hyper-connection residual state by replicating embedding.
+        let mut emb = vec![0.0f32; dim];
+        self.load_embedding(token_id, &mut emb)?;
+        let mut hc_streams = vec![emb.clone(); n_hc];
         let mut x = vec![0.0f32; dim];
         let mut x_norm = vec![0.0f32; dim];
-        let mut x_out = vec![0.0f32; dim];
-
-        self.load_embedding(token_id, &mut x)?;
+        let mut sub_out = vec![0.0f32; dim];
 
         for layer in 0..n_layers {
+            // --- Sublayer 1: Sequence mixer (Gated DeltaProduct SSM or MQA Sparse Attention) ---
+            let hc_attn_read = tensor_f32_or_uniform(
+                self.gguf,
+                &format!("blk.{layer}.hc_attn_read.weight"),
+                n_hc,
+            );
+            hc_read_streams(&hc_streams, &hc_attn_read, &mut x);
+            let attn_norm = self.norm_or_ones(&format!("blk.{layer}.attn_norm.weight"), dim);
+            self.backend
+                .rmsnorm(&x, &attn_norm, rms_norm_eps, &mut x_norm)?;
+
             match layer_kinds[layer] {
-                NemochonkLayerKind::Mamba2Dense => {
-                    let mut x_out = vec![0.0f32; dim];
-                    {
-                        let conv_state = &mut self.conv_states[layer];
-                        mamba2_ssm_forward(
-                            &self.backend,
-                            self.gguf,
-                            &self.nemo_cfg,
-                            layer,
-                            &x,
-                            &mut x_out,
-                            conv_state,
-                        )?;
-                    }
-                    for i in 0..dim {
-                        x[i] += x_out[i];
-                    }
+                NemochonkLayerKind::Mamba2Dense | NemochonkLayerKind::Mamba2Moe => {
+                    let ssm_state = &mut self.ssm_states[layer];
+                    let conv_state = &mut self.conv_states[layer];
+                    gdp_ssm_forward(
+                        &self.backend,
+                        self.gguf,
+                        &self.nemo_cfg,
+                        layer,
+                        &x_norm,
+                        &mut sub_out,
+                        ssm_state,
+                        conv_state,
+                        rms_norm_eps,
+                    )?;
                 }
-                NemochonkLayerKind::Mamba2Moe => {
-                    {
-                        let conv_state = &mut self.conv_states[layer];
-                        mamba2_ssm_forward(
-                            &self.backend,
-                            self.gguf,
-                            &self.nemo_cfg,
-                            layer,
-                            &x,
-                            &mut x_out,
-                            conv_state,
-                        )?;
-                    }
-                    for i in 0..dim {
-                        x[i] += x_out[i];
-                    }
-                    // SwiGLU FFN
-                    self.backend.rmsnorm(&x, &self.ffn_norm(layer)?, rms_norm_eps, &mut x_norm)?;
-                    let mut gate = vec![0.0f32; ffn_dim];
-                    let mut up = vec![0.0f32; ffn_dim];
-                    let mut act = vec![0.0f32; ffn_dim];
-                    let mut proj_out = vec![0.0f32; dim];
-                    self.backend_proj(
-                        &format!("blk.{layer}.ffn_gate.weight"),
-                        ffn_dim,
-                        dim,
+                NemochonkLayerKind::SparseMlaDense | NemochonkLayerKind::SparseMlaMoe => {
+                    let kv_layer = self.attn_layer_map[layer].unwrap_or(0);
+                    nemo_mqa_attention(
+                        &self.backend,
+                        self.gguf,
+                        &self.config,
+                        &mut self.kv_cache,
+                        layer,
+                        kv_layer,
+                        block_table,
+                        pos,
                         &x_norm,
-                        &mut gate,
+                        &mut sub_out,
                     )?;
-                    self.backend_proj(
-                        &format!("blk.{layer}.ffn_up.weight"),
-                        ffn_dim,
-                        dim,
-                        &x_norm,
-                        &mut up,
-                    )?;
-                    self.backend.swiglu(&gate, &up, &mut act)?;
-                    self.backend_proj(
-                        &format!("blk.{layer}.ffn_down.weight"),
-                        dim,
-                        ffn_dim,
-                        &act,
-                        &mut proj_out,
-                    )?;
-                    for i in 0..dim {
-                        x[i] += proj_out[i];
-                    }
-                }
-                NemochonkLayerKind::SparseMlaDense => {
-                    self.dense_attention_ffn(layer, &mut x, block_table, pos)?;
-                }
-                NemochonkLayerKind::SparseMlaMoe => {
-                    self.dense_attention_ffn(layer, &mut x, block_table, pos)?;
-                    self.backend.rmsnorm(&x, &self.ffn_norm(layer)?, rms_norm_eps, &mut x_norm)?;
-                    let mut gate = vec![0.0f32; ffn_dim];
-                    let mut up = vec![0.0f32; ffn_dim];
-                    let mut act = vec![0.0f32; ffn_dim];
-                    let mut proj_out = vec![0.0f32; dim];
-                    self.backend_proj(
-                        &format!("blk.{layer}.ffn_gate.weight"),
-                        ffn_dim,
-                        dim,
-                        &x_norm,
-                        &mut gate,
-                    )?;
-                    self.backend_proj(
-                        &format!("blk.{layer}.ffn_up.weight"),
-                        ffn_dim,
-                        dim,
-                        &x_norm,
-                        &mut up,
-                    )?;
-                    self.backend.swiglu(&gate, &up, &mut act)?;
-                    self.backend_proj(
-                        &format!("blk.{layer}.ffn_down.weight"),
-                        dim,
-                        ffn_dim,
-                        &act,
-                        &mut proj_out,
-                    )?;
-                    for i in 0..dim {
-                        x[i] += proj_out[i];
-                    }
                 }
             }
+
+            let hc_attn_mix = tensor_f32_or_eye(
+                self.gguf,
+                &format!("blk.{layer}.hc_attn_mix.weight"),
+                n_hc,
+            );
+            let hc_attn_write = tensor_f32_or_uniform(
+                self.gguf,
+                &format!("blk.{layer}.hc_attn_write.weight"),
+                n_hc,
+            );
+            hc_mix_and_write(&mut hc_streams, &hc_attn_mix, &hc_attn_write, &sub_out);
+
+            // --- Sublayer 2: FFN (Dense ReLU² or Latent MoE + Shared Expert) ---
+            let hc_ffn_read = tensor_f32_or_uniform(
+                self.gguf,
+                &format!("blk.{layer}.hc_ffn_read.weight"),
+                n_hc,
+            );
+            hc_read_streams(&hc_streams, &hc_ffn_read, &mut x);
+            let ffn_norm = self.norm_or_ones(&format!("blk.{layer}.ffn_norm.weight"), dim);
+            self.backend
+                .rmsnorm(&x, &ffn_norm, rms_norm_eps, &mut x_norm)?;
+
+            match layer_kinds[layer] {
+                NemochonkLayerKind::Mamba2Dense | NemochonkLayerKind::SparseMlaDense => {
+                    let up_name = format!("blk.{layer}.ffn_up.weight");
+                    let dn_name = format!("blk.{layer}.ffn_down.weight");
+                    if let Some(up_info) = self.gguf.tensors.get(&up_name) {
+                        let ffn_len = up_info.dims[1] as usize;
+                        let mut h = vec![0.0f32; ffn_len];
+                        self.backend_proj(&up_name, ffn_len, dim, &x_norm, &mut h)?;
+                        relu2_inplace(&mut h);
+                        self.backend_proj(&dn_name, dim, ffn_len, &h, &mut sub_out)?;
+                    } else {
+                        // Sequence-mixer-only layer (neither dense FFN nor MoE).
+                        continue;
+                    }
+                }
+                NemochonkLayerKind::Mamba2Moe | NemochonkLayerKind::SparseMlaMoe => {
+                    let mut moe_in = vec![0.0f32; dim];
+                    let hc_moe_read_name = format!("blk.{layer}.hc_moe_read.weight");
+                    if self.gguf.tensors.contains_key(&hc_moe_read_name) {
+                        let hc_moe_read =
+                            tensor_f32_or_uniform(self.gguf, &hc_moe_read_name, n_hc);
+                        hc_read_streams(&hc_streams, &hc_moe_read, &mut moe_in);
+                    } else {
+                        moe_in.copy_from_slice(&x);
+                    }
+                    let pre_exp_norm =
+                        self.norm_or_ones(&format!("blk.{layer}.ffn_pre_exp_norm.weight"), dim);
+                    let mut moe_norm = vec![0.0f32; dim];
+                    self.backend
+                        .rmsnorm(&moe_in, &pre_exp_norm, rms_norm_eps, &mut moe_norm)?;
+
+                    self.latent_moe_forward(layer, &moe_norm, &x_norm, &mut sub_out)?;
+                }
+            }
+
+            let hc_ffn_mix = tensor_f32_or_eye(
+                self.gguf,
+                &format!("blk.{layer}.hc_ffn_mix.weight"),
+                n_hc,
+            );
+            let hc_ffn_write = tensor_f32_or_uniform(
+                self.gguf,
+                &format!("blk.{layer}.hc_ffn_write.weight"),
+                n_hc,
+            );
+            hc_mix_and_write(&mut hc_streams, &hc_ffn_mix, &hc_ffn_write, &sub_out);
         }
 
+        // Collapse final hyper-connection streams and project logits.
+        let hc_head_read =
+            tensor_f32_or_uniform(self.gguf, "hc_head_read.weight", n_hc);
+        hc_read_streams(&hc_streams, &hc_head_read, &mut x);
         let output_norm = self.output_norm()?;
         self.backend
             .rmsnorm(&x, &output_norm, rms_norm_eps, &mut x_norm)?;
@@ -1026,6 +1036,139 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let mut logits = vec![0.0f32; vocab_size];
         self.backend_proj(lm_head_name, vocab_size, dim, &x_norm, &mut logits)?;
         Ok(logits)
+    }
+
+    fn latent_moe_forward(
+        &self,
+        layer: usize,
+        moe_norm: &[f32],
+        shexp_norm: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), EngineError> {
+        use rayon::prelude::*;
+
+        let dim = self.config.dim;
+        let n_exp = self.nemo_cfg.expert_count.max(1);
+        let top_k = self.nemo_cfg.expert_used_count.min(n_exp).max(1);
+        let latent_dim = self.nemo_cfg.moe_latent_size.max(1);
+        let rms_eps = self.config.rms_norm_eps;
+
+        // 1. Shared expert (runs on GPU/backend).
+        let sh_up_name = format!("blk.{layer}.ffn_up_shexp.weight");
+        let sh_dn_name = format!("blk.{layer}.ffn_down_shexp.weight");
+        let sh_len = self
+            .gguf
+            .tensors
+            .get(&sh_up_name)
+            .map(|t| t.dims[1] as usize)
+            .unwrap_or(0);
+        if sh_len > 0 {
+            let mut h_sh = vec![0.0f32; sh_len];
+            self.backend_proj(&sh_up_name, sh_len, dim, shexp_norm, &mut h_sh)?;
+            relu2_inplace(&mut h_sh);
+            self.backend_proj(&sh_dn_name, dim, sh_len, &h_sh, out)?;
+        } else {
+            out.fill(0.0);
+        }
+
+        // 2. Router logits -> sigmoid -> bias-shifted top-k selection -> normalized weights.
+        let gate_name = format!("blk.{layer}.ffn_gate_inp.weight");
+        let mut router_raw = vec![0.0f32; n_exp];
+        self.backend_proj(&gate_name, n_exp, dim, moe_norm, &mut router_raw)?;
+        let probs: Vec<f32> = router_raw
+            .iter()
+            .map(|&v| 1.0 / (1.0 + (-v).exp()))
+            .collect();
+        let bias = tensor_f32_from_gguf(self.gguf, &format!("blk.{layer}.exp_probs_b.bias"))
+            .unwrap_or_else(|_| vec![0.0f32; n_exp]);
+        let mut scored: Vec<(usize, f32)> = probs
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (i, p + bias.get(i).copied().unwrap_or(0.0)))
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(top_k);
+
+        let mut weights: Vec<(usize, f32)> = scored
+            .into_iter()
+            .map(|(idx, _)| (idx, probs[idx]))
+            .collect();
+        let w_sum: f32 = weights.iter().map(|&(_, w)| w).sum::<f32>().max(1e-6);
+        let w_scale = self.nemo_cfg.expert_weights_scale;
+        for (_, w) in &mut weights {
+            *w = (*w / w_sum) * w_scale;
+        }
+
+        // 3. Project down into latent space (`dim -> latent_dim`).
+        let lat_dn_name = format!("blk.{layer}.ffn_latent_down.weight");
+        let lat_up_name = format!("blk.{layer}.ffn_latent_up.weight");
+        let mut latent_in = vec![0.0f32; latent_dim];
+        self.backend_proj(&lat_dn_name, latent_dim, dim, moe_norm, &mut latent_in)?;
+
+        // 4. Parallel CPU execution over active routed experts (no nested rayon pools!).
+        let up_name = format!("blk.{layer}.ffn_up_exps.weight");
+        let dn_name = format!("blk.{layer}.ffn_down_exps.weight");
+        let (Some(ui), Some(di), Some(ub), Some(db)) = (
+            self.gguf.tensors.get(&up_name),
+            self.gguf.tensors.get(&dn_name),
+            self.gguf.tensor_bytes(&up_name),
+            self.gguf.tensor_bytes(&dn_name),
+        ) else {
+            return Ok(());
+        };
+        let exp_ffn = ui.dims[1] as usize;
+        let us = ub.len() / n_exp;
+        let ds = db.len() / n_exp;
+
+        let expert_outs: Vec<(f32, Vec<f32>)> = weights
+            .par_iter()
+            .map_init(
+                || vec![0.0f32; exp_ffn],
+                |h, &(eid, w)| {
+                    let mut eo = vec![0.0f32; latent_dim];
+                    let u_s = &ub[eid * us..(eid + 1) * us];
+                    let d_s = &db[eid * ds..(eid + 1) * ds];
+                    let _ = airtier_backend::matvec_serial(
+                        u_s,
+                        ui.ggml_type,
+                        exp_ffn,
+                        latent_dim,
+                        &latent_in,
+                        h,
+                    );
+                    relu2_inplace(h);
+                    let _ = airtier_backend::matvec_serial(
+                        d_s,
+                        di.ggml_type,
+                        latent_dim,
+                        exp_ffn,
+                        h,
+                        &mut eo,
+                    );
+                    (w, eo)
+                },
+            )
+            .collect();
+
+        let mut routed_lat = vec![0.0f32; latent_dim];
+        for (w, eo) in expert_outs {
+            for i in 0..latent_dim {
+                routed_lat[i] += w * eo[i];
+            }
+        }
+
+        // 5. RMSNorm routed latent output and project back up (`latent_dim -> dim`).
+        let r_norm =
+            self.norm_or_ones(&format!("blk.{layer}.ffn_routed_norm.weight"), latent_dim);
+        let mut routed_normed = vec![0.0f32; latent_dim];
+        self.backend
+            .rmsnorm(&routed_lat, &r_norm, rms_eps, &mut routed_normed)?;
+        let mut routed_out = vec![0.0f32; dim];
+        self.backend_proj(&lat_up_name, dim, latent_dim, &routed_normed, &mut routed_out)?;
+        for i in 0..dim {
+            out[i] += routed_out[i];
+        }
+        Ok(())
     }
 
     fn load_embedding(&self, token_id: u32, dst: &mut [f32]) -> Result<(), EngineError> {
@@ -1047,21 +1190,12 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         Ok(())
     }
 
-    fn ffn_norm(&self, layer: usize) -> Result<Vec<f32>, EngineError> {
-        match tensor_f32_from_gguf(
-            self.gguf,
-            &format!("blk.{layer}.ffn_norm.weight"),
-        ) {
-            Ok(v) => Ok(v),
-            Err(_) => Ok(vec![1.0f32; self.config.dim]),
-        }
+    fn norm_or_ones(&self, name: &str, len: usize) -> Vec<f32> {
+        tensor_f32_from_gguf(self.gguf, name).unwrap_or_else(|_| vec![1.0f32; len])
     }
 
     fn output_norm(&self) -> Result<Vec<f32>, EngineError> {
-        match tensor_f32_from_gguf(self.gguf, "output_norm.weight") {
-            Ok(v) => Ok(v),
-            Err(_) => Ok(vec![1.0f32; self.config.dim]),
-        }
+        Ok(self.norm_or_ones("output_norm.weight", self.config.dim))
     }
 
     fn backend_proj(
@@ -1072,108 +1206,339 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         x: &[f32],
         out: &mut [f32],
     ) -> Result<(), EngineError> {
-        // Try device-resident matvec first (weights already on GPU).
-        let layer = name.rsplit_once('.').map(|(l, _)| l).unwrap_or("");
-        if let Some(res) =
-            self.backend
-                .try_matvec_resident(layer, name, rows, cols, x, out)
-        {
-            return res.map_err(|e| EngineError::Backend(e.to_string()));
-        }
-
-        // Fall back to regular host↔device matvec.
-        let info = match self.gguf.tensors.get(name) {
-            Some(i) => i,
-            None => {
-                // Missing tensor: fill output with zeros and continue.
-                out.fill(0.0);
-                return Ok(());
-            }
-        };
-        let raw = match self.gguf.tensor_bytes(name) {
-            Some(b) => b,
-            None => {
-                out.fill(0.0);
-                return Ok(());
-            }
-        };
+        let info = self
+            .gguf
+            .tensors
+            .get(name)
+            .ok_or_else(|| EngineError::MissingTensor(name.to_string()))?;
+        let raw = self
+            .gguf
+            .tensor_bytes(name)
+            .ok_or_else(|| EngineError::MissingTensor(name.to_string()))?;
         self.backend
             .matvec(raw, info.ggml_type, rows, cols, x, out)
             .map_err(|e| EngineError::Backend(e.to_string()))
     }
+}
 
-    // --- Nemochonk-specific forward primitives ---
-
-    fn dense_attention_ffn(
-        &mut self,
-        _layer: usize,
-        _x: &mut [f32],
-        _block_table: &mut Vec<usize>,
-        _pos: usize,
-    ) -> Result<(), EngineError> {
-        // Placeholder for Sparse MLA attention + FFN.
-        Ok(())
+#[inline]
+fn relu2_inplace(v: &mut [f32]) {
+    for x in v.iter_mut() {
+        let r = x.max(0.0);
+        *x = r * r;
     }
 }
 
-/// Free function for Mamba2 SSM forward step (avoids &self receiver borrow conflicts
-/// with mutable conv_state/ssm_state borrows in the caller).
-fn mamba2_ssm_forward<B: ComputeBackend>(
+#[inline]
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+fn tensor_f32_or_uniform(gguf: &GgufFile, name: &str, len: usize) -> Vec<f32> {
+    tensor_f32_from_gguf(gguf, name)
+        .ok()
+        .filter(|v| v.len() == len)
+        .unwrap_or_else(|| vec![1.0f32 / len.max(1) as f32; len])
+}
+
+fn tensor_f32_or_eye(gguf: &GgufFile, name: &str, n: usize) -> Vec<f32> {
+    tensor_f32_from_gguf(gguf, name)
+        .ok()
+        .filter(|v| v.len() == n * n)
+        .unwrap_or_else(|| {
+            let mut m = vec![0.0f32; n * n];
+            for i in 0..n {
+                m[i * n + i] = 1.0;
+            }
+            m
+        })
+}
+
+fn hc_read_streams(streams: &[Vec<f32>], weights: &[f32], out: &mut [f32]) {
+    out.fill(0.0);
+    for (s, stream) in streams.iter().enumerate() {
+        let w = weights.get(s).copied().unwrap_or(0.0);
+        for i in 0..out.len() {
+            out[i] += w * stream[i];
+        }
+    }
+}
+
+fn hc_mix_and_write(streams: &mut [Vec<f32>], mix: &[f32], write: &[f32], sub_out: &[f32]) {
+    let n = streams.len();
+    let dim = sub_out.len();
+    let mut mixed = vec![vec![0.0f32; dim]; n];
+    for i in 0..n {
+        let w_add = write.get(i).copied().unwrap_or(0.0);
+        for j in 0..n {
+            let m = mix.get(i * n + j).copied().unwrap_or(if i == j { 1.0 } else { 0.0 });
+            for d in 0..dim {
+                mixed[i][d] += m * streams[j][d];
+            }
+        }
+        for d in 0..dim {
+            mixed[i][d] += w_add * sub_out[d];
+        }
+    }
+    for i in 0..n {
+        streams[i].copy_from_slice(&mixed[i]);
+    }
+}
+
+/// Real Gated DeltaProduct (rank-3) SSM step for `NemoChonk` hybrid sequence layers.
+#[allow(clippy::too_many_arguments)]
+fn gdp_ssm_forward<B: ComputeBackend>(
     backend: &B,
     gguf: &GgufFile,
     nemo_cfg: &NemochonkConfig,
     layer: usize,
-    x: &[f32],
+    x_norm: &[f32],
     x_out: &mut [f32],
+    ssm_state: &mut [f32],
     conv_state: &mut [f32],
+    rms_norm_eps: f32,
 ) -> Result<(), EngineError> {
     let dim = nemo_cfg.dim;
-    let conv_kernel = nemo_cfg.ssm_conv_kernel;
-    let d_ssm = nemo_cfg.ssm_inner_size;
+    let n_heads = nemo_cfg.ssm_time_step_rank.max(1);
+    let k_dim = nemo_cfg.ssm_state_size.max(128);
+    let inner_dim = nemo_cfg.ssm_inner_size;
+    let v_dim = (inner_dim / n_heads).max(1);
+    let conv_k = nemo_cfg.ssm_conv_kernel.max(1);
 
-    // Shift conv state
-    for i in (1..conv_state.len()).rev() {
-        conv_state[i] = conv_state[i - 1];
-    }
-
-    // x_conv = x[0..d_ssm] placed at front of conv state
-    let d_ssm_min = d_ssm.min(dim);
-    for i in 0..d_ssm_min {
-        conv_state[0] = x[i];
-    }
-
-    let x_conv = &mut vec![0.0f32; d_ssm];
-    for i in 0..d_ssm_min {
-        x_conv[i] = conv_state[i];
-    }
-
-    // Load conv1d weight as f32 (optional; pass through if missing)
-    let conv_weight_name = format!("blk.{layer}.conv1d.weight");
-    let conv_w_bytes = match gguf.tensor_bytes(&conv_weight_name) {
-        Some(b) => b,
-        None => {
-            // No conv1d weight: pass input through as output.
-            for i in 0..dim {
-                x_out[i] = x[i % dim.max(1)];
-            }
-            return Ok(());
-        }
+    let proj = |suffix: &str, rows: usize, dst: &mut [f32]| -> Result<(), EngineError> {
+        let tn = format!("blk.{layer}.{suffix}");
+        let info = gguf
+            .tensors
+            .get(&tn)
+            .ok_or_else(|| EngineError::MissingTensor(tn.clone()))?;
+        let raw = gguf
+            .tensor_bytes(&tn)
+            .ok_or_else(|| EngineError::MissingTensor(tn.clone()))?;
+        backend
+            .matvec(raw, info.ggml_type, rows, dim, x_norm, dst)
+            .map_err(|e| EngineError::Backend(e.to_string()))
     };
-    let conv_w_f32: Vec<f32> = conv_w_bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
 
-    backend
-        .mamba2_conv1d_step(&conv_w_f32, x, conv_state, x_conv, conv_kernel)
-        .map_err(|e| EngineError::Backend(e.to_string()))?;
+    let q_len = gguf
+        .tensors
+        .get(&format!("blk.{layer}.attn_q.weight"))
+        .map(|t| t.dims[1] as usize)
+        .unwrap_or(n_heads * k_dim);
+    let k_len = gguf
+        .tensors
+        .get(&format!("blk.{layer}.attn_k.weight"))
+        .map(|t| t.dims[1] as usize)
+        .unwrap_or(q_len);
+    let v_len = gguf
+        .tensors
+        .get(&format!("blk.{layer}.attn_v.weight"))
+        .map(|t| t.dims[1] as usize)
+        .unwrap_or(inner_dim);
+    let conv_ch = q_len + k_len + v_len;
 
-    // Simple SSM pass-through: y = conv output (approximation)
-    for i in 0..dim {
-        x_out[i] = x_conv[i % d_ssm_min.max(1)];
+    let mut qkv = vec![0.0f32; conv_ch];
+    proj("attn_q.weight", q_len, &mut qkv[0..q_len])?;
+    proj("attn_k.weight", k_len, &mut qkv[q_len..q_len + k_len])?;
+    proj("attn_v.weight", v_len, &mut qkv[q_len + k_len..conv_ch])?;
+
+    // Causal depthwise conv1d + SiLU over concatenated [q, k, v].
+    let mut qkv_conv = vec![0.0f32; conv_ch];
+    let conv_w = tensor_f32_from_gguf(gguf, &format!("blk.{layer}.ssm_conv1d.weight"))
+        .unwrap_or_else(|_| vec![0.0f32; conv_k * conv_ch]);
+    let hist_len = conv_k.saturating_sub(1);
+    if hist_len > 0 && conv_state.len() == hist_len * conv_ch {
+        for c in 0..conv_ch {
+            let w_off = c * conv_k;
+            let mut acc = 0.0f32;
+            for t in 0..hist_len {
+                acc += conv_w[w_off + t] * conv_state[t * conv_ch + c];
+            }
+            acc += conv_w[w_off + hist_len] * qkv[c];
+            qkv_conv[c] = silu(acc);
+        }
+        // Shift history buffer left by 1 step and append raw qkv.
+        for t in 0..hist_len - 1 {
+            conv_state.copy_within((t + 1) * conv_ch..(t + 2) * conv_ch, t * conv_ch);
+        }
+        conv_state[(hist_len - 1) * conv_ch..].copy_from_slice(&qkv);
+    } else {
+        for c in 0..conv_ch {
+            qkv_conv[c] = silu(qkv[c]);
+        }
     }
 
-    Ok(())
+    let order = (k_len / (n_heads * k_dim)).max(1);
+    let beta_len = n_heads * order;
+    let mut alpha_raw = vec![0.0f32; n_heads];
+    let mut beta_raw = vec![0.0f32; beta_len];
+    proj("ssm_alpha.weight", n_heads, &mut alpha_raw)?;
+    proj("ssm_beta.weight", beta_len, &mut beta_raw)?;
+    let ssm_a = tensor_f32_from_gguf(gguf, &format!("blk.{layer}.ssm_a.weight"))
+        .unwrap_or_else(|_| vec![-1.0f32; n_heads]);
+    let ssm_dt = tensor_f32_from_gguf(gguf, &format!("blk.{layer}.ssm_dt.bias"))
+        .unwrap_or_else(|_| vec![0.0f32; n_heads]);
+
+    let q_all = &qkv_conv[0..q_len];
+    let k_all = &qkv_conv[q_len..q_len + k_len];
+    let v_all = &qkv_conv[q_len + k_len..conv_ch];
+    let q_scale = 1.0f32 / (k_dim as f32).sqrt();
+
+    let mut y = vec![0.0f32; inner_dim];
+    for h in 0..n_heads {
+        // Decay gate g_h = exp(A_h * softplus(alpha_h + dt_bias_h))
+        let sp = (alpha_raw[h] + ssm_dt[h]).max(-20.0);
+        let softplus = if sp > 20.0 { sp } else { (1.0 + sp.exp()).ln() };
+        let g = (ssm_a[h] * softplus).exp().clamp(0.0, 1.0);
+
+        let s_off = h * k_dim * v_dim;
+        let state = &mut ssm_state[s_off..s_off + k_dim * v_dim];
+        for sv in state.iter_mut() {
+            *sv *= g;
+        }
+
+        // Rank-`order` Gated DeltaProduct Householder updates.
+        for j in 0..order {
+            let k_off = (h * order + j) * k_dim;
+            let v_off = (h * order + j) * v_dim;
+            if k_off + k_dim > k_all.len() || v_off + v_dim > v_all.len() {
+                continue;
+            }
+            let kj = &k_all[k_off..k_off + k_dim];
+            let vj = &v_all[v_off..v_off + v_dim];
+            let k_norm = kj.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+            let inv_k = 1.0 / k_norm;
+            let beta = 1.0 / (1.0 + (-beta_raw[h * order + j]).exp());
+
+            // delta_v = vj - S^T k_hat; S += beta * k_hat * delta_v^T
+            for vi in 0..v_dim {
+                let mut sk = 0.0f32;
+                for ki in 0..k_dim {
+                    sk += state[ki * v_dim + vi] * (kj[ki] * inv_k);
+                }
+                let dv = beta * (vj[vi] - sk);
+                for ki in 0..k_dim {
+                    state[ki * v_dim + vi] += (kj[ki] * inv_k) * dv;
+                }
+            }
+        }
+
+        // Readout y_h = S^T q_hat
+        let q_off = h * k_dim;
+        if q_off + k_dim <= q_all.len() {
+            let qh = &q_all[q_off..q_off + k_dim];
+            let q_norm = qh.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+            let qs = q_scale / q_norm;
+            for vi in 0..v_dim {
+                let mut acc = 0.0f32;
+                for ki in 0..k_dim {
+                    acc += state[ki * v_dim + vi] * (qh[ki] * qs);
+                }
+                y[h * v_dim + vi] = acc;
+            }
+        }
+    }
+
+    // Gated RMSNorm (`ssm_norm * silu(attn_gate @ x_norm)`) -> `attn_output`.
+    let ssm_norm = tensor_f32_from_gguf(gguf, &format!("blk.{layer}.ssm_norm.weight"))
+        .unwrap_or_else(|_| vec![1.0f32; inner_dim]);
+    let mut y_norm = vec![0.0f32; inner_dim];
+    backend.rmsnorm(&y, &ssm_norm, rms_norm_eps, &mut y_norm)?;
+    let mut gate = vec![0.0f32; inner_dim];
+    proj("attn_gate.weight", inner_dim, &mut gate)?;
+    for i in 0..inner_dim {
+        y_norm[i] *= silu(gate[i]);
+    }
+    let out_name = format!("blk.{layer}.attn_output.weight");
+    let oi = gguf
+        .tensors
+        .get(&out_name)
+        .ok_or_else(|| EngineError::MissingTensor(out_name.clone()))?;
+    let ob = gguf
+        .tensor_bytes(&out_name)
+        .ok_or_else(|| EngineError::MissingTensor(out_name.clone()))?;
+    backend
+        .matvec(ob, oi.ggml_type, dim, inner_dim, &y_norm, x_out)
+        .map_err(|e| EngineError::Backend(e.to_string()))
+}
+
+/// Real MQA attention (`16 Q heads : 1 KV head`, `head_dim = 256`) using the paged RAM KV cache.
+#[allow(clippy::too_many_arguments)]
+fn nemo_mqa_attention<B: ComputeBackend>(
+    backend: &B,
+    gguf: &GgufFile,
+    config: &ModelConfig,
+    kv_cache: &mut PagedKvCache,
+    layer: usize,
+    kv_layer: usize,
+    block_table: &mut Vec<usize>,
+    pos: usize,
+    x_norm: &[f32],
+    out: &mut [f32],
+) -> Result<(), EngineError> {
+    let dim = config.dim;
+    let n_heads = 16usize;
+    let head_dim = 256usize;
+    let q_dim = n_heads * head_dim; // 4096
+    let kv_dim = head_dim; // 256 (1 KV head)
+
+    let proj = |suffix: &str, rows: usize, cols: usize, inp: &[f32], dst: &mut [f32]| -> Result<(), EngineError> {
+        let tn = format!("blk.{layer}.{suffix}");
+        let info = gguf
+            .tensors
+            .get(&tn)
+            .ok_or_else(|| EngineError::MissingTensor(tn.clone()))?;
+        let raw = gguf
+            .tensor_bytes(&tn)
+            .ok_or_else(|| EngineError::MissingTensor(tn.clone()))?;
+        backend
+            .matvec(raw, info.ggml_type, rows, cols, inp, dst)
+            .map_err(|e| EngineError::Backend(e.to_string()))
+    };
+
+    let mut q = vec![0.0f32; q_dim];
+    let mut k = vec![0.0f32; kv_dim];
+    let mut v = vec![0.0f32; kv_dim];
+    proj("attn_q.weight", q_dim, dim, x_norm, &mut q)?;
+    proj("attn_k.weight", kv_dim, dim, x_norm, &mut k)?;
+    proj("attn_v.weight", kv_dim, dim, x_norm, &mut v)?;
+
+    backend.rope(&mut q, head_dim, pos, config.rope_theta);
+    backend.rope(&mut k, head_dim, pos, config.rope_theta);
+
+    kv_cache.write_kv(block_table, kv_layer, pos, &k, &v)?;
+
+    let seq_len = pos + 1;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let mut attn_out = vec![0.0f32; q_dim];
+    let mut scores = vec![0.0f32; seq_len];
+    let mut k_buf = vec![0.0f32; kv_dim];
+    let mut v_buf = vec![0.0f32; kv_dim];
+
+    for h in 0..n_heads {
+        let qh = &q[h * head_dim..(h + 1) * head_dim];
+        for t in 0..seq_len {
+            kv_cache.read_k(block_table, kv_layer, t, &mut k_buf)?;
+            let mut dot = 0.0f32;
+            for i in 0..head_dim {
+                dot += qh[i] * k_buf[i];
+            }
+            scores[t] = dot * scale;
+        }
+        backend.softmax(&mut scores);
+        let oh = &mut attn_out[h * head_dim..(h + 1) * head_dim];
+        oh.fill(0.0);
+        for t in 0..seq_len {
+            let w = scores[t];
+            if w > 1e-7 {
+                kv_cache.read_v(block_table, kv_layer, t, &mut v_buf)?;
+                for i in 0..head_dim {
+                    oh[i] += w * v_buf[i];
+                }
+            }
+        }
+    }
+
+    proj("attn_output.weight", dim, q_dim, &attn_out, out)
 }
 
 impl<'a, B: ComputeBackend> ComputeBackend for NemochonkEngine<'a, B> {
