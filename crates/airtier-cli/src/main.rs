@@ -1,7 +1,7 @@
 use airtier_backend::CpuBackend;
 use airtier_core::{DType, ModelSpec};
 use airtier_engine::speculative::{NgramDrafter, SpeculativeStats, verify_draft_greedy};
-use airtier_engine::{GgufTokenizer, SamplingParams, TransformerEngine, sample_token};
+use airtier_engine::{ForwardEngine, GgufTokenizer, NemochonkEngine, SamplingParams, TransformerEngine, sample_token};
 use airtier_format::safetensors::SafetensorsFile;
 use airtier_format::{GgufFile, MultipartGguf};
 use airtier_kv::KvPrecision;
@@ -99,15 +99,24 @@ enum Commands {
         /// Top-p nucleus sampling threshold.
         #[arg(long, default_value_t = 0.95)]
         top_p: f32,
-        /// Compute backend (cpu or cuda; cuda requires building with --features cuda).
-        #[arg(long, default_value = "cpu")]
+        /// Compute backend (auto, cpu, or cuda; cuda requires building with --features cuda).
+        #[arg(long, default_value = "auto")]
         backend: String,
+        /// VRAM budget in MiB for the CUDA weight cache (defaults to 3072, clamped to free VRAM).
+        #[arg(long)]
+        vram_mb: Option<usize>,
         /// Optional speculative decoding mode (none or ngram).
         #[arg(long, default_value = "none")]
         speculative: String,
         /// Draft tokens per speculative round (for ngram lookup).
         #[arg(long, default_value_t = 4)]
         draft_k: usize,
+        /// Wrap the prompt in a single-turn chat template (model-format aware).
+        #[arg(long)]
+        chat: bool,
+        /// Optional system message (requires --chat).
+        #[arg(long)]
+        system: Option<String>,
     },
     /// Serve a GGUF model over OpenAI (/v1/chat/completions) & Anthropic (/v1/messages) APIs.
     Serve {
@@ -125,9 +134,12 @@ enum Commands {
         /// KV cache precision (q8_0 or f16).
         #[arg(long, default_value = "q8_0")]
         kv_dtype: String,
-        /// Compute backend (cpu or cuda; cuda requires building with --features cuda).
-        #[arg(long, default_value = "cpu")]
+        /// Compute backend (auto, cpu, or cuda; cuda requires building with --features cuda).
+        #[arg(long, default_value = "auto")]
         backend: String,
+        /// VRAM budget in MiB for the CUDA weight cache (defaults to 3072, clamped to free VRAM).
+        #[arg(long)]
+        vram_mb: Option<usize>,
     },
     /// Generate ready-to-use local endpoint configs for coding agents (Magnitude-style UX).
     Connect {
@@ -353,40 +365,180 @@ fn main() -> Result<()> {
             backend,
             speculative,
             draft_k,
+            vram_mb,
+            chat,
+            system,
         } => {
             let gguf = GgufFile::open(&path)
                 .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
-            let kv_precision = match kv_dtype.to_ascii_lowercase().as_str() {
-                "f16" | "fp16" => KvPrecision::F16,
-                _ => KvPrecision::Q8_0,
-            };
+            let kv_precision = parse_kv_precision(&kv_dtype)?;
+            if !temp.is_finite() || temp < 0.0 {
+                anyhow::bail!("--temp must be a finite number >= 0, got {temp}");
+            }
+            if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+                anyhow::bail!("--top-p must be a finite number in (0, 1], got {top_p}");
+            }
             let params = SamplingParams {
                 temperature: temp,
                 top_p,
                 seed: 42,
             };
-            let use_ngram = speculative.eq_ignore_ascii_case("ngram");
-            if backend.eq_ignore_ascii_case("cuda") {
+            #[cfg(feature = "cuda")]
+            let vram_budget = resolve_vram_budget_bytes(vram_mb)?;
+            #[cfg(not(feature = "cuda"))]
+            let _ = vram_mb;
+            let backend = parse_backend(&backend)?;
+            let use_ngram = match speculative.to_ascii_lowercase().as_str() {
+                "none" => false,
+                "ngram" => {
+                    if draft_k == 0 {
+                        anyhow::bail!("--draft-k must be > 0 when --speculative ngram is enabled");
+                    }
+                    true
+                }
+                other => anyhow::bail!(
+                    "unknown --speculative mode '{other}' (expected none or ngram)"
+                ),
+            };
+            if system.is_some() && !chat {
+                anyhow::bail!("--system requires --chat");
+            }
+            if backend == "cuda" || backend == "auto" {
                 #[cfg(feature = "cuda")]
                 {
-                    let cuda = airtier_backend::cuda::CudaBackend::new(3 * 1024 * 1024 * 1024)
-                        .context("failed to initialize CUDA backend")?;
-                    let mut engine = TransformerEngine::new(&gguf, cuda, max_tokens + 2048, kv_precision)?;
-                    let tokenizer = GgufTokenizer::from_gguf(&gguf, &engine.config);
-                    run_generation(&mut engine, &tokenizer, &prompt, max_tokens, params, kv_precision, "CUDA", use_ngram, draft_k)?;
-                    return Ok(());
+                    let cuda_init = airtier_backend::cuda::CudaBackend::new(vram_budget);
+                    let cuda_opt = match cuda_init {
+                        Ok(c) => Some(c),
+                        Err(e) if backend == "auto" => {
+                            eprintln!("[airtier] CUDA unavailable ({e}); falling back to CPU");
+                            None
+                        }
+                        Err(e) => {
+                            return Err(anyhow::Error::new(e))
+                                .context("failed to initialize CUDA backend");
+                        }
+                    };
+                    if let Some(cuda) = cuda_opt {
+                        let is_nemochonk = gguf
+                            .metadata
+                            .get("general.architecture")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s == "nemochonk")
+                            .unwrap_or(false);
+                        if is_nemochonk {
+                            let mut engine =
+                                NemochonkEngine::new(&gguf, cuda, max_tokens + 2048, kv_precision)?;
+                            let tokenizer =
+                                GgufTokenizer::from_gguf(&gguf, engine.config());
+                            let prompt = if chat {
+                                wrap_chat_prompt(&tokenizer, &prompt, system.as_deref())
+                            } else {
+                                prompt
+                            };
+                            run_generation(
+                                &mut engine as &mut dyn ForwardEngine,
+                                &tokenizer,
+                                &prompt,
+                                max_tokens,
+                                params,
+                                kv_precision,
+                                "CUDA",
+                                use_ngram,
+                                draft_k,
+                            )?;
+                            return Ok(());
+                        } else {
+                            let mut engine = TransformerEngine::new(
+                                &gguf,
+                                cuda,
+                                max_tokens + 2048,
+                                kv_precision,
+                            )?;
+                            log_cuda_init(&engine.backend, &path);
+                            let tokenizer =
+                                GgufTokenizer::from_gguf(&gguf, &engine.config);
+                            let prompt = if chat {
+                                wrap_chat_prompt(&tokenizer, &prompt, system.as_deref())
+                            } else {
+                                prompt
+                            };
+                            run_generation(
+                                &mut engine as &mut dyn ForwardEngine,
+                                &tokenizer,
+                                &prompt,
+                                max_tokens,
+                                params,
+                                kv_precision,
+                                "CUDA",
+                                use_ngram,
+                                draft_k,
+                            )?;
+                            return Ok(());
+                        }
+                    }
                 }
                 #[cfg(not(feature = "cuda"))]
-                anyhow::bail!("built without CUDA support; rebuild with: cargo build --release -p airtier-cli --features cuda");
+                {
+                    if backend == "cuda" {
+                        anyhow::bail!("built without CUDA support; rebuild with: cargo build --release -p airtier-cli --features cuda");
+                    }
+                }
             }
-            let mut engine = TransformerEngine::new(
-                &gguf,
-                CpuBackend::new(),
-                max_tokens + 2048,
-                kv_precision,
-            )?;
-            let tokenizer = GgufTokenizer::from_gguf(&gguf, &engine.config);
-            run_generation(&mut engine, &tokenizer, &prompt, max_tokens, params, kv_precision, "CPU", use_ngram, draft_k)?;
+            let is_nemochonk = gguf
+                .metadata
+                .get("general.architecture")
+                .and_then(|v| v.as_str())
+                .map(|s| s == "nemochonk")
+                .unwrap_or(false);
+            if is_nemochonk {
+                let mut engine = NemochonkEngine::new(
+                    &gguf,
+                    CpuBackend::new(),
+                    max_tokens + 2048,
+                    kv_precision,
+                )?;
+                let tokenizer = GgufTokenizer::from_gguf(&gguf, engine.config());
+                let prompt = if chat {
+                    wrap_chat_prompt(&tokenizer, &prompt, system.as_deref())
+                } else {
+                    prompt
+                };
+                run_generation(
+                    &mut engine as &mut dyn ForwardEngine,
+                    &tokenizer,
+                    &prompt,
+                    max_tokens,
+                    params,
+                    kv_precision,
+                    "CPU",
+                    use_ngram,
+                    draft_k,
+                )?;
+            } else {
+                let mut engine = TransformerEngine::new(
+                    &gguf,
+                    CpuBackend::new(),
+                    max_tokens + 2048,
+                    kv_precision,
+                )?;
+                let tokenizer = GgufTokenizer::from_gguf(&gguf, &engine.config);
+                let prompt = if chat {
+                    wrap_chat_prompt(&tokenizer, &prompt, system.as_deref())
+                } else {
+                    prompt
+                };
+                run_generation(
+                    &mut engine as &mut dyn ForwardEngine,
+                    &tokenizer,
+                    &prompt,
+                    max_tokens,
+                    params,
+                    kv_precision,
+                    "CPU",
+                    use_ngram,
+                    draft_k,
+                )?;
+            }
         }
         Commands::Split { input, out_dir } => {
             let sf = SafetensorsFile::open(&input)
@@ -940,6 +1092,7 @@ fn main() -> Result<()> {
             ctx,
             kv_dtype,
             backend,
+            vram_mb,
         } => {
             let gguf = Box::leak(Box::new(
                 GgufFile::open(&path)
@@ -957,16 +1110,47 @@ fn main() -> Result<()> {
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_else(|| "airtier-model".into())
                 });
-            let (dyn_backend, backend_label) = if backend.eq_ignore_ascii_case("cuda") {
+            #[cfg(feature = "cuda")]
+            let vram_budget = resolve_vram_budget_bytes(vram_mb)?;
+            #[cfg(not(feature = "cuda"))]
+            let _ = vram_mb;
+            let backend = parse_backend(&backend)?;
+            #[cfg(feature = "cuda")]
+            let mut cuda_opt: Option<airtier_backend::cuda::CudaBackend> = None;
+            #[cfg(not(feature = "cuda"))]
+            let cuda_opt: Option<()> = None;
+            if backend == "cuda" || backend == "auto" {
                 #[cfg(feature = "cuda")]
                 {
-                    let cuda = airtier_backend::cuda::CudaBackend::new(3 * 1024 * 1024 * 1024)
-                        .context("failed to initialize CUDA backend")?;
-                    (airtier_backend::DynamicBackend::Cuda(cuda), "cuda")
+                    match airtier_backend::cuda::CudaBackend::new(vram_budget) {
+                        Ok(c) => {
+                            log_cuda_init(&c, &path);
+                            cuda_opt = Some(c);
+                        }
+                        Err(e) if backend == "auto" => {
+                            eprintln!("[airtier] CUDA unavailable ({e}); falling back to CPU");
+                        }
+                        Err(e) => {
+                            return Err(anyhow::Error::new(e))
+                                .context("failed to initialize CUDA backend");
+                        }
+                    }
                 }
                 #[cfg(not(feature = "cuda"))]
-                anyhow::bail!("built without CUDA support; rebuild with: cargo build --release -p airtier-cli --features cuda");
-            } else {
+                {
+                    if backend == "cuda" {
+                        anyhow::bail!("built without CUDA support; rebuild with: cargo build --release -p airtier-cli --features cuda");
+                    }
+                }
+            }
+            #[cfg(feature = "cuda")]
+            let (dyn_backend, backend_label) = match cuda_opt {
+                Some(cuda) => (airtier_backend::DynamicBackend::Cuda(cuda), "cuda"),
+                None => (airtier_backend::DynamicBackend::Cpu(CpuBackend::new()), "cpu"),
+            };
+            #[cfg(not(feature = "cuda"))]
+            let (dyn_backend, backend_label) = {
+                let _ = cuda_opt;
                 (airtier_backend::DynamicBackend::Cpu(CpuBackend::new()), "cpu")
             };
             let state = airtier_server::build_state_with_backend(
@@ -1036,8 +1220,8 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn run_generation<B: airtier_backend::ComputeBackend>(
-    engine: &mut TransformerEngine<'_, B>,
+fn run_generation(
+    engine: &mut dyn ForwardEngine,
     tokenizer: &GgufTokenizer,
     prompt: &str,
     max_tokens: usize,
@@ -1133,7 +1317,7 @@ fn run_generation<B: airtier_backend::ComputeBackend>(
         decode_s,
         generated as f64 / decode_s,
         kv_precision,
-        engine.kv_cache.allocated_blocks(),
+        engine.kv_allocated_blocks(),
     );
     if use_ngram {
         print!(
@@ -1146,4 +1330,86 @@ fn run_generation<B: airtier_backend::ComputeBackend>(
     }
     println!();
     Ok(())
+}
+
+/// Parse a KV dtype string into `KvPrecision`. Unknown values are errors rather than
+/// silently defaulting to q8_0, which would change results without warning.
+fn parse_kv_precision(value: &str) -> Result<KvPrecision> {
+    match value.to_ascii_lowercase().as_str() {
+        "f16" | "fp16" => Ok(KvPrecision::F16),
+        "q8_0" | "q8" => Ok(KvPrecision::Q8_0),
+        other => anyhow::bail!("unknown KV dtype '{other}' (expected q8_0 or f16)"),
+    }
+}
+
+/// Validate/parse a backend name: `cpu`, `cuda` (alias `gpu`), or `auto` (CUDA when built and
+/// available, otherwise CPU).
+fn parse_backend(value: &str) -> Result<&'static str> {
+    match value.to_ascii_lowercase().as_str() {
+        "cpu" => Ok("cpu"),
+        "cuda" | "gpu" => Ok("cuda"),
+        "auto" => Ok("auto"),
+        other => anyhow::bail!("unknown --backend '{other}' (expected auto, cpu, or cuda)"),
+    }
+}
+
+#[cfg(feature = "cuda")]
+/// VRAM budget for the CUDA weight cache: `--vram-mb`, then `AIRTIER_VRAM_MB`, then 3072 MiB.
+/// `CudaBackend::new` clamps this to the VRAM actually free at startup.
+fn resolve_vram_budget_bytes(cli_mb: Option<usize>) -> Result<usize> {
+    let mb = match cli_mb {
+        Some(mb) => Some(mb),
+        None => match std::env::var("AIRTIER_VRAM_MB") {
+            Ok(raw) => Some(
+                raw.trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("invalid AIRTIER_VRAM_MB '{raw}'"))?,
+            ),
+            Err(_) => None,
+        },
+    };
+    match mb {
+        Some(0) => anyhow::bail!("VRAM budget must be > 0 MiB"),
+        Some(mb) => Ok(mb.saturating_mul(1024 * 1024)),
+        None => Ok(3 * 1024 * 1024 * 1024),
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn log_cuda_init(backend: &airtier_backend::cuda::CudaBackend, model_path: &std::path::Path) {
+    let resident_mb = backend.resident_vram_bytes() / (1024 * 1024);
+    let budget_mb = backend.budget_bytes_for_log() / (1024 * 1024);
+    let free_mb = airtier_backend::cuda::CudaBackend::free_vram_bytes() / (1024 * 1024);
+    let model_mb = std::fs::metadata(model_path)
+        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+        .unwrap_or(0.0);
+    eprintln!(
+        "[airtier] CUDA: model {:.0} MiB on disk, budget {} MiB, free at start {} MiB, resident {} MiB",
+        model_mb, budget_mb, free_mb, resident_mb
+    );
+    if model_mb > budget_mb as f64 {
+        eprintln!(
+            "[airtier] WARNING: model ({:.0} MiB) exceeds the CUDA budget ({:.0} MiB); layers that do not fit run on CPU",
+            model_mb, budget_mb
+        );
+    }
+}
+
+/// Render a one-turn chat prompt (optionally with a system message) using the server's
+/// model-format-aware template, so `airtier run --chat` matches what the server sends.
+fn wrap_chat_prompt(tokenizer: &GgufTokenizer, prompt: &str, system: Option<&str>) -> String {
+    let mut messages: Vec<airtier_server::ChatMessage> = Vec::new();
+    if let Some(s) = system {
+        messages.push(airtier_server::ChatMessage {
+            role: "system".to_string(),
+            content: Some(s.to_string()),
+            ..Default::default()
+        });
+    }
+    messages.push(airtier_server::ChatMessage {
+        role: "user".to_string(),
+        content: Some(prompt.to_string()),
+        ..Default::default()
+    });
+    airtier_server::render_chat_prompt(tokenizer, &messages, &[], false, false)
 }
