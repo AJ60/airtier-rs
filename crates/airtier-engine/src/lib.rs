@@ -891,6 +891,15 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
     ) -> Result<Vec<f32>, EngineError> {
         let dim = self.config.dim;
         let rms_norm_eps = self.config.rms_norm_eps;
+        let gdp_norm_eps = match self
+            .gguf
+            .metadata
+            .get("nemochonk.attention.layer_norm_epsilon")
+        {
+            Some(MetadataValue::Float32(v)) => *v,
+            Some(MetadataValue::Float64(v)) => *v as f32,
+            _ => 1e-6,
+        };
         let vocab_size = self.config.vocab_size;
         let n_hc = self.nemo_cfg.hyper_connection_count.max(1);
         let n_layers = self.nemo_cfg.n_layers;
@@ -905,7 +914,35 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let mut sub_out = vec![0.0f32; dim];
 
         for layer in 0..n_layers {
-            // --- Sublayer 1: Sequence mixer (Gated DeltaProduct SSM or MQA Sparse Attention) ---
+            // In shortcut MoE blocks, the routed expert input reads the block streams
+            // BEFORE the sequence mixer writes back (official Nemotron Shortcut spec).
+            let mut moe_norm_pre = Vec::new();
+            if matches!(
+                layer_kinds[layer],
+                NemochonkLayerKind::Mamba2Moe | NemochonkLayerKind::SparseMlaMoe
+            ) {
+                let mut moe_in = vec![0.0f32; dim];
+                let hc_moe_read_name = format!("blk.{layer}.hc_moe_read.weight");
+                if self.gguf.tensors.contains_key(&hc_moe_read_name) {
+                    let hc_moe_read =
+                        tensor_f32_or_uniform(self.gguf, &hc_moe_read_name, n_hc);
+                    hc_read_streams(&hc_streams, &hc_moe_read, &mut moe_in);
+                } else {
+                    let hc_attn_read = tensor_f32_or_uniform(
+                        self.gguf,
+                        &format!("blk.{layer}.hc_attn_read.weight"),
+                        n_hc,
+                    );
+                    hc_read_streams(&hc_streams, &hc_attn_read, &mut moe_in);
+                }
+                let pre_exp_norm =
+                    self.norm_or_ones(&format!("blk.{layer}.ffn_pre_exp_norm.weight"), dim);
+                moe_norm_pre = vec![0.0f32; dim];
+                self.backend
+                    .rmsnorm(&moe_in, &pre_exp_norm, rms_norm_eps, &mut moe_norm_pre)?;
+            }
+
+            // --- Sublayer 1: Sequence mixer (Gated DeltaProduct SSM or NoPE MQA Attention) ---
             let hc_attn_read = tensor_f32_or_uniform(
                 self.gguf,
                 &format!("blk.{layer}.hc_attn_read.weight"),
@@ -929,7 +966,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         &mut sub_out,
                         ssm_state,
                         conv_state,
-                        rms_norm_eps,
+                        gdp_norm_eps,
                     )?;
                 }
                 NemochonkLayerKind::SparseMlaDense | NemochonkLayerKind::SparseMlaMoe => {
@@ -988,22 +1025,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                     }
                 }
                 NemochonkLayerKind::Mamba2Moe | NemochonkLayerKind::SparseMlaMoe => {
-                    let mut moe_in = vec![0.0f32; dim];
-                    let hc_moe_read_name = format!("blk.{layer}.hc_moe_read.weight");
-                    if self.gguf.tensors.contains_key(&hc_moe_read_name) {
-                        let hc_moe_read =
-                            tensor_f32_or_uniform(self.gguf, &hc_moe_read_name, n_hc);
-                        hc_read_streams(&hc_streams, &hc_moe_read, &mut moe_in);
-                    } else {
-                        moe_in.copy_from_slice(&x);
-                    }
-                    let pre_exp_norm =
-                        self.norm_or_ones(&format!("blk.{layer}.ffn_pre_exp_norm.weight"), dim);
-                    let mut moe_norm = vec![0.0f32; dim];
-                    self.backend
-                        .rmsnorm(&moe_in, &pre_exp_norm, rms_norm_eps, &mut moe_norm)?;
-
-                    self.latent_moe_forward(layer, &moe_norm, &x_norm, &mut sub_out)?;
+                    self.latent_moe_forward(layer, &moe_norm_pre, &x_norm, &mut sub_out)?;
                 }
             }
 
@@ -1292,6 +1314,30 @@ fn hc_read_streams(streams: &[Vec<f32>], weights: &[f32], out: &mut [f32]) {
 fn hc_mix_and_write(streams: &mut [Vec<f32>], mix: &[f32], write: &[f32], sub_out: &[f32]) {
     let n = streams.len();
     let dim = sub_out.len();
+    // Common case n_hc == 3: avoid heap allocation per sublayer!
+    if n == 3 {
+        let w0 = write.first().copied().unwrap_or(0.0);
+        let w1 = write.get(1).copied().unwrap_or(0.0);
+        let w2 = write.get(2).copied().unwrap_or(0.0);
+        let m00 = mix[0]; let m01 = mix[1]; let m02 = mix[2];
+        let m10 = mix[3]; let m11 = mix[4]; let m12 = mix[5];
+        let m20 = mix[6]; let m21 = mix[7]; let m22 = mix[8];
+        let (s0_rest, s12) = streams.split_at_mut(1);
+        let (s1_rest, s2_rest) = s12.split_at_mut(1);
+        let s0 = &mut s0_rest[0];
+        let s1 = &mut s1_rest[0];
+        let s2 = &mut s2_rest[0];
+        for d in 0..dim {
+            let x0 = s0[d];
+            let x1 = s1[d];
+            let x2 = s2[d];
+            let u = sub_out[d];
+            s0[d] = m00 * x0 + m01 * x1 + m02 * x2 + w0 * u;
+            s1[d] = m10 * x0 + m11 * x1 + m12 * x2 + w1 * u;
+            s2[d] = m20 * x0 + m21 * x1 + m22 * x2 + w2 * u;
+        }
+        return;
+    }
     let mut mixed = vec![vec![0.0f32; dim]; n];
     for i in 0..n {
         let w_add = write.get(i).copied().unwrap_or(0.0);
@@ -1424,10 +1470,10 @@ fn gdp_ssm_forward<B: ComputeBackend>(
                     *sv *= g;
                 }
 
-                // Rank-`order` Gated DeltaProduct Householder updates.
+                // Rank-`order` Gated DeltaProduct Householder updates (householder-major layout).
                 for j in 0..order {
-                    let k_off = (h * order + j) * k_dim;
-                    let v_off = (h * order + j) * v_dim;
+                    let k_off = (j * n_heads + h) * k_dim;
+                    let v_off = (j * n_heads + h) * v_dim;
                     if k_off + k_dim > k_all.len() || v_off + v_dim > v_all.len() {
                         continue;
                     }
@@ -1435,7 +1481,7 @@ fn gdp_ssm_forward<B: ComputeBackend>(
                     let vj = &v_all[v_off..v_off + v_dim];
                     let k_norm = kj.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
                     let inv_k = 1.0 / k_norm;
-                    let beta = 1.0 / (1.0 + (-beta_raw[h * order + j]).exp());
+                    let beta = 1.0 / (1.0 + (-beta_raw[j * n_heads + h]).exp());
 
                     // delta_v = vj - S^T k_hat; S += beta * k_hat * delta_v^T
                     for vi in 0..v_dim {
@@ -1467,15 +1513,20 @@ fn gdp_ssm_forward<B: ComputeBackend>(
             });
     }
 
-    // Gated RMSNorm (`ssm_norm * silu(attn_gate @ x_norm)`) -> `attn_output`.
+    // RMSNormGated(norm_before_gate=False, group_size = inner_dim / n_heads = 64, eps = 1e-6).
     let ssm_norm = tensor_f32_from_gguf(gguf, &format!("blk.{layer}.ssm_norm.weight"))
         .unwrap_or_else(|_| vec![1.0f32; inner_dim]);
-    let mut y_norm = vec![0.0f32; inner_dim];
-    backend.rmsnorm(&y, &ssm_norm, rms_norm_eps, &mut y_norm)?;
     let mut gate = vec![0.0f32; inner_dim];
     proj("attn_gate.weight", inner_dim, &mut gate)?;
     for i in 0..inner_dim {
-        y_norm[i] *= silu(gate[i]);
+        y[i] *= silu(gate[i]);
+    }
+    let mut y_norm = vec![0.0f32; inner_dim];
+    let group_size = (inner_dim / n_heads).max(1);
+    for g in 0..n_heads {
+        let s = g * group_size;
+        let e = (s + group_size).min(inner_dim);
+        backend.rmsnorm(&y[s..e], &ssm_norm[s..e], rms_norm_eps, &mut y_norm[s..e])?;
     }
     let out_name = format!("blk.{layer}.attn_output.weight");
     let oi = gguf
@@ -1531,9 +1582,7 @@ fn nemo_mqa_attention<B: ComputeBackend>(
     proj("attn_k.weight", kv_dim, dim, x_norm, &mut k)?;
     proj("attn_v.weight", kv_dim, dim, x_norm, &mut v)?;
 
-    backend.rope(&mut q, head_dim, pos, config.rope_theta);
-    backend.rope(&mut k, head_dim, pos, config.rope_theta);
-
+    // NoPE: position information only enters NemoChonk through the GDP mixers.
     kv_cache.write_kv(block_table, kv_layer, pos, &k, &v)?;
 
     let seq_len = pos + 1;
