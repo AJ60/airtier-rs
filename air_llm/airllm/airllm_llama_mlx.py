@@ -287,21 +287,41 @@ class AirLLMLlamaMlx:
             return AutoTokenizer.from_pretrained(self.model_local_path, trust_remote_code=True)
 
 
+    def _eos_token_ids(self):
+        """Collect EOS token id(s) from the tokenizer, tolerating None / int / list forms."""
+        eos = getattr(self.tokenizer, "eos_token_id", None)
+        if eos is None:
+            return set()
+        if isinstance(eos, int):
+            return {eos}
+        try:
+            return {int(t) for t in eos if t is not None}
+        except TypeError:
+            return {int(eos)}
+
     def generate(self, x, temperature=0, max_new_tokens=None, **kwargs):
         x = _coerce_to_mlx_array(x)
+        # A None cap used to crash with ">=None" TypeError on the first token; default to a
+        # sane budget and validate instead.
+        if max_new_tokens is None:
+            max_new_tokens = 256
+        max_new_tokens = int(max_new_tokens)
+        if max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
+        eos_ids = self._eos_token_ids()
         tokens = []
-        for token in self.model_generate(x, temperature=temperature):
+        for token in self.model_generate(
+            x, temperature=temperature, max_new_tokens=max_new_tokens, eos_token_ids=eos_ids
+        ):
+            token_id = token.item() if hasattr(token, "item") else int(token)
+            if token_id in eos_ids:
+                break
             tokens.append(token)
-
-
             if len(tokens) >= max_new_tokens:
                 break
+        return self.tokenizer.decode([t.item() for t in tokens])
 
-
-        s = self.tokenizer.decode([t.item() for t in tokens])
-        return s
-
-    def model_generate(self, x, temperature=0, max_new_tokens=None):
+    def model_generate(self, x, temperature=0, max_new_tokens=None, eos_token_ids=None):
         cache = []
         TEST_NO_LAYERED = True
 
@@ -388,22 +408,26 @@ class AirLLMLlamaMlx:
             del self.output
             gc.collect()
         self.record_memory('after_lmhead')
-        y = sample(y)
+        y = sample(y, temperature)
 
+        if eos_token_ids is None:
+            eos_token_ids = self._eos_token_ids()
+        if max_new_tokens is None:
+            max_new_tokens = 256
 
-        # y now has size [1]
-        # Since MLX is lazily evaluated nothing is computed yet.
-        # Calling y.item() would force the computation to happen at
-        # this point but we can also choose not to do that and let the
-        # user choose when to start the computation.
-        yield y
-
-
-
-        # Now we parsed the prompt and generated the first token we
-        # need to feed it back into the model and loop to generate the
-        # rest.
-        while True:
+        # Yield the first sampled token, then feed it back through the network and loop. Stop at
+        # max_new_tokens or when an EOS token is produced. The old loop was an unbounded
+        # `while True`, never checked EOS, and `sample` ignored `temperature`, so generation
+        # always ran away at temperature 0 regardless of the caller's request.
+        generated = 0
+        while generated < max_new_tokens:
+            # y now has size [1]; MLX is lazy, so y.item() below forces evaluation.
+            yield y
+            generated += 1
+            if generated >= max_new_tokens:
+                break
+            if eos_token_ids and y.item() in eos_token_ids:
+                break
             # Unsqueezing the last dimension to add a sequence length
             # dimension of 1
             x = y[:, None]
@@ -464,7 +488,7 @@ class AirLLMLlamaMlx:
             if not self.test_nonlayered:
                 self.output = nn.Linear(self.model_args.dim, self.model_args.vocab_size, bias=False)
                 self.output.update(self.load_lm_head_weights())
-            y = sample(self.output(x[:, -1]))
+            y = sample(self.output(x[:, -1]), temperature)
 
             # force execution
             mx.eval(y)
@@ -473,4 +497,5 @@ class AirLLMLlamaMlx:
                 gc.collect()
 
             self.record_memory('after_lmhead')
-            yield y
+            # The yield moved to the top of the loop so the token count and the EOS stop are
+            # checked before each emitted token; yielding here too would double-emit.

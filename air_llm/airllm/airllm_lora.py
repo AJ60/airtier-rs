@@ -38,17 +38,13 @@ class _StreamedModule(torch.autograd.Function):
     Inputs and outputs of ``apply`` are CPU tensors so the 64-layer graph does
     not pin 64 hidden states on the GPU. LoRA grads are written on the inner
     ``out.backward(g)`` and are *not* Function outputs.
+
+    Trainer/kind/extras are passed through ``apply`` instead of stashed on class
+    attributes, so nested or concurrent training graphs cannot clobber each other.
     """
 
-    trainer = None
-    kind = None
-    extras = None
-
     @staticmethod
-    def forward(ctx, hidden):
-        trainer = _StreamedModule.trainer
-        kind = _StreamedModule.kind
-        extras = _StreamedModule.extras
+    def forward(ctx, hidden, trainer, kind, extras):
         ctx.trainer = trainer
         ctx.kind = kind
         ctx.extras = extras
@@ -73,7 +69,7 @@ class _StreamedModule(torch.autograd.Function):
             trainer._evict(stream_idx)
             trainer._prefetch_stream(stream_idx - 1)
         grad_hidden = h.grad if h.grad is not None else torch.zeros_like(h)
-        return grad_hidden.cpu()
+        return grad_hidden.cpu(), None, None, None
 
 
 class AirLLMLoRA(AirLLMQwen3_5):
@@ -266,15 +262,7 @@ class AirLLMLoRA(AirLLMQwen3_5):
         return out.detach().cpu()
 
     def _apply_streamed(self, hidden, kind, extras):
-        _StreamedModule.trainer = self
-        _StreamedModule.kind = kind
-        _StreamedModule.extras = extras
-        try:
-            return _StreamedModule.apply(hidden)
-        finally:
-            _StreamedModule.trainer = None
-            _StreamedModule.kind = None
-            _StreamedModule.extras = None
+        return _StreamedModule.apply(hidden, self, kind, extras)
 
     def _make_masks(self, hidden_shape, attention_mask, text_position_ids):
         try:

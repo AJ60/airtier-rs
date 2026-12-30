@@ -17,6 +17,7 @@ if "airllm" not in sys.modules:
     _pkg.__path__ = [str(_AIRLLM_DIR)]
     sys.modules["airllm"] = _pkg
 
+import airllm.chunked_ce as chunked_ce_mod
 from airllm.chunked_ce import chunked_linear_cross_entropy
 from airllm.lora_linear import (
     LoRALinear,
@@ -72,6 +73,52 @@ class TestLoRALinear(unittest.TestCase):
         self.assertTrue(torch.allclose(block.q_proj.lora_A.cpu(), state["q_proj.lora_A"]))
 
 
+class TestStreamedModule(unittest.TestCase):
+    def test_no_global_trainer_state_and_backward_runs_cleanup(self):
+        from airllm.airllm_lora import _StreamedModule
+
+        for attr in ("trainer", "kind", "extras"):
+            self.assertFalse(hasattr(_StreamedModule, attr),
+                             f"_StreamedModule.{attr} should be passed through apply()")
+
+        events = []
+
+        class DummyTrainer:
+            device = torch.device("cpu")
+
+            def _run_streamed(self, kind, hidden, extras, grad):
+                events.append(("run", kind, grad, extras["tag"]))
+                if grad:
+                    with torch.enable_grad():
+                        return hidden * 2.0
+                return hidden * 2.0
+
+            def _stream_idx_for_kind(self, kind):
+                return 1 + kind[1]
+
+            def _evict(self, stream_idx):
+                events.append(("evict", stream_idx))
+
+            def _prefetch_stream(self, stream_idx):
+                events.append(("prefetch", stream_idx))
+
+        trainer = DummyTrainer()
+        hidden = torch.tensor([[1.0, 2.0]], requires_grad=True)
+        out = _StreamedModule.apply(hidden, trainer, ("decoder", 2), {"tag": "x"})
+        self.assertTrue(torch.allclose(out, hidden * 2.0))
+        self.assertEqual(hasattr(_StreamedModule, "trainer"), False)
+        self.assertEqual(events, [("run", ("decoder", 2), False, "x")])
+
+        out.sum().backward()
+        self.assertTrue(torch.allclose(hidden.grad, torch.full_like(hidden, 2.0)))
+        self.assertEqual(events, [
+            ("run", ("decoder", 2), False, "x"),
+            ("run", ("decoder", 2), True, "x"),
+            ("evict", 3),
+            ("prefetch", 2),
+        ])
+
+
 class TestChunkedCE(unittest.TestCase):
     def test_matches_full_cross_entropy(self):
         torch.manual_seed(1)
@@ -104,6 +151,66 @@ class TestChunkedCE(unittest.TestCase):
         loss.backward()
         self.assertEqual(tuple(hidden.grad.shape), (2, 4, 8))
         self.assertTrue(math.isfinite(loss.item()))
+
+    def test_reduction_sum_and_none_match_reference(self):
+        torch.manual_seed(3)
+        n, h, v = 5, 6, 13
+        labels = torch.tensor([0, 4, -100, 12, 7])
+        weight = torch.randn(v, h)
+
+        hidden = torch.randn(n, h, requires_grad=True)
+        loss_sum = chunked_linear_cross_entropy(
+            hidden, weight, labels, chunk_size=4, reduction="sum")
+        ref_sum = F.cross_entropy(hidden @ weight.t(), labels, ignore_index=-100, reduction="sum")
+        self.assertTrue(torch.allclose(loss_sum, ref_sum, rtol=1e-4, atol=1e-5))
+        loss_sum.backward()
+
+        hidden2 = torch.randn(n, h, requires_grad=True)
+        loss_none = chunked_linear_cross_entropy(
+            hidden2, weight, labels, chunk_size=4, reduction="none")
+        ref_none = F.cross_entropy(
+            hidden2 @ weight.t(), labels, ignore_index=-100, reduction="none")
+        self.assertTrue(torch.allclose(loss_none, ref_none, rtol=1e-4, atol=1e-5))
+        weights_per_row = torch.tensor([1.0, 2.0, 3.0, 0.5, 4.0])
+        (loss_none * weights_per_row).sum().backward()
+        # Recompute reference graph for a clean comparison.
+        hidden3 = hidden2.detach().clone().requires_grad_(True)
+        ref3 = F.cross_entropy(
+            hidden3 @ weight.t(), labels, ignore_index=-100, reduction="none")
+        (ref3 * weights_per_row).sum().backward()
+        self.assertTrue(torch.allclose(hidden2.grad, hidden3.grad, rtol=1e-4, atol=1e-5))
+
+    def test_all_ignored_labels_produce_zero_loss_and_grad(self):
+        hidden = torch.randn(3, 4, requires_grad=True)
+        weight = torch.randn(7, 4)
+        labels = torch.full((3,), -100, dtype=torch.long)
+        loss = chunked_linear_cross_entropy(hidden, weight, labels, chunk_size=2)
+        self.assertEqual(loss.item(), 0.0)
+        loss.backward()
+        self.assertTrue(torch.equal(hidden.grad, torch.zeros_like(hidden)))
+
+    def test_invalid_inputs_are_rejected(self):
+        hidden = torch.randn(3, 4)
+        weight = torch.randn(7, 4)
+        with self.assertRaises(ValueError):
+            chunked_linear_cross_entropy(hidden, weight, torch.tensor([0, 1, 7]))
+        with self.assertRaises(ValueError):
+            chunked_linear_cross_entropy(hidden, weight, torch.tensor([0, 1]))
+        with self.assertRaises(ValueError):
+            chunked_linear_cross_entropy(hidden, torch.randn(7, 5), torch.tensor([0, 1, 2]))
+        with self.assertRaises(ValueError):
+            chunked_linear_cross_entropy(hidden, weight, torch.tensor([0, 1, 2]), reduction="bad")
+        with self.assertRaises(ValueError):
+            chunked_linear_cross_entropy(torch.randn(4), weight, torch.tensor([0, 1, 2, 3]))
+
+    def test_no_mutable_class_globals_remain(self):
+        for attr in ("weight", "chunk_size", "ignore_index", "reduction"):
+            self.assertFalse(hasattr(chunked_ce_mod._ChunkedCE, attr),
+                             f"_ChunkedCE.{attr} should be passed through apply()")
+        # The wrapper no longer mutates class state as a side effect.
+        hidden = torch.randn(2, 4)
+        chunked_linear_cross_entropy(hidden, torch.randn(5, 4), torch.tensor([0, 1]))
+        self.assertFalse(hasattr(chunked_ce_mod._ChunkedCE, "weight"))
 
 
 class _OffloadPack:

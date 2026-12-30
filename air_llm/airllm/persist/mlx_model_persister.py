@@ -63,34 +63,50 @@ class MlxModelPersister(ModelPersister):
         super(MlxModelPersister, self).__init__(*args, **kwargs)
 
 
+    @staticmethod
+    def _stem(layer_name):
+        layer_name = str(layer_name)
+        return layer_name[:-1] if layer_name.endswith('.') else layer_name
+
     def model_persist_exist(self, layer_name, saving_path):
-
-
-
-        safetensor_exists = os.path.exists(str(saving_path / (layer_name + 'mlx.npz')))
-        done_marker_exists = os.path.exists(str(saving_path / (layer_name + 'mlx.done')))
-
-        #print(f"checking {layer_name}, {saving_path} - {safetensor_exists},{done_marker_exists}")
-
+        saving_path = Path(saving_path)
+        stem = self._stem(layer_name)
+        safetensor_exists = (saving_path / (stem + '.mlx.npz')).is_file()
+        done_marker_exists = (saving_path / (stem + '.mlx.done')).is_file()
         return safetensor_exists and done_marker_exists
 
     def persist_model(self, state_dict, layer_name, saving_path):
-        #save_file(state_dict, saving_path / (layer_name + 'safetensors'))
+        saving_path = Path(saving_path)
+        stem = self._stem(layer_name)
+        target = saving_path / (stem + '.mlx.npz')
+        marker = saving_path / (stem + '.mlx.done')
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp.npz")
         weights = {k: v.to(torch.float16).numpy() for k, v in state_dict.items()}
-        np.savez(
-            saving_path / (layer_name + 'mlx'),
-            **weights#map_torch_to_mlx(state_dict)
-        )
-
-        print(f"saved as: {saving_path / (layer_name + 'mlx')}")
-
-        # set done marker
-        (saving_path / (layer_name + 'mlx.done')).touch()
+        try:
+            # np.savez appends .npz to string paths, so pass an open binary handle.
+            with open(tmp, 'wb') as handle:
+                np.savez(handle, **weights)  # map_torch_to_mlx(state_dict)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, target)
+            marker_tmp = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
+            with open(marker_tmp, 'w', encoding='utf-8') as handle:
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(marker_tmp, marker)
+        finally:
+            for leftover in (tmp, marker.with_name(f"{marker.name}.{os.getpid()}.tmp")):
+                try:
+                    if leftover.exists():
+                        leftover.unlink()
+                except OSError:
+                    pass
+        print(f"saved as: {target}")
 
 
     def load_model(self, layer_name, path):
         try:
-            to_load_path = Path(path) / (layer_name + ".mlx.npz")
+            to_load_path = Path(path) / (self._stem(layer_name) + ".mlx.npz")
             #available = psutil.virtual_memory().available / 1024 / 1024
             #print(f"start loading: {to_load_path}, before loading: {available:.02f}")
             layer_state_dict = mx.load(str(to_load_path))

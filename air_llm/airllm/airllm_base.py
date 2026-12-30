@@ -127,6 +127,20 @@ class AirLLMBaseModel:
             CUDA cache is no longer emptied between layers.
         """
 
+        # Lifecycle state is initialized first so close()/__del__ are safe even if construction
+        # fails part-way through.
+        self._closed = False
+        self._executor = None
+        self._prefetch_future = None
+        self._prefetched_idx = None
+        self._streamed_indices = []
+        self._streamed_set = set()
+        self._streamed_modules = []
+        self._expert_modules = []
+        self._forward_hook_handles = []
+        self._expert_hook_handles = []
+        self._mmap_tables = []
+
         self.profiling_mode = profiling_mode
         self.profiler = LayeredProfiler()
 
@@ -196,30 +210,34 @@ class AirLLMBaseModel:
         if self.compression is not None and self.prefetching:
             print("prefetching is not supported together with compression for now; disabling prefetching.")
             self.prefetching = False
-        self._executor = ThreadPoolExecutor(max_workers=1) if self.prefetching else None
-        self._prefetch_future = None
-        self._prefetched_idx = None
 
-        self.init_model()
+        try:
+            self._executor = ThreadPoolExecutor(max_workers=1) if self.prefetching else None
 
-        # compute layer count from the instantiated model
-        model_attr = self.model
-        for attr_name in self.layer_names_dict["layer_prefix"].split("."):
-            model_attr = getattr(model_attr, attr_name)
-        layers_count = len(model_attr)
+            self.init_model()
 
-        self.layer_names = [self.layer_names_dict['embed']] + \
-                           [f'{self.layer_names_dict["layer_prefix"]}.{i}' for i in range(layers_count)] + \
-                           [self.layer_names_dict['norm'], self.layer_names_dict['lm_head']]
+            # compute layer count from the instantiated model
+            model_attr = self.model
+            for attr_name in self.layer_names_dict["layer_prefix"].split("."):
+                model_attr = getattr(model_attr, attr_name)
+            layers_count = len(model_attr)
 
-        self.max_seq_len = max_seq_len
+            self.layer_names = [self.layer_names_dict['embed']] + \
+                               [f'{self.layer_names_dict["layer_prefix"]}.{i}' for i in range(layers_count)] + \
+                               [self.layer_names_dict['norm'], self.layer_names_dict['lm_head']]
 
-        self.set_layers_from_layer_names()
-        if load_resident:
-            self._load_resident_modules()
-        self._load_cpu_resident_modules()
-        if install_hooks:
-            self._install_streaming_hooks()
+            self.max_seq_len = max_seq_len
+
+            self.set_layers_from_layer_names()
+            if load_resident:
+                self._load_resident_modules()
+            self._load_cpu_resident_modules()
+            if install_hooks:
+                self._install_streaming_hooks()
+        except BaseException:
+            # Don't leak the prefetch worker thread or any hooks/tensors if construction fails.
+            self.close()
+            raise
 
     # ---- customization hooks for subclasses -------------------------------------------------
 
@@ -610,29 +628,40 @@ class AirLLMBaseModel:
         state_dict = self._decompress_state_dict(state_dict)
         marker = self.layer_names_dict.get('cpu_resident_marker')
         moved = []
-        for param_name in self._param_names_from_state_dict(state_dict):
-            # A nested CPU table (Flash-Next PLE) must never be placed on the GPU, even if a
-            # decoder-layer shard still contains it.
-            if param_name in getattr(self, '_cpu_resident_params', ()):
-                continue
-            if marker and marker in param_name:
-                continue
-            if self.hf_quantizer is not None and self._needs_quantization(param_name):
-                # On-the-fly-quantizing schemes (e.g. bitsandbytes) reconstruct the param from the
-                # weight plus companion quant-state tensors carried in state_dict.
-                self.hf_quantizer.create_quantized_param(self.model, state_dict[param_name], param_name,
-                                                         self.running_device, state_dict)
-            else:
-                # Normal load. Only ordinary high-precision tensors get cast to the runtime dtype;
-                # pre-quantized payloads must be placed verbatim (see _should_load_verbatim).
-                value = state_dict[param_name]
-                self._adopt_checkpoint_shape(param_name, value)
-                if self._should_load_verbatim(param_name, value):
-                    set_module_tensor_to_device(self.model, param_name, self.running_device, value=value)
+        try:
+            for param_name in self._param_names_from_state_dict(state_dict):
+                # A nested CPU table (Flash-Next PLE) must never be placed on the GPU, even if a
+                # decoder-layer shard still contains it.
+                if param_name in getattr(self, '_cpu_resident_params', ()):
+                    continue
+                if marker and marker in param_name:
+                    continue
+                moved.append(param_name)
+                if self.hf_quantizer is not None and self._needs_quantization(param_name):
+                    # On-the-fly-quantizing schemes (e.g. bitsandbytes) reconstruct the param from
+                    # the weight plus companion quant-state tensors carried in state_dict.
+                    self.hf_quantizer.create_quantized_param(self.model, state_dict[param_name], param_name,
+                                                             self.running_device, state_dict)
                 else:
-                    set_module_tensor_to_device(self.model, param_name, self.running_device,
-                                                value=value, dtype=self.running_dtype)
-            moved.append(param_name)
+                    # Normal load. Only ordinary high-precision tensors get cast to the runtime
+                    # dtype; pre-quantized payloads must be placed verbatim (see
+                    # _should_load_verbatim).
+                    value = state_dict[param_name]
+                    self._adopt_checkpoint_shape(param_name, value)
+                    if self._should_load_verbatim(param_name, value):
+                        set_module_tensor_to_device(self.model, param_name, self.running_device, value=value)
+                    else:
+                        set_module_tensor_to_device(self.model, param_name, self.running_device,
+                                                    value=value, dtype=self.running_dtype)
+        except BaseException:
+            # Roll back anything already materialised so a failed load doesn't leave half a layer
+            # pinned on the device.
+            for param_name in moved:
+                try:
+                    set_module_tensor_to_device(self.model, param_name, 'meta')
+                except Exception:
+                    pass
+            raise
         return moved
 
     # Suffixes of the companion tensors that pre-quantized checkpoints ship alongside a weight
@@ -732,6 +761,7 @@ class AirLLMBaseModel:
             mmap_meta = Path(self.checkpoint_path) / f"{name}.mmap.json"
             if mmap_meta.exists():
                 table = open_ngram_mmap_table(self.checkpoint_path, name)
+                self._mmap_tables.append(table)
                 self._install_mmap_embedding(name, table)
                 self._cpu_resident_params.add(f"{name}.weight")
                 print(f"cpu-resident mmap embedding: {name} "
@@ -773,14 +803,16 @@ class AirLLMBaseModel:
             self._streamed_indices = list(range(n))
 
         self._streamed_set = set(self._streamed_indices)
+        self._streamed_modules = []
 
         self._setup_expert_streaming()
 
         for idx in self._streamed_indices:
             module = self.layers[idx]
             module._airllm_idx = idx
-            module.register_forward_pre_hook(self._pre_hook)
-            module.register_forward_hook(self._post_hook)
+            self._forward_hook_handles.append(module.register_forward_pre_hook(self._pre_hook))
+            self._forward_hook_handles.append(module.register_forward_hook(self._post_hook))
+            self._streamed_modules.append(module)
 
     # ---- per-expert streaming ---------------------------------------------------------------
 
@@ -799,6 +831,7 @@ class AirLLMBaseModel:
         self._expert_streaming = False
         self._expert_keys = {}
         self._non_expert_keys = {}
+        self._expert_modules = []
 
         expert_prefix = self.layer_names_dict.get('expert_prefix')
         if not expert_prefix:
@@ -861,8 +894,11 @@ class AirLLMBaseModel:
                     continue
                 expert_module = experts_container[expert_idx]
                 expert_module._airllm_expert = (idx, expert_idx)
-                expert_module.register_forward_pre_hook(self._expert_pre_hook)
-                expert_module.register_forward_hook(self._expert_post_hook)
+                self._expert_hook_handles.append(
+                    expert_module.register_forward_pre_hook(self._expert_pre_hook))
+                self._expert_hook_handles.append(
+                    expert_module.register_forward_hook(self._expert_post_hook))
+                self._expert_modules.append(expert_module)
                 hooked += 1
 
         if hooked:
@@ -896,16 +932,25 @@ class AirLLMBaseModel:
 
     def _pre_hook(self, module, args):
         idx = module._airllm_idx
+        fut = self._prefetch_future
 
-        if self.prefetching and self._prefetch_future is not None and self._prefetched_idx == idx:
-            state_dict = self._prefetch_future.result()
+        if self.prefetching and fut is not None and self._prefetched_idx == idx:
             self._prefetch_future = None
+            self._prefetched_idx = None
+            state_dict = fut.result()
         else:
+            # A prefetch for a different module is stale (e.g. a previous forward aborted, or the
+            # execution order changed). Discard it instead of leaving a worker writing into a
+            # result slot nobody will consume.
+            if fut is not None:
+                fut.cancel()
+                self._prefetch_future = None
+                self._prefetched_idx = None
             state_dict = self._load_streamed_layer(idx)
 
         module._airllm_moved = self.move_layer_to_device(state_dict)
 
-        if self.prefetching:
+        if self.prefetching and self._executor is not None:
             nxt = self._next_streamed_idx(idx)
             if nxt is not None:
                 self._prefetch_future = self._executor.submit(self._load_streamed_layer, nxt)
@@ -916,24 +961,138 @@ class AirLLMBaseModel:
         # cpu-resident child such as Flash-Next's n-gram table, which lives under a decoder layer
         # but must stay materialised on the host. When any of those are in play, only release the
         # tensors this hook actually placed.
+        moved = getattr(module, '_airllm_moved', [])
         if (self.hf_quantizer is not None
                 or getattr(self, '_expert_streaming', False)
                 or getattr(self, '_cpu_resident_params', None)):
-            for param_name in getattr(module, '_airllm_moved', []):
+            for param_name in moved:
                 set_module_tensor_to_device(self.model, param_name, 'meta')
         else:
             module.to('meta')
+        module._airllm_moved = []
         if self.clean_memory_per_layer:
             clean_memory()
         return output
 
+    # ---- lifecycle --------------------------------------------------------------------------
+
+    def _release_leftover_weights(self):
+        """Evict any layer/expert tensors left materialised after an aborted or failed call."""
+        if getattr(self, '_closed', False):
+            return
+        model = getattr(self, 'model', None)
+        if model is None:
+            return
+        modules = list(getattr(self, '_streamed_modules', []))
+        modules.extend(getattr(self, '_expert_modules', []))
+        released = False
+        for module in modules:
+            moved = getattr(module, '_airllm_moved', None)
+            if not moved:
+                continue
+            for param_name in moved:
+                try:
+                    set_module_tensor_to_device(model, param_name, 'meta')
+                except Exception:
+                    pass
+            module._airllm_moved = []
+            released = True
+        if released:
+            try:
+                clean_memory()
+            except Exception:
+                pass
+
+    def close(self):
+        """Release prefetch resources, hooks and materialised weights. Idempotent."""
+        if getattr(self, '_closed', False):
+            return
+        self._closed = True
+
+        fut = getattr(self, '_prefetch_future', None)
+        if fut is not None:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
+            self._prefetch_future = None
+            self._prefetched_idx = None
+
+        executor = getattr(self, '_executor', None)
+        if executor is not None:
+            self._executor = None
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except TypeError:  # Python < 3.9
+                executor.shutdown(wait=False)
+
+        for handle in (list(getattr(self, '_forward_hook_handles', []))
+                       + list(getattr(self, '_expert_hook_handles', []))):
+            try:
+                handle.remove()
+            except Exception:
+                pass
+        self._forward_hook_handles = []
+        self._expert_hook_handles = []
+
+        model = getattr(self, 'model', None)
+        if model is not None:
+            modules = list(getattr(self, '_streamed_modules', []))
+            modules.extend(getattr(self, '_expert_modules', []))
+            released = False
+            for module in modules:
+                moved = getattr(module, '_airllm_moved', None)
+                if not moved:
+                    continue
+                for param_name in moved:
+                    try:
+                        set_module_tensor_to_device(model, param_name, 'meta')
+                    except Exception:
+                        pass
+                module._airllm_moved = []
+                released = True
+            if released:
+                try:
+                    clean_memory()
+                except Exception:
+                    pass
+
+        tables = getattr(self, '_mmap_tables', None)
+        if tables is not None:
+            tables.clear()
+
+    def _check_open(self):
+        if getattr(self, '_closed', False):
+            raise RuntimeError("AirLLM model is closed")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
     # ---- delegation to the underlying transformers model ------------------------------------
 
     def generate(self, *args, **kwargs):
-        return self.model.generate(*args, **kwargs)
+        self._check_open()
+        try:
+            return self.model.generate(*args, **kwargs)
+        finally:
+            self._release_leftover_weights()
 
     def forward(self, *args, **kwargs):
-        return self.model(*args, **kwargs)
+        self._check_open()
+        try:
+            return self.model(*args, **kwargs)
+        finally:
+            self._release_leftover_weights()
 
     def __call__(self, *args, **kwargs):
-        return self.model(*args, **kwargs)
+        return self.forward(*args, **kwargs)

@@ -154,6 +154,92 @@ _DTYPE_TAGS = {
 }
 _TAG_DTYPES = {tag: dtype for dtype, tag in _DTYPE_TAGS.items()}
 
+SPLIT_MANIFEST_NAME = 'splits_manifest.json'
+SPLIT_MANIFEST_VERSION = 1
+
+
+def _tmp_sibling(path):
+    """A same-directory temporary path, so os.replace stays on one filesystem."""
+    path = Path(path)
+    return path.with_name(f"{path.name}.{os.getpid()}.tmp")
+
+
+def _atomic_write_text(path, text):
+    path = Path(path)
+    tmp = _tmp_sibling(path)
+    try:
+        with open(tmp, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _atomic_write_json(path, obj):
+    _atomic_write_text(path, json.dumps(obj, indent=2, sort_keys=True))
+
+
+def _atomic_touch(path):
+    _atomic_write_text(path, "")
+
+
+def _module_stem(layer_name):
+    """Module name without the trailing '.' used by split prefixes."""
+    layer_name = str(layer_name)
+    return layer_name[:-1] if layer_name.endswith('.') else layer_name
+
+
+def _load_ngram_mmap_meta(local_path, layer_name):
+    """Validate an n-gram mmap manifest and data file before mapping it.
+
+    A truncated write or a hand-edited/corrupt .mmap.json should fail loudly with a useful error,
+    never produce a wrongly shaped table or map past the end of the file.
+    """
+    stem = _module_stem(layer_name)
+    meta_path = Path(local_path) / (stem + '.mmap.json')
+    raw_path = Path(local_path) / (stem + '.mmap')
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"ngram mmap metadata missing: {meta_path}")
+    if not raw_path.is_file():
+        raise FileNotFoundError(f"ngram mmap data missing: {raw_path}")
+    try:
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid ngram mmap metadata {meta_path}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise ValueError(f"invalid ngram mmap metadata {meta_path}: expected a JSON object")
+    for key in ('rows', 'cols', 'nbytes', 'dtype'):
+        if key not in meta:
+            raise ValueError(f"invalid ngram mmap metadata {meta_path}: missing {key!r}")
+    rows, cols, nbytes, dtype_tag = meta['rows'], meta['cols'], meta['nbytes'], meta['dtype']
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows <= 0:
+        raise ValueError(f"invalid ngram mmap metadata {meta_path}: rows={rows!r}")
+    if isinstance(cols, bool) or not isinstance(cols, int) or cols <= 0:
+        raise ValueError(f"invalid ngram mmap metadata {meta_path}: cols={cols!r}")
+    if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes <= 0:
+        raise ValueError(f"invalid ngram mmap metadata {meta_path}: nbytes={nbytes!r}")
+    if not isinstance(dtype_tag, str) or dtype_tag not in _TAG_DTYPES:
+        raise ValueError(
+            f"invalid ngram mmap metadata {meta_path}: unsupported dtype {dtype_tag!r}")
+    dtype = _TAG_DTYPES[dtype_tag]
+    item_size = torch.finfo(dtype).bits // 8
+    expected = rows * cols * item_size
+    if nbytes != expected:
+        raise ValueError(
+            f"invalid ngram mmap metadata {meta_path}: nbytes={nbytes} != "
+            f"rows*cols*itemsize={expected}")
+    actual = raw_path.stat().st_size
+    if actual != nbytes:
+        raise ValueError(
+            f"invalid ngram mmap data {raw_path}: size={actual} != expected {nbytes}")
+    return meta_path, raw_path, meta, dtype, rows, cols, nbytes
+
 
 def merge_ngram_embedding_shards(state_dict):
     """Concatenate ``ngram_embedding.shard_N.weight`` tensors into ``ngram_embedding.weight``.
@@ -222,9 +308,15 @@ def load_merged_ngram_embedding(local_path, layer_name):
 
 
 def ngram_mmap_exists(saving_path, layer_name):
-    return (os.path.exists(str(saving_path / (layer_name + 'mmap')))
-            and os.path.exists(str(saving_path / (layer_name + 'mmap.json')))
-            and os.path.exists(str(saving_path / (layer_name + 'mmap.done'))))
+    saving_path = Path(saving_path)
+    done = saving_path / (_module_stem(layer_name) + '.mmap.done')
+    if not done.is_file():
+        return False
+    try:
+        _load_ngram_mmap_meta(saving_path, layer_name)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _ngram_shard_items(layer_prefix, index):
@@ -249,6 +341,7 @@ def _ngram_shard_items(layer_prefix, index):
 def persist_ngram_mmap(layer_prefix, index, checkpoint_path, saving_path,
                        repo_id=None, hf_token=None):
     """Stream n-gram shards into a file-backed mmap without holding the full table in RAM."""
+    saving_path = Path(saving_path)
     if ngram_mmap_exists(saving_path, layer_prefix):
         return
     items = _ngram_shard_items(layer_prefix, index)
@@ -260,6 +353,18 @@ def persist_ngram_mmap(layer_prefix, index, checkpoint_path, saving_path,
         assert repo_id is not None
         huggingface_hub.snapshot_download(repo_id, allow_patterns=os.path.basename(first_file),
                                           token=hf_token)
+
+    stem = _module_stem(layer_prefix)
+    raw_path = saving_path / (stem + '.mmap')
+    meta_path = saving_path / (stem + '.mmap.json')
+    done_path = saving_path / (stem + '.mmap.done')
+    tmp_path = _tmp_sibling(raw_path)
+    # Drop any stale completion marker first: if we crash mid-rewrite the directory must not
+    # look complete.
+    try:
+        done_path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
     open_handles = {}
     try:
@@ -279,54 +384,78 @@ def persist_ngram_mmap(layer_prefix, index, checkpoint_path, saving_path,
             return _handle(filename).get_tensor(key)
 
         first = _tensor(items[0][2], items[0][1])
-        cols = first.shape[1]
+        if first.dim() != 2:
+            raise ValueError(
+                f"ngram shard {items[0][1]} must be 2D, got shape {tuple(first.shape)}")
+        cols = int(first.shape[1])
         dtype = first.dtype
         if dtype not in _DTYPE_TAGS:
             raise ValueError(f"unsupported n-gram mmap dtype {dtype}")
-        rows = first.shape[0]
+        rows = int(first.shape[0])
         shapes_rest = []
         for _, key, filename in items[1:]:
-            shapes_rest.append(tuple(_handle(filename).get_slice(key).get_shape()))
-            rows += shapes_rest[-1][0]
+            shape = tuple(int(d) for d in _handle(filename).get_slice(key).get_shape())
+            if len(shape) != 2:
+                raise ValueError(f"ngram shard {key} must be 2D, got shape {shape}")
+            if shape[1] != cols:
+                raise ValueError(
+                    f"ngram shard {key} has {shape[1]} columns, expected {cols}")
+            shapes_rest.append(shape)
+            rows += shape[0]
 
-        raw_path = Path(saving_path) / (layer_prefix + 'mmap')
-        tmp_path = Path(saving_path) / (layer_prefix + 'mmap.tmp')
         nbytes = rows * cols * first.element_size()
+        if rows <= 0 or cols <= 0 or nbytes <= 0:
+            raise ValueError(
+                f"invalid ngram mmap shape ({rows} x {cols}) for {layer_prefix}")
         print(f"writing n-gram mmap ({rows} x {cols} {_DTYPE_TAGS[dtype]}, "
               f"{nbytes / (1024 ** 3):.1f}GB) to {raw_path}")
+        written = 0
         with open(tmp_path, 'wb') as out:
-            out.write(first.contiguous().view(torch.uint8).numpy().tobytes())
+            def _write_chunk(tensor):
+                nonlocal written
+                out.write(tensor.contiguous().view(torch.uint8).numpy().tobytes())
+                written += tensor.numel() * tensor.element_size()
+
+            _write_chunk(first)
             del first
             for (_, key, filename), shape in zip(items[1:], shapes_rest):
                 piece = _tensor(filename, key)
                 if tuple(piece.shape) != shape:
                     raise ValueError(f"{key} shape {tuple(piece.shape)} != {shape}")
-                out.write(piece.contiguous().view(torch.uint8).numpy().tobytes())
+                if piece.dtype != dtype:
+                    raise ValueError(f"{key} dtype {piece.dtype} != {dtype}")
+                _write_chunk(piece)
                 del piece
-        tmp_path.replace(raw_path)
+            out.flush()
+        if written != nbytes:
+            raise ValueError(f"wrote {written} bytes for ngram mmap {raw_path}, expected {nbytes}")
+        os.replace(tmp_path, raw_path)
         meta = {
             'rows': rows,
             'cols': cols,
             'dtype': _DTYPE_TAGS[dtype],
             'nbytes': nbytes,
         }
-        with open(Path(saving_path) / (layer_prefix + 'mmap.json'), 'w') as f:
-            json.dump(meta, f)
-        (Path(saving_path) / (layer_prefix + 'mmap.done')).touch()
+        _atomic_write_json(meta_path, meta)
+        _atomic_touch(done_path)
         print(f"saved n-gram mmap as: {raw_path}")
     finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
         for cm, _handle_obj in open_handles.values():
             cm.__exit__(None, None, None)
 
 
 def open_ngram_mmap_table(local_path, layer_name):
     """Map a persisted n-gram table without copying it into anonymous RAM."""
-    meta_path = Path(local_path) / (layer_name + '.mmap.json')
-    raw_path = Path(local_path) / (layer_name + '.mmap')
-    meta = json.loads(meta_path.read_text())
-    dtype = _TAG_DTYPES[meta['dtype']]
-    rows, cols, nbytes = meta['rows'], meta['cols'], meta['nbytes']
-    storage = torch.UntypedStorage.from_file(str(raw_path), shared=True, nbytes=nbytes)
+    _, raw_path, _, dtype, rows, cols, nbytes = _load_ngram_mmap_meta(local_path, layer_name)
+    try:
+        storage = torch.UntypedStorage.from_file(str(raw_path), shared=True, nbytes=nbytes)
+    except (RuntimeError, OSError) as exc:
+        raise RuntimeError(f"could not mmap ngram table {raw_path}: {exc}") from exc
     table = torch.tensor([], dtype=dtype)
     table.set_(storage, 0, (rows, cols))
     return table
@@ -344,6 +473,8 @@ class MmapEmbedding(nn.Module):
         super().__init__()
         if table.dim() != 2:
             raise ValueError(f"mmap embedding table must be 2D, got {tuple(table.shape)}")
+        if table.shape[0] <= 0 or table.shape[1] <= 0:
+            raise ValueError(f"mmap embedding table must be non-empty, got {tuple(table.shape)}")
         self.num_embeddings, self.embedding_dim = table.shape
         self._table = table
         self.weight = nn.Parameter(
@@ -530,12 +661,26 @@ def compress_layer_state_dict(layer_state_dict, compression=None):
     return compressed_layer_state_dict if compressed_layer_state_dict is not None else layer_state_dict
 
 def remove_real_and_linked_file(to_delete):
-    if (os.path.realpath(to_delete) != to_delete):
-        targetpath = os.path.realpath(to_delete)
+    """Delete ``to_delete`` itself, without ever following a symlink.
 
-    os.remove(to_delete)
-    if (targetpath):
-         os.remove(targetpath)
+    The historical implementation compared ``os.path.realpath(to_delete)`` (a ``str``) against the
+    raw argument (usually a ``Path``), so the comparison was *always* true and ``targetpath`` was
+    always set. It then called ``os.remove`` twice: once on the path and once on its resolved
+    target. For a regular file that resolved to the same path, so the second remove raised
+    ``FileNotFoundError``; for a symlink it deleted the link *and* the target. Hugging Face caches
+    store snapshot files as symlinks into a shared ``blobs/`` directory, so removing the target
+    would corrupt every other snapshot/model that referenced the same blob.
+
+    Unlinking only the path itself is always safe: a symlink removes just the link, a hard link
+    just drops that directory entry, and a regular file is deleted. Reclaiming shared cache blobs
+    is left to the Hugging Face cache manager. A missing path is not an error, so re-running a
+    split with ``delete_original=True`` is idempotent.
+    """
+    try:
+        Path(to_delete).unlink(missing_ok=True)
+    except OSError as ex:
+        # e.g. a directory or a file locked by another process: warn but never abort the split.
+        print(f"warning: could not delete {to_delete}: {ex}")
 
 
 
@@ -564,6 +709,81 @@ def link_or_copy_file(src, dst):
         pass
     shutil.copyfile(src, dst)
     return 'copy'
+
+
+def _collect_split_manifest_layers(layers, saving_path):
+    """Map each layer prefix to the artifacts actually present on disk (name -> bytes)."""
+    manifest_layers = {layer: {} for layer in layers}
+    for entry in sorted(Path(saving_path).iterdir(), key=lambda p: p.name):
+        if not entry.is_file():
+            continue
+        name = entry.name
+        if (name == SPLIT_MANIFEST_NAME or name.endswith('.done')
+                or name.endswith('.tmp') or '.tmp.' in name):
+            continue
+        owner = layer_owner(name, layers)
+        if owner is not None:
+            manifest_layers[owner][name] = entry.stat().st_size
+    return manifest_layers
+
+
+def _write_split_manifest(saving_path, layers, compression):
+    manifest_layers = _collect_split_manifest_layers(layers, saving_path)
+    empty = [layer for layer, files in manifest_layers.items() if not files]
+    if empty:
+        raise RuntimeError(f"split did not persist artifacts for layers: {empty[:5]}")
+    data = {
+        'version': SPLIT_MANIFEST_VERSION,
+        'compression': compression,
+        'layers': manifest_layers,
+    }
+    _atomic_write_json(Path(saving_path) / SPLIT_MANIFEST_NAME, data)
+
+
+def _validate_split_manifest(saving_path, layers, compression):
+    """Return None when the manifest matches the requested split, else a reason string."""
+    path = Path(saving_path) / SPLIT_MANIFEST_NAME
+    if not path.is_file():
+        return 'manifest missing'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return f'manifest unreadable ({exc})'
+    if not isinstance(data, dict) or data.get('version') != SPLIT_MANIFEST_VERSION:
+        return 'manifest has unknown version'
+    if data.get('compression') != compression:
+        return 'manifest compression mismatch'
+    entries = data.get('layers')
+    if not isinstance(entries, dict):
+        return 'manifest has no layers map'
+    if set(entries) != set(layers):
+        return 'manifest layer set differs from checkpoint'
+    for layer in layers:
+        files = entries[layer]
+        if not isinstance(files, dict) or not files:
+            return f'manifest entry for {layer!r} is empty'
+        for fname, expected_size in files.items():
+            artifact = Path(saving_path) / str(fname)
+            if not artifact.is_file():
+                return f'manifest artifact missing: {fname}'
+            if artifact.stat().st_size != expected_size:
+                return f'manifest size mismatch for {fname}'
+    return None
+
+
+def _invalidate_split_markers(saving_path):
+    """Remove completion markers so the split loop rewrites every layer from source."""
+    saving_path = Path(saving_path)
+    try:
+        (saving_path / SPLIT_MANIFEST_NAME).unlink(missing_ok=True)
+    except OSError:
+        pass
+    for path in saving_path.iterdir():
+        if path.is_file() and (path.name.endswith('.done') or path.name.endswith('.tmp')):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def split_and_save_layers(checkpoint_path, layer_shards_saving_path=None, splitted_model_dir_name='splitted_model',
@@ -653,23 +873,40 @@ def split_and_save_layers(checkpoint_path, layer_shards_saving_path=None, splitt
     layers.sort(key=lambda layer: (_last_shard_of(layer), -len(layer)))
 
 
-    # check if splitting exists and all files are there
+    # Check whether a complete, verified split already exists. Completion markers alone are not
+    # enough: a manifest pins the expected layer set, compression and artifact sizes so a partial
+    # rewrite, a changed checkpoint or a stale cache cannot be mistaken for a complete split.
     found_layers = None
-    #print(f"checking exists: {saving_path}")
     if os.path.exists(saving_path):
-        # dir already exists, check if all layer files are there
-
         found_layers = {}
         for layer in layers:
             found_layers[layer] = ModelPersister.get_model_persister().model_persist_exist(layer, saving_path)
 
         print(f"found_layers:{found_layers}")
+        manifest_reason = _validate_split_manifest(saving_path, layers, compression)
         if all(found_layers.values()):
-            # already downloaded, return saving path...
-            print(f"saved layers already found in {saving_path}")
-            return str(saving_path)
+            if manifest_reason is None:
+                print(f"saved layers already found in {saving_path}")
+                return str(saving_path)
+            if manifest_reason == 'manifest missing':
+                # Legacy cache written before manifests existed: trust the markers once and
+                # write a manifest so future runs can verify it.
+                try:
+                    _write_split_manifest(saving_path, layers, compression)
+                except Exception as exc:  # noqa: BLE001 - re-save rather than trust unknown files
+                    print(f"could not verify existing split ({exc}); re-saving all layers.")
+                else:
+                    print(f"saved layers already found in {saving_path}")
+                    return str(saving_path)
+            else:
+                print(f"existing split rejected ({manifest_reason}); re-saving all layers.")
+                _invalidate_split_markers(saving_path)
         else:
-            print(f"some layer splits found, some are not, re-save all layers in case there's some corruptions.")
+            if manifest_reason is not None and manifest_reason != 'manifest missing':
+                print(f"partial split has invalid manifest ({manifest_reason}); re-saving all layers.")
+                _invalidate_split_markers(saving_path)
+            else:
+                print(f"some layer splits found, some are not, re-saving missing layers.")
 
     # Some checkpoints are already sharded exactly one module per file (Kimi K3, for instance, ships
     # one ~17GB shard per decoder layer). Re-writing those into per-layer files would duplicate the
@@ -828,6 +1065,8 @@ def split_and_save_layers(checkpoint_path, layer_shards_saving_path=None, splitt
         to_delete = checkpoint_path / single_modelfile
         print(f"deleting original file: {to_delete}")
         remove_real_and_linked_file(to_delete)
+
+    _write_split_manifest(saving_path, layers, compression)
 
     return str(saving_path)
 

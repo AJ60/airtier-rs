@@ -24,7 +24,10 @@ setuptools.setup(
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/lyogavin/airllm",
-    packages=setuptools.find_packages(),
+    # Ship only the package itself (plus subpackages such as airllm.persist); the test suite is
+    # not part of the installed API.
+    packages=setuptools.find_packages(include=["airllm", "airllm.*"]),
+    python_requires=">=3.10",
     # Keep the dependency surface small and pinned to a tested range so a plain
     # `pip install airllm` gives users a known-good stack with no manual upgrades.
     install_requires=[
