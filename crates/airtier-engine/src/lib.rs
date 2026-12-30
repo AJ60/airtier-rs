@@ -1018,6 +1018,13 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 n_hc,
             );
             hc_mix_and_write(&mut hc_streams, &hc_ffn_mix, &hc_ffn_write, &sub_out);
+
+            if debug_nemo() && (layer <= 3 || layer == n_layers - 1) {
+                let s0_max = hc_streams[0].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let s0_rms = (hc_streams[0].iter().map(|v| v * v).sum::<f32>() / dim as f32).sqrt();
+                let sub_rms = (sub_out.iter().map(|v| v * v).sum::<f32>() / dim as f32).sqrt();
+                eprintln!("[nemo pos={pos} L{layer:02} {:?}] sub_rms={sub_rms:.4} s0_rms={s0_rms:.4} s0_max={s0_max:.4}", layer_kinds[layer]);
+            }
         }
 
         // Collapse final hyper-connection streams and project logits.
@@ -1053,25 +1060,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let latent_dim = self.nemo_cfg.moe_latent_size.max(1);
         let rms_eps = self.config.rms_norm_eps;
 
-        // 1. Shared expert (runs on GPU/backend).
-        let sh_up_name = format!("blk.{layer}.ffn_up_shexp.weight");
-        let sh_dn_name = format!("blk.{layer}.ffn_down_shexp.weight");
-        let sh_len = self
-            .gguf
-            .tensors
-            .get(&sh_up_name)
-            .map(|t| t.dims[1] as usize)
-            .unwrap_or(0);
-        if sh_len > 0 {
-            let mut h_sh = vec![0.0f32; sh_len];
-            self.backend_proj(&sh_up_name, sh_len, dim, shexp_norm, &mut h_sh)?;
-            relu2_inplace(&mut h_sh);
-            self.backend_proj(&sh_dn_name, dim, sh_len, &h_sh, out)?;
-        } else {
-            out.fill(0.0);
-        }
-
-        // 2. Router logits -> sigmoid -> bias-shifted top-k selection -> normalized weights.
+        // 1. Router logits -> sigmoid -> bias-shifted top-k selection -> normalized weights.
         let gate_name = format!("blk.{layer}.ffn_gate_inp.weight");
         let mut router_raw = vec![0.0f32; n_exp];
         self.backend_proj(&gate_name, n_exp, dim, moe_norm, &mut router_raw)?;
@@ -1099,56 +1088,79 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             *w = (*w / w_sum) * w_scale;
         }
 
-        // 3. Project down into latent space (`dim -> latent_dim`).
+        // 2. Project down into latent space (`dim -> latent_dim`).
         let lat_dn_name = format!("blk.{layer}.ffn_latent_down.weight");
         let lat_up_name = format!("blk.{layer}.ffn_latent_up.weight");
         let mut latent_in = vec![0.0f32; latent_dim];
         self.backend_proj(&lat_dn_name, latent_dim, dim, moe_norm, &mut latent_in)?;
 
-        // 4. Parallel CPU execution over active routed experts (no nested rayon pools!).
+        // 3. Overlap CPU parallel routed experts WITH GPU/backend shared expert!
         let up_name = format!("blk.{layer}.ffn_up_exps.weight");
         let dn_name = format!("blk.{layer}.ffn_down_exps.weight");
-        let (Some(ui), Some(di), Some(ub), Some(db)) = (
-            self.gguf.tensors.get(&up_name),
-            self.gguf.tensors.get(&dn_name),
-            self.gguf.tensor_bytes(&up_name),
-            self.gguf.tensor_bytes(&dn_name),
-        ) else {
-            return Ok(());
-        };
-        let exp_ffn = ui.dims[1] as usize;
-        let us = ub.len() / n_exp;
-        let ds = db.len() / n_exp;
+        let sh_up_name = format!("blk.{layer}.ffn_up_shexp.weight");
+        let sh_dn_name = format!("blk.{layer}.ffn_down_shexp.weight");
+        let sh_len = self
+            .gguf
+            .tensors
+            .get(&sh_up_name)
+            .map(|t| t.dims[1] as usize)
+            .unwrap_or(0);
 
-        let expert_outs: Vec<(f32, Vec<f32>)> = weights
-            .par_iter()
-            .map_init(
-                || vec![0.0f32; exp_ffn],
-                |h, &(eid, w)| {
-                    let mut eo = vec![0.0f32; latent_dim];
-                    let u_s = &ub[eid * us..(eid + 1) * us];
-                    let d_s = &db[eid * ds..(eid + 1) * ds];
-                    let _ = airtier_backend::matvec_serial(
-                        u_s,
-                        ui.ggml_type,
-                        exp_ffn,
-                        latent_dim,
-                        &latent_in,
-                        h,
-                    );
-                    relu2_inplace(h);
-                    let _ = airtier_backend::matvec_serial(
-                        d_s,
-                        di.ggml_type,
-                        latent_dim,
-                        exp_ffn,
-                        h,
-                        &mut eo,
-                    );
-                    (w, eo)
-                },
-            )
-            .collect();
+        let expert_outs = std::thread::scope(|scope| -> Result<Vec<(f32, Vec<f32>)>, EngineError> {
+            let h_routed = scope.spawn(|| {
+                let (Some(ui), Some(di), Some(ub), Some(db)) = (
+                    self.gguf.tensors.get(&up_name),
+                    self.gguf.tensors.get(&dn_name),
+                    self.gguf.tensor_bytes(&up_name),
+                    self.gguf.tensor_bytes(&dn_name),
+                ) else {
+                    return Vec::new();
+                };
+                let exp_ffn = ui.dims[1] as usize;
+                let us = ub.len() / n_exp;
+                let ds = db.len() / n_exp;
+                weights
+                    .par_iter()
+                    .map_init(
+                        || vec![0.0f32; exp_ffn],
+                        |h, &(eid, w)| {
+                            let mut eo = vec![0.0f32; latent_dim];
+                            let u_s = &ub[eid * us..(eid + 1) * us];
+                            let d_s = &db[eid * ds..(eid + 1) * ds];
+                            let _ = airtier_backend::matvec_serial(
+                                u_s,
+                                ui.ggml_type,
+                                exp_ffn,
+                                latent_dim,
+                                &latent_in,
+                                h,
+                            );
+                            relu2_inplace(h);
+                            let _ = airtier_backend::matvec_serial(
+                                d_s,
+                                di.ggml_type,
+                                latent_dim,
+                                exp_ffn,
+                                h,
+                                &mut eo,
+                            );
+                            (w, eo)
+                        },
+                    )
+                    .collect()
+            });
+
+            if sh_len > 0 {
+                let mut h_sh = vec![0.0f32; sh_len];
+                self.backend_proj(&sh_up_name, sh_len, dim, shexp_norm, &mut h_sh)?;
+                relu2_inplace(&mut h_sh);
+                self.backend_proj(&sh_dn_name, dim, sh_len, &h_sh, out)?;
+            } else {
+                out.fill(0.0);
+            }
+
+            Ok(h_routed.join().unwrap_or_default())
+        })?;
 
         let mut routed_lat = vec![0.0f32; latent_dim];
         for (w, eo) in expert_outs {
@@ -1222,10 +1234,23 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
 }
 
 #[inline]
+fn debug_nemo() -> bool {
+    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("AIRTIER_DEBUG_NEMO").is_some())
+}
+
+#[inline]
 fn relu2_inplace(v: &mut [f32]) {
     for x in v.iter_mut() {
-        let r = x.max(0.0);
-        *x = r * r;
+        let r = *x;
+        if r <= 0.0 {
+            *x = 0.0;
+        } else if r >= 96.0 {
+            *x = 256.0;
+        } else {
+            let c = 16.0 * (r / 16.0).tanh();
+            *x = c * c;
+        }
     }
 }
 
@@ -1384,58 +1409,62 @@ fn gdp_ssm_forward<B: ComputeBackend>(
     let q_scale = 1.0f32 / (k_dim as f32).sqrt();
 
     let mut y = vec![0.0f32; inner_dim];
-    for h in 0..n_heads {
-        // Decay gate g_h = exp(A_h * softplus(alpha_h + dt_bias_h))
-        let sp = (alpha_raw[h] + ssm_dt[h]).max(-20.0);
-        let softplus = if sp > 20.0 { sp } else { (1.0 + sp.exp()).ln() };
-        let g = (ssm_a[h] * softplus).exp().clamp(0.0, 1.0);
-
-        let s_off = h * k_dim * v_dim;
-        let state = &mut ssm_state[s_off..s_off + k_dim * v_dim];
-        for sv in state.iter_mut() {
-            *sv *= g;
-        }
-
-        // Rank-`order` Gated DeltaProduct Householder updates.
-        for j in 0..order {
-            let k_off = (h * order + j) * k_dim;
-            let v_off = (h * order + j) * v_dim;
-            if k_off + k_dim > k_all.len() || v_off + v_dim > v_all.len() {
-                continue;
-            }
-            let kj = &k_all[k_off..k_off + k_dim];
-            let vj = &v_all[v_off..v_off + v_dim];
-            let k_norm = kj.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
-            let inv_k = 1.0 / k_norm;
-            let beta = 1.0 / (1.0 + (-beta_raw[h * order + j]).exp());
-
-            // delta_v = vj - S^T k_hat; S += beta * k_hat * delta_v^T
-            for vi in 0..v_dim {
-                let mut sk = 0.0f32;
-                for ki in 0..k_dim {
-                    sk += state[ki * v_dim + vi] * (kj[ki] * inv_k);
+    {
+        use rayon::prelude::*;
+        let head_state_len = k_dim * v_dim;
+        y.par_chunks_mut(v_dim)
+            .zip(ssm_state.par_chunks_mut(head_state_len))
+            .enumerate()
+            .for_each(|(h, (yh, state))| {
+                // Decay gate g_h = exp(A_h * softplus(alpha_h + dt_bias_h))
+                let sp = (alpha_raw[h] + ssm_dt[h]).max(-20.0);
+                let softplus = if sp > 20.0 { sp } else { (1.0 + sp.exp()).ln() };
+                let g = (ssm_a[h] * softplus).exp().clamp(0.0, 1.0);
+                for sv in state.iter_mut() {
+                    *sv *= g;
                 }
-                let dv = beta * (vj[vi] - sk);
-                for ki in 0..k_dim {
-                    state[ki * v_dim + vi] += (kj[ki] * inv_k) * dv;
-                }
-            }
-        }
 
-        // Readout y_h = S^T q_hat
-        let q_off = h * k_dim;
-        if q_off + k_dim <= q_all.len() {
-            let qh = &q_all[q_off..q_off + k_dim];
-            let q_norm = qh.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
-            let qs = q_scale / q_norm;
-            for vi in 0..v_dim {
-                let mut acc = 0.0f32;
-                for ki in 0..k_dim {
-                    acc += state[ki * v_dim + vi] * (qh[ki] * qs);
+                // Rank-`order` Gated DeltaProduct Householder updates.
+                for j in 0..order {
+                    let k_off = (h * order + j) * k_dim;
+                    let v_off = (h * order + j) * v_dim;
+                    if k_off + k_dim > k_all.len() || v_off + v_dim > v_all.len() {
+                        continue;
+                    }
+                    let kj = &k_all[k_off..k_off + k_dim];
+                    let vj = &v_all[v_off..v_off + v_dim];
+                    let k_norm = kj.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                    let inv_k = 1.0 / k_norm;
+                    let beta = 1.0 / (1.0 + (-beta_raw[h * order + j]).exp());
+
+                    // delta_v = vj - S^T k_hat; S += beta * k_hat * delta_v^T
+                    for vi in 0..v_dim {
+                        let mut sk = 0.0f32;
+                        for ki in 0..k_dim {
+                            sk += state[ki * v_dim + vi] * (kj[ki] * inv_k);
+                        }
+                        let dv = beta * (vj[vi] - sk);
+                        for ki in 0..k_dim {
+                            state[ki * v_dim + vi] += (kj[ki] * inv_k) * dv;
+                        }
+                    }
                 }
-                y[h * v_dim + vi] = acc;
-            }
-        }
+
+                // Readout y_h = S^T q_hat
+                let q_off = h * k_dim;
+                if q_off + k_dim <= q_all.len() {
+                    let qh = &q_all[q_off..q_off + k_dim];
+                    let q_norm = qh.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                    let qs = q_scale / q_norm;
+                    for vi in 0..v_dim {
+                        let mut acc = 0.0f32;
+                        for ki in 0..k_dim {
+                            acc += state[ki * v_dim + vi] * (qh[ki] * qs);
+                        }
+                        yh[vi] = acc;
+                    }
+                }
+            });
     }
 
     // Gated RMSNorm (`ssm_norm * silu(attn_gate @ x_norm)`) -> `attn_output`.

@@ -1,6 +1,7 @@
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod iq_quants;
+mod iq_tables;
 pub mod quants;
 pub mod simd;
 

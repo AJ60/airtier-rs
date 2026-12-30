@@ -1395,8 +1395,9 @@ fn parse_backend(value: &str) -> Result<&'static str> {
 }
 
 #[cfg(feature = "cuda")]
-/// VRAM budget for the CUDA weight cache: `--vram-mb`, then `AIRTIER_VRAM_MB`, then 3072 MiB.
-/// `CudaBackend::new` clamps this to the VRAM actually free at startup.
+/// VRAM budget for the CUDA weight cache: `--vram-mb`, then `AIRTIER_VRAM_MB`, then auto-sized
+/// to `free_vram - 450 MiB` (falling back to 3072 MiB if unavailable).
+/// Keeps 100% of available VRAM dedicated to hot weights/experts while KV lives in RAM.
 fn resolve_vram_budget_bytes(cli_mb: Option<usize>) -> Result<usize> {
     let mb = match cli_mb {
         Some(mb) => Some(mb),
@@ -1412,7 +1413,15 @@ fn resolve_vram_budget_bytes(cli_mb: Option<usize>) -> Result<usize> {
     match mb {
         Some(0) => anyhow::bail!("VRAM budget must be > 0 MiB"),
         Some(mb) => Ok(mb.saturating_mul(1024 * 1024)),
-        None => Ok(3 * 1024 * 1024 * 1024),
+        None => {
+            let free = airtier_backend::cuda::CudaBackend::free_vram_bytes();
+            let headroom = 450 * 1024 * 1024;
+            if free > headroom + 256 * 1024 * 1024 {
+                Ok(free - headroom)
+            } else {
+                Ok(3 * 1024 * 1024 * 1024)
+            }
+        }
     }
 }
 
