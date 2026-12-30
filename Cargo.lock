@@ -51,6 +51,7 @@ dependencies = [
  "airtier-kv",
  "airtier-tier",
  "half",
+ "rayon",
  "serde",
  "thiserror",
 ]
