@@ -846,7 +846,7 @@ fn main() -> Result<()> {
             let key_len = get_u("attention.key_length").max(128);
             let expert_used = get_u("expert_used_count").max(if get_u("expert_count") > 0 { 8 } else { 0 });
 
-            // Count real full-attention vs SSM/DeltaNet layers (handles scalar OR per-layer array).
+            // Count real full-attention vs SSM/DeltaNet layers (handles scalar, array, OR `ssm_out.weight`).
             let (attn_layers, kv_heads_avg): (usize, usize) = match gguf.metadata.get(&format!("{arch}.attention.head_count_kv")) {
                 Some(MetadataValue::Array(arr)) => {
                     let mut c = 0usize;
@@ -859,7 +859,19 @@ fn main() -> Result<()> {
                 }
                 Some(v) => {
                     let k = v.as_u64().unwrap_or(0) as usize;
-                    if k > 0 { (n_layers, k) } else { (n_layers.max(1), 1) }
+                    let ssm_by_tensor = (0..n_layers)
+                        .filter(|&i| {
+                            let ssm_out = format!("blk.{i}.ssm_out.weight");
+                            let ssm_conv = format!("blk.{i}.ssm_conv1d.weight");
+                            mp.tensor_info(&ssm_out).is_some() || mp.tensor_info(&ssm_conv).is_some()
+                        })
+                        .count();
+                    let real_attn = if ssm_by_tensor > 0 && ssm_by_tensor < n_layers {
+                        n_layers - ssm_by_tensor
+                    } else {
+                        n_layers
+                    };
+                    if k > 0 { (real_attn.max(1), k) } else { (real_attn.max(1), 1) }
                 }
                 None => (n_layers.max(1), 1),
             };
@@ -878,14 +890,15 @@ fn main() -> Result<()> {
             // Classify trunk vs routed MoE expert tensors across all shards.
             let mut trunk_bytes = 0u64;
             let mut expert_bytes = 0u64;
-            let mut moe_layers = Vec::new();
+            let mut moe_layers: Vec<(usize, bool)> = Vec::new(); // (layer_idx, fused_gate_up)
             for s in &mp.shards {
                 for (name, info) in &s.tensors {
                     if name.contains("_exps.") {
                         expert_bytes += info.byte_len;
-                        if name.ends_with(".ffn_up_exps.weight") {
+                        let fused = name.ends_with(".ffn_gate_up_exps.weight");
+                        if name.ends_with(".ffn_up_exps.weight") || fused {
                             if let Some(idx) = name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|x| x.parse::<usize>().ok()) {
-                                moe_layers.push(idx);
+                                moe_layers.push((idx, fused));
                             }
                         }
                     } else {
@@ -893,7 +906,8 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            moe_layers.sort_unstable();
+            moe_layers.sort_unstable_by_key(|&(idx, _)| idx);
+            moe_layers.dedup_by_key(|(idx, _)| *idx);
             let total_gib = (trunk_bytes + expert_bytes) as f64 / 1024f64.powi(3);
             let trunk_gib = trunk_bytes as f64 / 1024f64.powi(3);
             let exp_gib = expert_bytes as f64 / 1024f64.powi(3);
@@ -921,21 +935,26 @@ fn main() -> Result<()> {
                 "ffn_down_shexp.weight",
                 "ffn_gate.weight",
                 "ffn_up.weight",
+                "attn_qkv.weight",
+                "attn_gate.weight",
+                "ssm_out.weight",
                 "attn_q.weight",
                 "attn_k.weight",
             ];
 
-            // Warmup VRAM upload once across the model's trunk.
+            // Warmup VRAM upload once across ALL layers of the model's trunk (multi-shard aware).
             if let Some(ref b) = cuda_opt {
                 let mut yt = y_buf.clone();
-                for layer in 0..n_layers.min(40) {
-                    for suffix in trunk_suffixes.iter().take(4) {
+                for layer in 0..n_layers {
+                    let mut warmed = 0usize;
+                    for suffix in &trunk_suffixes {
+                        if warmed >= 4 { break; }
                         let tname = format!("blk.{layer}.{suffix}");
-                        if let Some(info) = gguf.tensors.get(&tname) {
-                            let bytes = gguf.tensor_bytes(&tname).unwrap();
+                        if let (Some(info), Some(bytes)) = (mp.tensor_info(&tname), mp.tensor_bytes(&tname)) {
                             let cols = (info.dims[0] as usize).min(x_buf.len());
                             let rows = (info.dims[1] as usize).min(yt.len());
                             let _ = airtier_backend::ComputeBackend::matvec(b, bytes, info.ggml_type, rows, cols, &x_buf[..cols], &mut yt[..rows]);
+                            warmed += 1;
                         }
                     }
                 }
@@ -979,46 +998,66 @@ fn main() -> Result<()> {
                 for tok in 0..tokens {
                     let wall_start = Instant::now();
                     let cpu_exp_per_layer = expert_used.saturating_sub(gpu_offloaded_per_layer);
-                    let layer_experts: Vec<(usize, Vec<usize>)> = moe_layers
-                        .iter()
-                        .map(|&layer| {
-                            let up_name = format!("blk.{layer}.ffn_up_exps.weight");
-                            let n_exp = gguf.tensors.get(&up_name).map(|i| i.dims[2] as usize).unwrap_or(1);
-                            let ids = (0..cpu_exp_per_layer)
-                                .map(|k| if k < 4 { k * 7 % n_exp } else { (tok * 13 + k * 29) % n_exp })
-                                .collect();
-                            (layer, ids)
-                        })
-                        .collect();
+                    // Flatten all layer-expert pairs into one parallel batch (1x rayon barrier per token).
+                    struct ExpJob<'a> {
+                        u_s: &'a [u8],
+                        d_s: &'a [u8],
+                        u_ty: airtier_format::GgmlType,
+                        d_ty: airtier_format::GgmlType,
+                        ur: usize,
+                        uc: usize,
+                        dr: usize,
+                        dc: usize,
+                    }
+                    let mut jobs: Vec<ExpJob<'_>> = Vec::with_capacity(moe_layers.len() * cpu_exp_per_layer);
+                    for &(layer, fused) in &moe_layers {
+                        if cpu_exp_per_layer == 0 { continue; }
+                        let up_name = if fused {
+                            format!("blk.{layer}.ffn_gate_up_exps.weight")
+                        } else {
+                            format!("blk.{layer}.ffn_up_exps.weight")
+                        };
+                        let dn_name = format!("blk.{layer}.ffn_down_exps.weight");
+                        let (Some(ui), Some(di), Some(ub), Some(db)) = (
+                            mp.tensor_info(&up_name),
+                            mp.tensor_info(&dn_name),
+                            mp.tensor_bytes(&up_name),
+                            mp.tensor_bytes(&dn_name),
+                        ) else { continue };
+                        let n_exp = ui.dims[2].max(1) as usize;
+                        let uc = (ui.dims[0] as usize).min(x_buf.len());
+                        let ur = ui.dims[1] as usize;
+                        let dc = (di.dims[0] as usize).min(ur);
+                        let dr = (di.dims[1] as usize).min(x_buf.len());
+                        let us = ub.len() / n_exp;
+                        let ds = db.len() / n_exp;
+                        for k in 0..cpu_exp_per_layer {
+                            let eid = if k < 4 { k * 7 % n_exp } else { (tok * 13 + k * 29) % n_exp };
+                            jobs.push(ExpJob {
+                                u_s: &ub[eid * us..(eid + 1) * us],
+                                d_s: &db[eid * ds..(eid + 1) * ds],
+                                u_ty: ui.ggml_type,
+                                d_ty: di.ggml_type,
+                                ur,
+                                uc,
+                                dr,
+                                dc,
+                            });
+                        }
+                    }
 
                     let (exp_ms, (trk_ms, attn_ms)) = std::thread::scope(|scope| {
                         let h_exp = scope.spawn(|| {
                             let t0 = Instant::now();
-                            for (layer, expert_ids) in &layer_experts {
-                                if expert_ids.is_empty() { continue; }
-                                let up_name = format!("blk.{layer}.ffn_up_exps.weight");
-                                let dn_name = format!("blk.{layer}.ffn_down_exps.weight");
-                                let (Some(ui), Some(di)) = (gguf.tensors.get(&up_name), gguf.tensors.get(&dn_name)) else { continue };
-                                let ub = gguf.tensor_bytes(&up_name).unwrap();
-                                let db = gguf.tensor_bytes(&dn_name).unwrap();
-                                let uc = (ui.dims[0] as usize).min(x_buf.len());
-                                let ur = ui.dims[1] as usize;
-                                let n_exp = ui.dims[2] as usize;
-                                let us = ub.len() / n_exp;
-                                let ds = db.len() / n_exp;
-                                let x_ref = &x_buf[..uc];
-                                let work: Vec<(&[u8], &[u8])> = expert_ids
-                                    .iter()
-                                    .map(|&eid| (&ub[eid * us..(eid + 1) * us], &db[eid * ds..(eid + 1) * ds]))
-                                    .collect();
-                                work.par_iter().for_each_init(
-                                    || (vec![0.0f32; ur], vec![0.0f32; uc]),
-                                    |(h, o), &(u_s, d_s)| {
-                                        let _ = airtier_backend::matvec_serial(u_s, ui.ggml_type, ur, uc, x_ref, h);
-                                        let _ = airtier_backend::matvec_serial(d_s, di.ggml_type, uc, ur, h, o);
-                                    },
-                                );
-                            }
+                            jobs.par_iter().for_each_init(
+                                || (Vec::<f32>::new(), Vec::<f32>::new()),
+                                |(h, o), job| {
+                                    if h.len() < job.ur { h.resize(job.ur, 0.0); }
+                                    if o.len() < job.dr { o.resize(job.dr, 0.0); }
+                                    let _ = airtier_backend::matvec_serial(job.u_s, job.u_ty, job.ur, job.uc, &x_buf[..job.uc], &mut h[..job.ur]);
+                                    let _ = airtier_backend::matvec_serial(job.d_s, job.d_ty, job.dr, job.dc, &h[..job.dc], &mut o[..job.dr]);
+                                },
+                            );
                             t0.elapsed().as_secs_f64() * 1000.0
                         });
 
@@ -1027,10 +1066,11 @@ fn main() -> Result<()> {
                         #[cfg(feature = "cuda")]
                         if let Some(ref b) = cuda_opt { b.set_async_mode(true); }
                         for layer in 0..n_layers {
-                            for suffix in trunk_suffixes.iter().take(4) {
+                            let mut ran = 0usize;
+                            for suffix in &trunk_suffixes {
+                                if ran >= 4 { break; }
                                 let tname = format!("blk.{layer}.{suffix}");
-                                if let Some(info) = gguf.tensors.get(&tname) {
-                                    let bytes = gguf.tensor_bytes(&tname).unwrap();
+                                if let (Some(info), Some(bytes)) = (mp.tensor_info(&tname), mp.tensor_bytes(&tname)) {
                                     let cols = info.dims[0] as usize;
                                     let rows = info.dims[1] as usize;
                                     if cols > x_buf.len() || rows > yt.len() { continue; }
@@ -1039,6 +1079,7 @@ fn main() -> Result<()> {
                                     } else {
                                         let _ = airtier_backend::ComputeBackend::matvec(&cpu, bytes, info.ggml_type, rows, cols, &x_buf[..cols], &mut yt[..rows]);
                                     }
+                                    ran += 1;
                                 }
                             }
                         }

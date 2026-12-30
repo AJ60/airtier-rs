@@ -960,6 +960,51 @@ pub fn matvec_serial(
 ) -> Result<(), BackendError> {
     let row_bytes = validated_row_bytes(weight_type, rows, cols, weight, x, out)?;
     match weight_type {
+        GgmlType::Q2_0 => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = quants::dot_q2_0_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
+        GgmlType::IQ4NL => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = quants::dot_iq4_nl_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
+        GgmlType::IQ4XS => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = quants::dot_iq4_xs_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
+        GgmlType::Q4_0 => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = quants::dot_q4_0_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
+        GgmlType::Q4_1 => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = quants::dot_q4_1_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
+        GgmlType::Q5K => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = quants::dot_q5_k_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
+        GgmlType::Q8_0 => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = dot_q8_0_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
+        GgmlType::Q4K => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = dot_q4_k_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
+        GgmlType::Q6K => {
+            for (r, dst) in out.iter_mut().enumerate().take(rows) {
+                *dst = dot_q6_k_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
+            }
+        }
         GgmlType::IQ2XXS => {
             for (r, dst) in out.iter_mut().enumerate().take(rows) {
                 *dst = iq_quants::dot_iq2_xxs_f32(&weight[r * row_bytes..(r + 1) * row_bytes], x);
