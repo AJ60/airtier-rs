@@ -13,7 +13,7 @@ use airtier_format::{GgmlType, GgufFile, MetadataValue};
 use airtier_kv::{KvPrecision, PagedKvCache, DEFAULT_BLOCK_SIZE};
 use rayon::prelude::*;
 
-use crate::{EngineError, ForwardEngine, ModelConfig};
+use crate::{EngineError, EngineSnapshot, ForwardEngine, ModelConfig};
 
 /// `prism.hadamard` v1 metadata & transforms.
 #[derive(Debug, Clone)]
@@ -603,6 +603,21 @@ impl<'a, B: ComputeBackend> Qwen35Engine<'a, B> {
         }
     }
 
+    pub fn release_kv_blocks(&mut self, block_table: &mut Vec<usize>) {
+        for b in block_table.drain(..) {
+            self.kv_cache.release_block(b);
+        }
+    }
+
+    pub fn kv_stats(&self) -> (usize, usize, usize, usize) {
+        (
+            self.kv_cache.prefix_hits,
+            self.kv_cache.prefix_misses,
+            self.kv_cache.allocated_blocks(),
+            self.kv_cache.active_leases(),
+        )
+    }
+
     fn embed_token(&mut self, token_id: u32) -> Result<(), EngineError> {
         let info = self
             .gguf
@@ -1132,6 +1147,24 @@ impl<'a, B: ComputeBackend> ForwardEngine for Qwen35Engine<'a, B> {
     }
     fn kv_allocated_blocks(&self) -> usize {
         self.kv_cache.allocated_blocks()
+    }
+    fn snapshot_state(&self) -> Option<EngineSnapshot> {
+        Some(EngineSnapshot {
+            ssm_states: self.ssm_states.clone(),
+            conv_states: self.conv_states.clone(),
+        })
+    }
+    fn restore_state(&mut self, snap: &EngineSnapshot) {
+        for (dst, src) in self.ssm_states.iter_mut().zip(snap.ssm_states.iter()) {
+            if dst.len() == src.len() {
+                dst.copy_from_slice(src);
+            }
+        }
+        for (dst, src) in self.conv_states.iter_mut().zip(snap.conv_states.iter()) {
+            if dst.len() == src.len() {
+                dst.copy_from_slice(src);
+            }
+        }
     }
     fn reset_session(&mut self) {
         Qwen35Engine::reset_session(self);

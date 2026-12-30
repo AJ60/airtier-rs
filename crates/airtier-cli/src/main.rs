@@ -1320,12 +1320,13 @@ fn main() -> Result<()> {
                 let _ = cuda_opt;
                 (airtier_backend::DynamicBackend::Cpu(CpuBackend::new()), "cpu")
             };
-            let is_nemochonk = gguf
+            let arch = gguf
                 .metadata
                 .get("general.architecture")
                 .and_then(|v| v.as_str())
-                .map(|s| s == "nemochonk")
-                .unwrap_or(false);
+                .unwrap_or("unknown");
+            let is_nemochonk = arch == "nemochonk";
+            let is_qwen35 = arch == "qwen35";
             let state = if is_nemochonk {
                 let mtp_gguf: Option<&'static GgufFile> = if let Some(ref mtp_path) = mtp {
                     Some(Box::leak(Box::new(
@@ -1361,6 +1362,23 @@ fn main() -> Result<()> {
                     backend_label,
                     spec,
                 )?
+            } else if is_qwen35 {
+                let spec = airtier_server::ServerSpecConfig {
+                    mode: speculative.to_ascii_lowercase(),
+                    draft_k,
+                    idle_secs: 0,
+                    expert_cache_path: None,
+                    session_park_path: None,
+                };
+                airtier_server::build_state_with_qwen35(
+                    model_name.clone(),
+                    gguf,
+                    ctx,
+                    kv_precision,
+                    dyn_backend,
+                    backend_label,
+                    spec,
+                )?
             } else {
                 airtier_server::build_state_with_backend(
                     model_name.clone(),
@@ -1379,7 +1397,16 @@ fn main() -> Result<()> {
                 let listener = tokio::net::TcpListener::bind(&addr).await?;
                 println!("=== airtier-rs server ===");
                 println!("Model:           {model_name}");
-                println!("Engine:          {}", if is_nemochonk { "nemochonk" } else { "transformer" });
+                println!(
+                    "Engine:          {}",
+                    if is_nemochonk {
+                        "nemochonk"
+                    } else if is_qwen35 {
+                        "qwen35"
+                    } else {
+                        "transformer"
+                    }
+                );
                 println!("Backend:         {backend_label}");
                 println!("KV precision:    {kv_precision:?} (max {ctx} tokens)");
                 println!("Speculative:     {speculative} (draft_k={draft_k})");

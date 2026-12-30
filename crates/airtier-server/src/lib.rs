@@ -4,8 +4,8 @@ use airtier_backend::{CpuBackend, DynamicBackend};
 use airtier_engine::grammar::JsonConstraint;
 use airtier_engine::speculative::{NgramDrafter, verify_draft_greedy};
 use airtier_engine::{
-    DecodeState, ForwardEngine, GgufTokenizer, NemochonkEngine, SamplingParams, TransformerEngine,
-    sample_token,
+    DecodeState, ForwardEngine, GgufTokenizer, NemochonkEngine, Qwen35Engine, SamplingParams,
+    TransformerEngine, sample_token,
 };
 use airtier_format::GgufFile;
 use airtier_kv::KvPrecision;
@@ -88,9 +88,25 @@ impl NemochonkServerState {
     }
 }
 
+pub struct Qwen35ServerState {
+    pub engine: Qwen35Engine<'static, DynamicBackend>,
+    pub session_tokens: Vec<u32>,
+    pub session_blocks: Vec<usize>,
+    pub last_used: Instant,
+}
+
+impl Qwen35ServerState {
+    pub fn clear_session(&mut self) {
+        self.engine.release_kv_blocks(&mut self.session_blocks);
+        self.engine.reset_session();
+        self.session_tokens.clear();
+    }
+}
+
 pub enum ServerEngine {
     Transformer(TransformerEngine<'static, DynamicBackend>),
     Nemochonk(Box<NemochonkServerState>),
+    Qwen35(Box<Qwen35ServerState>),
 }
 
 impl ServerEngine {
@@ -98,24 +114,28 @@ impl ServerEngine {
         match self {
             Self::Transformer(t) => t.kv_cache.prefix_hits,
             Self::Nemochonk(n) => n.engine.kv_stats().0,
+            Self::Qwen35(q) => q.engine.kv_stats().0,
         }
     }
     pub fn kv_prefix_misses(&self) -> usize {
         match self {
             Self::Transformer(t) => t.kv_cache.prefix_misses,
             Self::Nemochonk(n) => n.engine.kv_stats().1,
+            Self::Qwen35(q) => q.engine.kv_stats().1,
         }
     }
     pub fn kv_allocated_blocks(&self) -> usize {
         match self {
             Self::Transformer(t) => t.kv_cache.allocated_blocks(),
             Self::Nemochonk(n) => n.engine.kv_stats().2,
+            Self::Qwen35(q) => q.engine.kv_stats().2,
         }
     }
     pub fn kv_active_leases(&self) -> usize {
         match self {
             Self::Transformer(t) => t.kv_cache.active_leases(),
             Self::Nemochonk(n) => n.engine.kv_stats().3,
+            Self::Qwen35(q) => q.engine.kv_stats().3,
         }
     }
 }
@@ -916,6 +936,264 @@ pub fn render_chat_prompt(
     }
 }
 
+pub fn build_state_with_qwen35(
+    model_name: String,
+    gguf: &'static GgufFile,
+    max_tokens: usize,
+    kv_precision: KvPrecision,
+    backend: DynamicBackend,
+    backend_name: &'static str,
+    spec: ServerSpecConfig,
+) -> Result<Arc<AppState>, airtier_engine::EngineError> {
+    let engine = Qwen35Engine::new(gguf, backend, max_tokens, kv_precision)?;
+    let tokenizer = GgufTokenizer::from_gguf(gguf, engine.config());
+    Ok(Arc::new(AppState {
+        model_name,
+        backend_name,
+        engine: Mutex::new(ServerEngine::Qwen35(Box::new(Qwen35ServerState {
+            engine,
+            session_tokens: Vec::new(),
+            session_blocks: Vec::new(),
+            last_used: Instant::now(),
+        }))),
+        tokenizer,
+        spec,
+    }))
+}
+
+/// Generate a reply using `Qwen35Engine` with live exact-prefix session reuse, optional
+/// `ngram` speculative drafting with snapshot/restore rollback, and ChatML EOS handling.
+pub fn generate_chat_qwen35(
+    state: &mut Qwen35ServerState,
+    spec: &ServerSpecConfig,
+    tokenizer: &GgufTokenizer,
+    messages: &[ChatMessage],
+    params: &GenParams,
+    tools: &[ToolSpec],
+    emit: &mut dyn FnMut(&str) -> bool,
+) -> Result<GenResult, GenError> {
+    validate_request(messages, params).map_err(GenError::BadRequest)?;
+    let prompt = render_chat_prompt(
+        tokenizer,
+        messages,
+        tools,
+        params.json_mode,
+        params.tool_choice_forced,
+    );
+    let prompt_tokens = tokenizer.encode(&prompt, true);
+    if prompt_tokens.is_empty() {
+        return Err(GenError::BadRequest("prompt encodes to zero tokens".into()));
+    }
+
+    let can_reuse_live = !state.session_tokens.is_empty()
+        && state.session_tokens.len() < prompt_tokens.len()
+        && prompt_tokens.starts_with(&state.session_tokens);
+
+    let (start_pos, cached_tokens) = if can_reuse_live {
+        (state.session_tokens.len(), state.session_tokens.len())
+    } else {
+        state.clear_session();
+        (0, 0)
+    };
+
+    let mut logits = Vec::new();
+    for (i, &tok) in prompt_tokens[start_pos..].iter().enumerate() {
+        logits = state
+            .engine
+            .forward_token(&mut state.session_blocks, tok, start_pos + i)
+            .map_err(|e| GenError::Engine(e.to_string()))?;
+    }
+    state.session_tokens = prompt_tokens.clone();
+
+    let sampling = SamplingParams {
+        temperature: params.temperature,
+        top_p: params.top_p,
+        seed: params.seed,
+    };
+    let mut rng = sampling.seed;
+    let mut text = String::new();
+    let mut completion_tokens = 0usize;
+    let mut finish_reason: &'static str = "length";
+    let mut decode_state = DecodeState::new();
+    let mut history = prompt_tokens.clone();
+    let mut pos = prompt_tokens.len();
+    let mut drafter = NgramDrafter::new(3, spec.draft_k.max(1));
+    let mut json_guard = if params.json_mode || (params.tool_choice_forced && !tools.is_empty()) {
+        Some(JsonConstraint::new_strict())
+    } else {
+        None
+    };
+
+    let im_end_id = tokenizer.token_id("<|im_end|>");
+    let is_stop = |tok: u32| -> bool {
+        tok == tokenizer.eos_token_id
+            || Some(tok) == tokenizer.eot_token_id
+            || Some(tok) == im_end_id
+    };
+
+    let mode = spec.mode.to_ascii_lowercase();
+    let spec_enabled = json_guard.is_none() && (mode == "ngram" || mode == "auto");
+
+    if let Some(guard) = &json_guard {
+        guard.mask_logits(&mut logits, |id| tokenizer.decode_token(id));
+    }
+    let mut cur_tok = sample_token(&logits, sampling, &mut rng);
+
+    while completion_tokens < params.max_tokens {
+        if is_stop(cur_tok) {
+            finish_reason = if flush_decode_tail(&mut decode_state, &mut json_guard, &mut text, emit) {
+                "stop"
+            } else {
+                "abort"
+            };
+            break;
+        }
+        let piece = decode_state.push_token(tokenizer, cur_tok);
+        if piece.is_empty() {
+            completion_tokens += 1;
+        } else {
+            if let Some(guard) = &mut json_guard
+                && !guard.accept(&piece)
+            {
+                finish_reason = "stop";
+                break;
+            }
+            if !emit(&piece) {
+                finish_reason = "abort";
+                break;
+            }
+            text.push_str(&piece);
+            completion_tokens += 1;
+        }
+        history.push(cur_tok);
+        if json_guard.as_ref().is_some_and(|g| g.is_complete()) {
+            finish_reason = if flush_decode_tail(&mut decode_state, &mut json_guard, &mut text, emit) {
+                "stop"
+            } else {
+                "abort"
+            };
+            break;
+        }
+        if completion_tokens >= params.max_tokens {
+            break;
+        }
+
+        if spec_enabled {
+            drafter.index(&history);
+            let drafts = drafter.propose(&history);
+            if !drafts.is_empty() {
+                let mut snaps = Vec::with_capacity(drafts.len() + 1);
+                let mut verify_logits = Vec::with_capacity(drafts.len() + 1);
+                let mut verify_toks = Vec::with_capacity(drafts.len() + 1);
+                verify_toks.push(cur_tok);
+                verify_toks.extend_from_slice(&drafts);
+                let mut err = None;
+                for (i, &t) in verify_toks.iter().enumerate() {
+                    match state.engine.forward_token(&mut state.session_blocks, t, pos + i) {
+                        Ok(lg) => {
+                            verify_logits.push(lg);
+                            if let Some(s) = state.engine.snapshot_state() {
+                                snaps.push(s);
+                            }
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = err {
+                    return Err(GenError::Engine(e.to_string()));
+                }
+                let target_preds: Vec<u32> = verify_logits
+                    .iter()
+                    .map(|lg| {
+                        sample_token(
+                            lg,
+                            SamplingParams {
+                                temperature: 0.0,
+                                top_p: 1.0,
+                                seed: 0,
+                            },
+                            &mut rng,
+                        )
+                    })
+                    .collect();
+                let (accepted, _) = verify_draft_greedy(&drafts, &target_preds);
+                let last_idx = accepted.len().saturating_sub(1);
+                if last_idx < snaps.len() {
+                    state.engine.restore_state(&snaps[last_idx]);
+                }
+                // Advance accepted draft tokens (except the bonus/correction token, which becomes next cur_tok).
+                let mut stopped_tok: Option<u32> = None;
+                for &tok in &accepted[..last_idx] {
+                    if completion_tokens >= params.max_tokens || is_stop(tok) {
+                        stopped_tok = Some(tok);
+                        break;
+                    }
+                    let p = decode_state.push_token(tokenizer, tok);
+                    if !p.is_empty() {
+                        if !emit(&p) {
+                            finish_reason = "abort";
+                            state.session_tokens = history.clone();
+                            state.last_used = Instant::now();
+                            return Ok(GenResult {
+                                text,
+                                reasoning: String::new(),
+                                finish_reason,
+                                prompt_tokens: prompt_tokens.len(),
+                                cached_tokens,
+                                completion_tokens,
+                                tool_calls: Vec::new(),
+                            });
+                        }
+                        text.push_str(&p);
+                    }
+                    history.push(tok);
+                    completion_tokens += 1;
+                }
+                if let Some(tok) = stopped_tok {
+                    cur_tok = tok;
+                    pos += accepted.len();
+                    continue;
+                }
+                pos += accepted.len();
+                cur_tok = *accepted.last().unwrap_or(&tokenizer.eos_token_id);
+                continue;
+            }
+        }
+
+        let mut next_logits = state
+            .engine
+            .forward_token(&mut state.session_blocks, cur_tok, pos)
+            .map_err(|e| GenError::Engine(e.to_string()))?;
+        pos += 1;
+        if let Some(guard) = &json_guard {
+            guard.mask_logits(&mut next_logits, |id| tokenizer.decode_token(id));
+        }
+        cur_tok = sample_token(&next_logits, sampling, &mut rng);
+    }
+
+    state.session_tokens = history;
+    state.last_used = Instant::now();
+
+    let tool_calls = if !tools.is_empty() {
+        parse_tool_call(&text, tools).into_iter().collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(GenResult {
+        text,
+        reasoning: String::new(),
+        finish_reason,
+        prompt_tokens: prompt_tokens.len(),
+        cached_tokens,
+        completion_tokens,
+        tool_calls,
+    })
+}
+
 /// Generate a reply using `NemochonkEngine` with batched `nb=8` prefill, live exact-prefix
 /// session reuse, optional `ngram`/`mtp`/`auto` speculative decoding, and persistent expert-heat save.
 pub fn generate_chat_nemochonk(
@@ -1573,6 +1851,15 @@ async fn chat_completions(
                             &tools_for_task,
                             &mut emit,
                         ),
+                        ServerEngine::Qwen35(q) => generate_chat_qwen35(
+                            q,
+                            &state_clone.spec,
+                            &state_clone.tokenizer,
+                            &messages,
+                            &params,
+                            &tools_for_task,
+                            &mut emit,
+                        ),
                     };
                     (res, None)
                 } else {
@@ -1595,6 +1882,15 @@ async fn chat_completions(
                         ),
                         ServerEngine::Nemochonk(n) => generate_chat_nemochonk(
                             n,
+                            &state_clone.spec,
+                            &state_clone.tokenizer,
+                            &messages,
+                            &params,
+                            &tools_for_task,
+                            &mut emit,
+                        ),
+                        ServerEngine::Qwen35(q) => generate_chat_qwen35(
+                            q,
                             &state_clone.spec,
                             &state_clone.tokenizer,
                             &messages,
@@ -1657,6 +1953,15 @@ async fn chat_completions(
             ),
             ServerEngine::Nemochonk(n) => generate_chat_nemochonk(
                 n,
+                &state_clone.spec,
+                &state_clone.tokenizer,
+                &messages,
+                &params,
+                &tools,
+                &mut |_| true,
+            ),
+            ServerEngine::Qwen35(q) => generate_chat_qwen35(
+                q,
                 &state_clone.spec,
                 &state_clone.tokenizer,
                 &messages,
@@ -1753,6 +2058,15 @@ async fn anthropic_messages(
             ),
             ServerEngine::Nemochonk(n) => generate_chat_nemochonk(
                 n,
+                &state_clone.spec,
+                &state_clone.tokenizer,
+                &messages,
+                &params,
+                &[],
+                &mut |_| true,
+            ),
+            ServerEngine::Qwen35(q) => generate_chat_qwen35(
+                q,
                 &state_clone.spec,
                 &state_clone.tokenizer,
                 &messages,
