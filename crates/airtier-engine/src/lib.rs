@@ -2807,7 +2807,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let latent_dim = self.nemo_cfg.moe_latent_size.max(1);
         let rms_eps = self.config.rms_norm_eps;
 
-        let prof = profile_nemo() && layer == 3;
+        let prof = profile_nemo() && (layer == 3 || layer == 25);
         let t_m0 = if prof { Some(std::time::Instant::now()) } else { None };
         // 1+2. Batch router (`ffn_gate_inp`) + latent down (`ffn_latent_down`) — both share `moe_norm`!
         let gate_name = format!("blk.{layer}.ffn_gate_inp.weight");
@@ -2940,8 +2940,18 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             }
         }
 
-        // Batch-prefetch cold CPU expert slices via OS virtual memory hint before compute.
-        if !cpu_slots.is_empty() {
+        // Batch-prefetch cold CPU expert slices via OS virtual memory hint ONLY when opted in
+        // (`AIRTIER_PREFETCH=1`, useful for NVMe-overflow 120B–1TB models). For RAM-resident
+        // models, synchronous Win32 `PrefetchVirtualMemory` adds ~18–22 ms/tok of kernel
+        // page-table lock overhead with zero benefit.
+        let t_m_pf = if prof { Some(std::time::Instant::now()) } else { None };
+        static PREFETCH_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let do_prefetch = *PREFETCH_ENABLED.get_or_init(|| {
+            std::env::var("AIRTIER_PREFETCH")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+        });
+        if do_prefetch && !cpu_slots.is_empty() {
             let mut pf: Vec<&[u8]> = Vec::with_capacity(cpu_slots.len() * 2);
             for &(_, eid) in &cpu_slots {
                 pf.push(&ub[eid * us..(eid + 1) * us]);
@@ -2961,10 +2971,15 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let moe_cpu_eo = &mut self.moe_cpu_eo;
         let moe_latent_q8k = &mut self.moe_latent_q8k;
         let moe_h_q8k = &mut self.moe_h_q8k;
+        let mut cpu_up_ms = 0.0f64;
+        let mut cpu_q8_ms = 0.0f64;
+        let mut cpu_dn_ms = 0.0f64;
+        let n_cpu_log = cpu_slots.len();
+        let t_m_scope = if prof { Some(std::time::Instant::now()) } else { None };
         std::thread::scope(|scope| -> Result<(), EngineError> {
             let h_routed = scope.spawn(|| {
                 if cpu_slots.is_empty() {
-                    return 0.0;
+                    return (0.0, 0.0, 0.0, 0.0);
                 }
                 let tc = if prof { Some(std::time::Instant::now()) } else { None };
                 let (u_be, u_bb) = ui.ggml_type.block_layout();
@@ -3031,6 +3046,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         }
                         relu2_inplace(&mut h_slice[..rows]);
                     });
+                let tc_after_up = if prof { Some(std::time::Instant::now()) } else { None };
 
                 // Pre-quantize each expert's ReLU² hidden vector into reusable Q8_K buffers.
                 let dn_is_iq = matches!(
@@ -3049,6 +3065,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                     }
                 }
                 let h_q8k = &*moe_h_q8k;
+                let tc_after_q8 = if prof { Some(std::time::Instant::now()) } else { None };
                 let dn_slices_per_exp = up_slices_per_exp;
                 let dn_chunk_rows = (latent_dim + dn_slices_per_exp - 1) / dn_slices_per_exp;
                 let dn_chunks_per_exp = (latent_dim + dn_chunk_rows - 1) / dn_chunk_rows;
@@ -3097,7 +3114,18 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                     expert_buf[slot * latent_dim..(slot + 1) * latent_dim]
                         .copy_from_slice(&cpu_eo_buf[cidx * latent_dim..(cidx + 1) * latent_dim]);
                 }
-                tc.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0)
+                match (tc, tc_after_up, tc_after_q8) {
+                    (Some(t0), Some(t1), Some(t2)) => {
+                        let t3 = std::time::Instant::now();
+                        (
+                            (t3 - t0).as_secs_f64() * 1000.0,
+                            (t1 - t0).as_secs_f64() * 1000.0,
+                            (t2 - t1).as_secs_f64() * 1000.0,
+                            (t3 - t2).as_secs_f64() * 1000.0,
+                        )
+                    }
+                    _ => (0.0, 0.0, 0.0, 0.0),
+                }
             });
 
             let tg = if prof { Some(std::time::Instant::now()) } else { None };
@@ -3154,7 +3182,11 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 }
             }
             gpu_ms = tg.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
-            cpu_ms = h_routed.join().unwrap_or(0.0);
+            let (cm, um, qm, dm) = h_routed.join().unwrap_or((0.0, 0.0, 0.0, 0.0));
+            cpu_ms = cm;
+            cpu_up_ms = um;
+            cpu_q8_ms = qm;
+            cpu_dn_ms = dm;
             Ok(())
         })?;
         for (gidx, &(slot, _)) in gpu_slots.iter().enumerate() {
@@ -3180,13 +3212,22 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         for i in 0..dim {
             out[i] += routed_out[i];
         }
-        if let (Some(t0), Some(t1), Some(t2)) = (t_m0, t_m1, t_m2) {
+        if let (Some(t0), Some(t1), Some(tp), Some(ts), Some(t2)) = (t_m0, t_m1, t_m_pf, t_m_scope, t_m2) {
+            let t_end = std::time::Instant::now();
             eprintln!(
-                "  [moe L03] route+ldn={:.2}ms cpu_exp={:.2}ms gpu_sh={:.2}ms lup={:.2}ms",
+                "  [moe L{layer:02} n_cpu={n_cpu_log} {:?}/{:?}] tot={:.2}ms route+ldn={:.2}ms pin={:.2}ms pf={:.2}ms cpu_exp={:.2}ms (up={:.2} q8={:.2} dn={:.2}) gpu_sh={:.2}ms lup={:.2}ms",
+                ui.ggml_type,
+                di.ggml_type,
+                (t_end - t0).as_secs_f64() * 1000.0,
                 (t1 - t0).as_secs_f64() * 1000.0,
+                (tp - t1).as_secs_f64() * 1000.0,
+                (ts - tp).as_secs_f64() * 1000.0,
                 cpu_ms,
+                cpu_up_ms,
+                cpu_q8_ms,
+                cpu_dn_ms,
                 gpu_ms,
-                t2.elapsed().as_secs_f64() * 1000.0,
+                (t_end - t2).as_secs_f64() * 1000.0,
             );
         }
         Ok(())

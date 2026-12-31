@@ -242,3 +242,77 @@ fn bench_iq2xs_iq1s_cpu_vs_ram() {
     let dt4 = t4.elapsed().as_secs_f64();
     eprintln!("DRAM-bound 10-exp 1-row Q8K ({:.2} MiB, slices={slices}): {:.3} ms/layer => {:.2} GB/s", tot_bytes as f64 / 1048576.0, dt4 * 1000.0 / iters as f64, (tot_bytes as f64 * iters as f64) / dt4 / 1e9);
 }
+
+#[test]
+#[ignore]
+fn bench_all_iq_formats_dram() {
+    let n_exp = 10usize;
+    let d = half::f16::from_f32(0.01).to_le_bytes();
+    let n_threads = rayon::current_num_threads().max(1);
+    let iters = 30usize;
+    let sets = 8usize;
+
+    let cases = [
+        ("up IQ2_XXS (20/28L)", GgmlType::IQ2XXS, 4096usize, 768usize, 66usize),
+        ("up IQ2_XS  ( 8/28L)", GgmlType::IQ2XS,  4096usize, 768usize, 74usize),
+        ("dn IQ1_S   (13/28L)", GgmlType::IQ1S,   768usize, 4096usize, 50usize),
+        ("dn IQ2_S   ( 9/28L)", GgmlType::IQ2S,   768usize, 4096usize, 82usize),
+        ("dn IQ2_XXS ( 5/28L)", GgmlType::IQ2XXS, 768usize, 4096usize, 66usize),
+        ("dn IQ2_XS  ( 1/28L)", GgmlType::IQ2XS,  768usize, 4096usize, 74usize),
+    ];
+
+    for (label, ty, rows, cols, bb) in cases {
+        let rb = (cols / 256) * bb;
+        let exp_bytes = rows * rb;
+        let tot_bytes = n_exp * exp_bytes;
+        let mut w_one = vec![0u8; tot_bytes];
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15 ^ (bb as u64);
+        for b in &mut w_one {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *b = rng as u8;
+        }
+        for blk in w_one.chunks_exact_mut(bb) {
+            blk[0..2].copy_from_slice(&d);
+        }
+        // Make working set strictly > L3 (16 MiB)
+        let w_sets: Vec<Vec<u8>> = (0..sets).map(|_| w_one.clone()).collect();
+        let x = vec![0.1f32; cols];
+        let y = airtier_backend::iq_quants::quantize_row_q8_k(&x);
+        let mut out = vec![0.0f32; n_exp * rows];
+
+        let slices = ((n_threads * 3 + n_exp - 1) / n_exp).clamp(2, 32);
+        let chunk = (rows + slices - 1) / slices;
+        let cpe = (rows + chunk - 1) / chunk;
+
+        // Warmup
+        for _ in 0..2 {
+            out.par_chunks_mut(chunk).enumerate().for_each(|(tid, dst)| {
+                let e = tid / cpe;
+                if e >= n_exp { return; }
+                let rs = (tid % cpe) * chunk;
+                let nr = dst.len().min(rows - rs);
+                let off = e * exp_bytes + rs * rb;
+                let _ = airtier_backend::matvec_q8k_serial(&w_sets[0][off..off + nr * rb], ty, nr, cols, &x, &y, &mut dst[..nr]);
+            });
+        }
+
+        let t0 = Instant::now();
+        for i in 0..iters {
+            let w = &w_sets[i % sets];
+            out.par_chunks_mut(chunk).enumerate().for_each(|(tid, dst)| {
+                let e = tid / cpe;
+                if e >= n_exp { return; }
+                let rs = (tid % cpe) * chunk;
+                let nr = dst.len().min(rows - rs);
+                let off = e * exp_bytes + rs * rb;
+                let _ = airtier_backend::matvec_q8k_serial(&w[off..off + nr * rb], ty, nr, cols, &x, &y, &mut dst[..nr]);
+            });
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        let ms = dt * 1000.0 / iters as f64;
+        let gbps = (tot_bytes as f64 * iters as f64) / dt / 1e9;
+        eprintln!("{label}  {:.2} MiB => {:.3} ms  ({:.2} GB/s)", tot_bytes as f64 / 1048576.0, ms, gbps);
+    }
+}
