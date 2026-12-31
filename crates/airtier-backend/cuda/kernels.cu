@@ -288,11 +288,76 @@ __global__ void k_matvec_f32_wpr(const float* w, const float* x, float* out, int
     if (r >= rows) return;
     const float* row = w + (size_t)r * cols;
     float sum = 0.0f;
-    for (int c = lane; c < cols; c += 32) {
-        sum += row[c] * x[c];
+    if ((cols & 3) == 0 && (((uintptr_t)row & 15) == 0) && (((uintptr_t)x & 15) == 0)) {
+        int c4 = cols >> 2;
+        const float4* r4 = reinterpret_cast<const float4*>(row);
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        for (int c = lane; c < c4; c += 32) {
+            float4 wv = r4[c];
+            float4 xv = x4[c];
+            sum += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            sum += row[c] * x[c];
+        }
     }
     sum = warp_reduce_sum(sum);
     if (lane == 0) out[r] = sum;
+}
+
+__global__ void k_matvec_q8_0_wpr_r4(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 4;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 32;
+    size_t row_bytes = (size_t)num_blocks * 34;
+    bool v1 = (r_base + 1) < rows, v2 = (r_base + 2) < rows, v3 = (r_base + 3) < rows;
+    const uint8_t* row0 = w + (size_t)r_base * row_bytes;
+    const uint8_t* row1 = row0 + row_bytes;
+    const uint8_t* row2 = row1 + row_bytes;
+    const uint8_t* row3 = row2 + row_bytes;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (int b = lane; b < num_blocks; b += 32) {
+        const float4* xf4 = reinterpret_cast<const float4*>(x + (size_t)b * 32);
+        float4 xv[8];
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) xv[g] = xf4[g];
+
+        #define Q80_ACC(ROW, SUM) do { \
+            const uint8_t* blk = (ROW) + (size_t)b * 34; \
+            uint16_t raw_d = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8); \
+            float d = __half2float(*reinterpret_cast<const __half*>(&raw_d)); \
+            const int8_t* q = reinterpret_cast<const int8_t*>(blk + 2); \
+            float bsum = 0.0f; \
+            _Pragma("unroll") \
+            for (int g = 0; g < 8; ++g) { \
+                float4 v = xv[g]; \
+                bsum += (float)q[g * 4 + 0] * v.x \
+                      + (float)q[g * 4 + 1] * v.y \
+                      + (float)q[g * 4 + 2] * v.z \
+                      + (float)q[g * 4 + 3] * v.w; \
+            } \
+            (SUM) += d * bsum; \
+        } while (0)
+
+        Q80_ACC(row0, sum0);
+        if (v1) Q80_ACC(row1, sum1);
+        if (v2) Q80_ACC(row2, sum2);
+        if (v3) Q80_ACC(row3, sum3);
+        #undef Q80_ACC
+    }
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    sum2 = warp_reduce_sum(sum2);
+    sum3 = warp_reduce_sum(sum3);
+    if (lane == 0) {
+        out[r_base] = sum0;
+        if (v1) out[r_base + 1] = sum1;
+        if (v2) out[r_base + 2] = sum2;
+        if (v3) out[r_base + 3] = sum3;
+    }
 }
 
 __global__ void k_matvec_q8_0_wpr(const uint8_t* w, const float* x, float* out, int rows, int cols) {
@@ -564,7 +629,7 @@ static inline int maybe_finish_stream(void* d_out, float* h_out, size_t out_byte
 int airtier_cuda_matvec_f32_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
-    if (rows >= 3072) {
+    if (rows >= 512) {
         k_matvec_f32_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const float*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else {
         k_matvec_f32<<<rows, 128, 0, g_stream>>>((const float*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
@@ -575,8 +640,8 @@ int airtier_cuda_matvec_f32_dev(const void* d_w, void* d_x, void* d_out, const f
 int airtier_cuda_matvec_q8_0_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
-    if (rows >= 3072) {
-        k_matvec_q8_0_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+    if (rows >= 512) {
+        k_matvec_q8_0_wpr_r4<<<(rows + 15) / 16, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else {
         k_matvec_q8_0<<<rows, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     }
@@ -2404,10 +2469,10 @@ int airtier_cuda_matvec_dev_no_host(const void* d_w, int ty_code, void* d_x, voi
             case GGML_Q6_K: k_matvec_q6_k_wpr_r4<<<(rows + 15) / 16, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
             default: return -1;
         }
-    } else if (rows >= 3072) {
+    } else if (rows >= 512) {
         switch (ty_code) {
             case GGML_F32:  k_matvec_f32_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const float*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
-            case GGML_Q8_0: k_matvec_q8_0_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
+            case GGML_Q8_0: k_matvec_q8_0_wpr_r4<<<(rows + 15) / 16, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
             case GGML_Q4_K: k_matvec_q4_k_wpr_r4<<<(rows + 15) / 16, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
             case GGML_Q5_K: k_matvec_q5_k_wpr_r4<<<(rows + 15) / 16, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
             case GGML_Q6_K: k_matvec_q6_k_wpr_r4<<<(rows + 15) / 16, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
