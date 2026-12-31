@@ -1204,6 +1204,16 @@ pub struct NemochonkEngine<'a, B: ComputeBackend> {
     moe_gpu_eo: Vec<f32>,
     moe_latent_q8k: airtier_backend::iq_quants::Q8KRow,
     moe_h_q8k: Vec<airtier_backend::iq_quants::Q8KRow>,
+    moe_router_raw: Vec<f32>,
+    moe_latent_in: Vec<f32>,
+    moe_probs: Vec<f32>,
+    moe_scored: Vec<(usize, f32)>,
+    moe_expert_buf: Vec<f32>,
+    moe_routed_lat: Vec<f32>,
+    moe_routed_normed: Vec<f32>,
+    moe_routed_out: Vec<f32>,
+    /// Pre-formatted MoE tensor names per layer (`[gate_inp, lat_dn, lat_up, up_exps, dn_exps, sh_up, sh_dn]`).
+    moe_names: Vec<[String; 7]>,
 }
 
 /// NemoChonk NextN MTP draft layer (`blk.40`): keeps its tiny MQA KV cache in System RAM,
@@ -1434,7 +1444,8 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let output_norm_f32 = norm_or_ones("output_norm.weight", dim);
         let expert_hits = vec![vec![0u32; n_exp]; nemo_cfg.n_layers];
         let expert_pinned = vec![vec![false; n_exp]; nemo_cfg.n_layers];
-        let expert_pinned_list = vec![Vec::new(); nemo_cfg.n_layers];
+        let n_layers_cfg = nemo_cfg.n_layers;
+        let expert_pinned_list = vec![Vec::new(); n_layers_cfg];
 
         Ok(Self {
             gguf,
@@ -1468,6 +1479,27 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             moe_gpu_eo: Vec::new(),
             moe_latent_q8k: airtier_backend::iq_quants::Q8KRow::empty(),
             moe_h_q8k: Vec::new(),
+            moe_router_raw: Vec::new(),
+            moe_latent_in: Vec::new(),
+            moe_probs: Vec::new(),
+            moe_scored: Vec::new(),
+            moe_expert_buf: Vec::new(),
+            moe_routed_lat: Vec::new(),
+            moe_routed_normed: Vec::new(),
+            moe_routed_out: Vec::new(),
+            moe_names: (0..n_layers_cfg)
+                .map(|l| {
+                    [
+                        format!("blk.{l}.ffn_gate_inp.weight"),
+                        format!("blk.{l}.ffn_latent_down.weight"),
+                        format!("blk.{l}.ffn_latent_up.weight"),
+                        format!("blk.{l}.ffn_up_exps.weight"),
+                        format!("blk.{l}.ffn_down_exps.weight"),
+                        format!("blk.{l}.ffn_up_shexp.weight"),
+                        format!("blk.{l}.ffn_down_shexp.weight"),
+                    ]
+                })
+                .collect(),
         })
     }
 
@@ -2810,41 +2842,47 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let prof = profile_nemo() && (layer == 3 || layer == 25);
         let t_m0 = if prof { Some(std::time::Instant::now()) } else { None };
         // 1+2. Batch router (`ffn_gate_inp`) + latent down (`ffn_latent_down`) — both share `moe_norm`!
-        let gate_name = format!("blk.{layer}.ffn_gate_inp.weight");
-        let lat_dn_name = format!("blk.{layer}.ffn_latent_down.weight");
-        let lat_up_name = format!("blk.{layer}.ffn_latent_up.weight");
-        let mut router_raw = vec![0.0f32; n_exp];
-        let mut latent_in = vec![0.0f32; latent_dim];
+        let gate_name = self.moe_names[layer][0].clone();
+        let lat_dn_name = self.moe_names[layer][1].clone();
+        let lat_up_name = self.moe_names[layer][2].clone();
+        if self.moe_router_raw.len() < n_exp {
+            self.moe_router_raw.resize(n_exp, 0.0);
+        }
+        if self.moe_latent_in.len() < latent_dim {
+            self.moe_latent_in.resize(latent_dim, 0.0);
+        }
+        let router_raw = &mut self.moe_router_raw[..n_exp];
+        let latent_in = &mut self.moe_latent_in[..latent_dim];
         {
-            let gi = self.gguf.tensors.get(&gate_name).ok_or_else(|| EngineError::MissingTensor(gate_name.clone()))?;
-            let gb = self.gguf.tensor_bytes(&gate_name).ok_or_else(|| EngineError::MissingTensor(gate_name.clone()))?;
-            let li = self.gguf.tensors.get(&lat_dn_name).ok_or_else(|| EngineError::MissingTensor(lat_dn_name.clone()))?;
-            let lb = self.gguf.tensor_bytes(&lat_dn_name).ok_or_else(|| EngineError::MissingTensor(lat_dn_name.clone()))?;
+            let gi = self.gguf.tensors.get(gate_name.as_str()).ok_or_else(|| EngineError::MissingTensor(gate_name.clone()))?;
+            let gb = self.gguf.tensor_bytes(gate_name.as_str()).ok_or_else(|| EngineError::MissingTensor(gate_name.clone()))?;
+            let li = self.gguf.tensors.get(lat_dn_name.as_str()).ok_or_else(|| EngineError::MissingTensor(lat_dn_name.clone()))?;
+            let lb = self.gguf.tensor_bytes(lat_dn_name.as_str()).ok_or_else(|| EngineError::MissingTensor(lat_dn_name.clone()))?;
             let mut ops: [(&[u8], GgmlType, usize, &mut [f32]); 2] = [
-                (gb, gi.ggml_type, n_exp, &mut router_raw),
-                (lb, li.ggml_type, latent_dim, &mut latent_in),
+                (gb, gi.ggml_type, n_exp, router_raw),
+                (lb, li.ggml_type, latent_dim, latent_in),
             ];
             self.backend
                 .matvec_batch_same_x(moe_norm, &mut ops)
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
         }
-        let probs: Vec<f32> = router_raw
-            .iter()
-            .map(|&v| 1.0 / (1.0 + (-v).exp()))
-            .collect();
+        self.moe_probs.clear();
+        self.moe_probs.extend(self.moe_router_raw[..n_exp].iter().map(|&v| 1.0 / (1.0 + (-v).exp())));
+        let probs = &self.moe_probs[..n_exp];
         let bias = &self.layer_f32[layer].exp_probs_b;
-        let routed_norm_w = self.layer_f32[layer].routed_norm.clone();
-        let mut scored: Vec<(usize, f32)> = probs
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| (i, p + bias.get(i).copied().unwrap_or(0.0)))
-            .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(top_k);
+        self.moe_scored.clear();
+        self.moe_scored.extend(
+            probs
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| (i, p + bias.get(i).copied().unwrap_or(0.0))),
+        );
+        self.moe_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        self.moe_scored.truncate(top_k);
 
-        let mut weights: Vec<(usize, f32)> = scored
-            .into_iter()
-            .map(|(idx, _)| (idx, probs[idx]))
+        let mut weights: Vec<(usize, f32)> = self.moe_scored
+            .iter()
+            .map(|&(idx, _)| (idx, probs[idx]))
             .collect();
         let w_sum: f32 = weights.iter().map(|&(_, w)| w).sum::<f32>().max(1e-6);
         let w_scale = self.nemo_cfg.expert_weights_scale;
@@ -2854,10 +2892,10 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let t_m1 = if prof { Some(std::time::Instant::now()) } else { None };
 
         // 3. Overlap CPU parallel routed experts WITH GPU/backend shared expert!
-        let up_name = format!("blk.{layer}.ffn_up_exps.weight");
-        let dn_name = format!("blk.{layer}.ffn_down_exps.weight");
-        let sh_up_name = format!("blk.{layer}.ffn_up_shexp.weight");
-        let sh_dn_name = format!("blk.{layer}.ffn_down_shexp.weight");
+        let up_name = self.moe_names[layer][3].clone();
+        let dn_name = self.moe_names[layer][4].clone();
+        let sh_up_name = self.moe_names[layer][5].clone();
+        let sh_dn_name = self.moe_names[layer][6].clone();
         let sh_len = self
             .gguf
             .tensors
@@ -2865,7 +2903,11 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             .map(|t| t.dims[1] as usize)
             .unwrap_or(0);
 
-        let mut expert_buf = vec![0.0f32; top_k * latent_dim];
+        let eb_need = top_k * latent_dim;
+        if self.moe_expert_buf.len() < eb_need {
+            self.moe_expert_buf.resize(eb_need, 0.0);
+        }
+        self.moe_expert_buf[..eb_need].fill(0.0);
 
         // Partition active routed experts into VRAM-resident (GPU) vs RAM/SSD (CPU).
         let (Some(ui), Some(di), Some(ub), Some(db)) = (
@@ -2969,6 +3011,8 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let moe_cpu_eo = &mut self.moe_cpu_eo;
         let moe_latent_q8k = &mut self.moe_latent_q8k;
         let moe_h_q8k = &mut self.moe_h_q8k;
+        let expert_buf = &mut self.moe_expert_buf[..eb_need];
+        let latent_in = &self.moe_latent_in[..latent_dim];
         let n_cpu_log = cpu_slots.len();
         let t_m_scope = if prof { Some(std::time::Instant::now()) } else { None };
         let ((cpu_ms, cpu_up_ms, cpu_q8_ms, cpu_dn_ms), gpu_res) = rayon::join(
@@ -3186,20 +3230,36 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         }
         let t_m2 = if prof { Some(std::time::Instant::now()) } else { None };
 
-        let mut routed_lat = vec![0.0f32; latent_dim];
+        if self.moe_routed_lat.len() < latent_dim {
+            self.moe_routed_lat.resize(latent_dim, 0.0);
+        }
+        if self.moe_routed_normed.len() < latent_dim {
+            self.moe_routed_normed.resize(latent_dim, 0.0);
+        }
+        if self.moe_routed_out.len() < dim {
+            self.moe_routed_out.resize(dim, 0.0);
+        }
+        let routed_lat = &mut self.moe_routed_lat[..latent_dim];
+        routed_lat.fill(0.0);
+        let expert_buf_ro = &self.moe_expert_buf[..eb_need];
         for (slot, &(_, w)) in weights.iter().enumerate() {
-            let eo = &expert_buf[slot * latent_dim..(slot + 1) * latent_dim];
+            let eo = &expert_buf_ro[slot * latent_dim..(slot + 1) * latent_dim];
             for i in 0..latent_dim {
                 routed_lat[i] += w * eo[i];
             }
         }
 
         // 5. RMSNorm routed latent output and project back up (`latent_dim -> dim`).
-        let mut routed_normed = vec![0.0f32; latent_dim];
+        let routed_norm_w = &self.layer_f32[layer].routed_norm;
+        let routed_normed = &mut self.moe_routed_normed[..latent_dim];
         self.backend
-            .rmsnorm(&routed_lat, &routed_norm_w, rms_eps, &mut routed_normed)?;
-        let mut routed_out = vec![0.0f32; dim];
-        self.backend_proj(&lat_up_name, dim, latent_dim, &routed_normed, &mut routed_out)?;
+            .rmsnorm(routed_lat, routed_norm_w, rms_eps, routed_normed)?;
+        let routed_out = &mut self.moe_routed_out[..dim];
+        let li_up = self.gguf.tensors.get(&lat_up_name).ok_or_else(|| EngineError::MissingTensor(lat_up_name.clone()))?;
+        let lb_up = self.gguf.tensor_bytes(&lat_up_name).ok_or_else(|| EngineError::MissingTensor(lat_up_name.clone()))?;
+        self.backend
+            .matvec(lb_up, li_up.ggml_type, dim, latent_dim, routed_normed, routed_out)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
         for i in 0..dim {
             out[i] += routed_out[i];
         }
