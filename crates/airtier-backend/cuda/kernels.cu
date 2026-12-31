@@ -583,6 +583,193 @@ int airtier_cuda_matvec_q8_0_dev(const void* d_w, void* d_x, void* d_out, const 
     return maybe_finish_stream(d_out, h_out, ob);
 }
 
+// 2-row-tiled exact FP32 Q4_K: loads float4 activations ONCE across 2 rows (zero Q8_1 noise).
+__global__ void k_matvec_q4_k_wpr_r2(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 2;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 144;
+    const uint8_t* r0 = w + (size_t)r_base * row_bytes;
+    const uint8_t* r1 = (r_base + 1 < rows) ? (r0 + row_bytes) : r0;
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int sb = si & 7;
+        size_t boff = (size_t)bi * 144;
+        size_t qoff = boff + 16 + (sb >> 1) * 32;
+        int shift = (sb & 1) ? 4 : 0;
+
+        const uint8_t* b0 = r0 + boff;
+        const uint8_t* b1 = r1 + boff;
+        uint32_t dm0 = *reinterpret_cast<const uint32_t*>(b0);
+        uint32_t dm1 = *reinterpret_cast<const uint32_t*>(b1);
+        uint8_t sc0, m0, sc1, m1;
+        get_scale_min_k4_dev(sb, b0 + 4, &sc0, &m0);
+        get_scale_min_k4_dev(sb, b1 + 4, &sc1, &m1);
+        uint16_t hd0 = (uint16_t)dm0, hm0 = (uint16_t)(dm0 >> 16);
+        uint16_t hd1 = (uint16_t)dm1, hm1 = (uint16_t)(dm1 >> 16);
+        float dl0 = __half2float(*reinterpret_cast<const __half*>(&hd0)) * (float)sc0;
+        float ml0 = __half2float(*reinterpret_cast<const __half*>(&hm0)) * (float)m0;
+        float dl1 = __half2float(*reinterpret_cast<const __half*>(&hd1)) * (float)sc1;
+        float ml1 = __half2float(*reinterpret_cast<const __half*>(&hm1)) * (float)m1;
+
+        const uint32_t* q0 = reinterpret_cast<const uint32_t*>(r0 + qoff);
+        const uint32_t* q1 = reinterpret_cast<const uint32_t*>(r1 + qoff);
+        const float4* xf4 = reinterpret_cast<const float4*>(x + (size_t)bi * 256 + sb * 32);
+        float bs0 = 0.0f, bs1 = 0.0f, xsum = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            float4 xv = __ldg(&xf4[g]);
+            xsum += (xv.x + xv.y) + (xv.z + xv.w);
+            uint32_t v0 = __ldg(&q0[g]) >> shift;
+            uint32_t v1 = __ldg(&q1[g]) >> shift;
+            bs0 += (float)(v0 & 0x0Fu) * xv.x + (float)((v0 >> 8) & 0x0Fu) * xv.y
+                 + (float)((v0 >> 16) & 0x0Fu) * xv.z + (float)((v0 >> 24) & 0x0Fu) * xv.w;
+            bs1 += (float)(v1 & 0x0Fu) * xv.x + (float)((v1 >> 8) & 0x0Fu) * xv.y
+                 + (float)((v1 >> 16) & 0x0Fu) * xv.z + (float)((v1 >> 24) & 0x0Fu) * xv.w;
+        }
+        sum0 += dl0 * bs0 - ml0 * xsum;
+        sum1 += dl1 * bs1 - ml1 * xsum;
+    }
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    if (lane == 0) {
+        out[r_base] = sum0;
+        if (r_base + 1 < rows) out[r_base + 1] = sum1;
+    }
+}
+
+// 2-row-tiled exact FP32 Q5_K: loads float4 activations ONCE across 2 rows (zero Q8_1 noise).
+__global__ void k_matvec_q5_k_wpr_r2(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 2;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 176;
+    const uint8_t* r0 = w + (size_t)r_base * row_bytes;
+    const uint8_t* r1 = (r_base + 1 < rows) ? (r0 + row_bytes) : r0;
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int sb = si & 7;
+        size_t boff = (size_t)bi * 176;
+        size_t qhoff = boff + 16;
+        size_t qsoff = boff + 48 + (sb >> 1) * 32;
+        int shift = (sb & 1) ? 4 : 0;
+
+        const uint8_t* b0 = r0 + boff;
+        const uint8_t* b1 = r1 + boff;
+        uint32_t dm0 = *reinterpret_cast<const uint32_t*>(b0);
+        uint32_t dm1 = *reinterpret_cast<const uint32_t*>(b1);
+        uint8_t sc0, m0, sc1, m1;
+        get_scale_min_k4_dev(sb, b0 + 4, &sc0, &m0);
+        get_scale_min_k4_dev(sb, b1 + 4, &sc1, &m1);
+        uint16_t hd0 = (uint16_t)dm0, hm0 = (uint16_t)(dm0 >> 16);
+        uint16_t hd1 = (uint16_t)dm1, hm1 = (uint16_t)(dm1 >> 16);
+        float dl0 = __half2float(*reinterpret_cast<const __half*>(&hd0)) * (float)sc0;
+        float ml0 = __half2float(*reinterpret_cast<const __half*>(&hm0)) * (float)m0;
+        float dl1 = __half2float(*reinterpret_cast<const __half*>(&hd1)) * (float)sc1;
+        float ml1 = __half2float(*reinterpret_cast<const __half*>(&hm1)) * (float)m1;
+
+        const uint32_t* h0 = reinterpret_cast<const uint32_t*>(r0 + qhoff);
+        const uint32_t* h1 = reinterpret_cast<const uint32_t*>(r1 + qhoff);
+        const uint32_t* q0 = reinterpret_cast<const uint32_t*>(r0 + qsoff);
+        const uint32_t* q1 = reinterpret_cast<const uint32_t*>(r1 + qsoff);
+        const float4* xf4 = reinterpret_cast<const float4*>(x + (size_t)bi * 256 + sb * 32);
+        float bs0 = 0.0f, bs1 = 0.0f, xsum = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            float4 xv = __ldg(&xf4[g]);
+            xsum += (xv.x + xv.y) + (xv.z + xv.w);
+            uint32_t u0 = ((__ldg(&q0[g]) >> shift) & 0x0F0F0F0Fu) | (((__ldg(&h0[g]) >> sb) & 0x01010101u) << 4);
+            uint32_t u1 = ((__ldg(&q1[g]) >> shift) & 0x0F0F0F0Fu) | (((__ldg(&h1[g]) >> sb) & 0x01010101u) << 4);
+            bs0 += (float)(u0 & 0xFFu) * xv.x + (float)((u0 >> 8) & 0xFFu) * xv.y
+                 + (float)((u0 >> 16) & 0xFFu) * xv.z + (float)(u0 >> 24) * xv.w;
+            bs1 += (float)(u1 & 0xFFu) * xv.x + (float)((u1 >> 8) & 0xFFu) * xv.y
+                 + (float)((u1 >> 16) & 0xFFu) * xv.z + (float)(u1 >> 24) * xv.w;
+        }
+        sum0 += dl0 * bs0 - ml0 * xsum;
+        sum1 += dl1 * bs1 - ml1 * xsum;
+    }
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    if (lane == 0) {
+        out[r_base] = sum0;
+        if (r_base + 1 < rows) out[r_base + 1] = sum1;
+    }
+}
+
+// 2-row-tiled exact FP32 Q6_K: loads float4 activations ONCE across 2 rows (zero Q8_1 noise).
+__global__ void k_matvec_q6_k_wpr_r2(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 2;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 210;
+    const uint8_t* r0 = w + (size_t)r_base * row_bytes;
+    const uint8_t* r1 = (r_base + 1 < rows) ? (r0 + row_bytes) : r0;
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int sb = si & 7;
+        int half_idx = sb >> 2;
+        int q_idx = sb & 3;
+        size_t boff = (size_t)bi * 210;
+        size_t qloff = boff + half_idx * 64 + ((q_idx & 1) ? 32 : 0);
+        size_t qhoff = boff + 128 + half_idx * 32;
+        size_t scoff = boff + 192 + half_idx * 8 + q_idx * 2;
+        int ql_shift = (q_idx >= 2) ? 4 : 0;
+        int qh_shift = q_idx * 2;
+
+        const uint8_t* b0 = r0 + boff;
+        const uint8_t* b1 = r1 + boff;
+        uint16_t hd0 = (uint16_t)b0[208] | ((uint16_t)b0[209] << 8);
+        uint16_t hd1 = (uint16_t)b1[208] | ((uint16_t)b1[209] << 8);
+        float d0 = __half2float(*reinterpret_cast<const __half*>(&hd0));
+        float d1 = __half2float(*reinterpret_cast<const __half*>(&hd1));
+        const int8_t* sc0 = reinterpret_cast<const int8_t*>(r0 + scoff);
+        const int8_t* sc1 = reinterpret_cast<const int8_t*>(r1 + scoff);
+        const uint8_t* ql0 = r0 + qloff;
+        const uint8_t* qh0 = r0 + qhoff;
+        const uint8_t* ql1 = r1 + qloff;
+        const uint8_t* qh1 = r1 + qhoff;
+        const float4* xf4 = reinterpret_cast<const float4*>(x + (size_t)bi * 256 + sb * 32);
+
+        float a0_lo = 0.0f, a0_hi = 0.0f, a1_lo = 0.0f, a1_hi = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            float4 xv = __ldg(&xf4[g]);
+            int l = g * 4;
+            int q00 = ((int)(((ql0[l] >> ql_shift) & 0x0Fu) | (((qh0[l] >> qh_shift) & 3u) << 4))) - 32;
+            int q01 = ((int)(((ql0[l+1] >> ql_shift) & 0x0Fu) | (((qh0[l+1] >> qh_shift) & 3u) << 4))) - 32;
+            int q02 = ((int)(((ql0[l+2] >> ql_shift) & 0x0Fu) | (((qh0[l+2] >> qh_shift) & 3u) << 4))) - 32;
+            int q03 = ((int)(((ql0[l+3] >> ql_shift) & 0x0Fu) | (((qh0[l+3] >> qh_shift) & 3u) << 4))) - 32;
+            int q10 = ((int)(((ql1[l] >> ql_shift) & 0x0Fu) | (((qh1[l] >> qh_shift) & 3u) << 4))) - 32;
+            int q11 = ((int)(((ql1[l+1] >> ql_shift) & 0x0Fu) | (((qh1[l+1] >> qh_shift) & 3u) << 4))) - 32;
+            int q12 = ((int)(((ql1[l+2] >> ql_shift) & 0x0Fu) | (((qh1[l+2] >> qh_shift) & 3u) << 4))) - 32;
+            int q13 = ((int)(((ql1[l+3] >> ql_shift) & 0x0Fu) | (((qh1[l+3] >> qh_shift) & 3u) << 4))) - 32;
+            float p0 = (float)q00 * xv.x + (float)q01 * xv.y + (float)q02 * xv.z + (float)q03 * xv.w;
+            float p1 = (float)q10 * xv.x + (float)q11 * xv.y + (float)q12 * xv.z + (float)q13 * xv.w;
+            if (g < 4) { a0_lo += p0; a1_lo += p1; } else { a0_hi += p0; a1_hi += p1; }
+        }
+        sum0 += d0 * ((float)sc0[0] * a0_lo + (float)sc0[1] * a0_hi);
+        sum1 += d1 * ((float)sc1[0] * a1_lo + (float)sc1[1] * a1_hi);
+    }
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    if (lane == 0) {
+        out[r_base] = sum0;
+        if (r_base + 1 < rows) out[r_base + 1] = sum1;
+    }
+}
+
 extern "C" int airtier_cuda_matvec_q4_k_dp4a_dev(const void* d_w, const float* d_x, float* d_out, int rows, int cols);
 extern "C" int airtier_cuda_matvec_q5_k_dp4a_dev(const void* d_w, const float* d_x, float* d_out, int rows, int cols);
 extern "C" int airtier_cuda_matvec_q6_k_dp4a_dev(const void* d_w, const float* d_x, float* d_out, int rows, int cols);
@@ -591,7 +778,7 @@ int airtier_cuda_matvec_q4_k_dev(const void* d_w, void* d_x, void* d_out, const 
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
     if (rows >= 1024) {
-        k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+        k_matvec_q4_k_wpr_r2<<<(rows + 7) / 8, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else {
         k_matvec_q4_k<<<rows, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     }
@@ -602,7 +789,7 @@ int airtier_cuda_matvec_q5_k_dev(const void* d_w, void* d_x, void* d_out, const 
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
     if (rows >= 1024) {
-        k_matvec_q5_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+        k_matvec_q5_k_wpr_r2<<<(rows + 7) / 8, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else {
         k_matvec_q5_k<<<rows, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     }
@@ -613,7 +800,7 @@ int airtier_cuda_matvec_q6_k_dev(const void* d_w, void* d_x, void* d_out, const 
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
     if (rows >= 1024) {
-        k_matvec_q6_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+        k_matvec_q6_k_wpr_r2<<<(rows + 7) / 8, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else {
         k_matvec_q6_k<<<rows, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     }
@@ -1662,18 +1849,18 @@ int airtier_cuda_matvec_dev_no_host(const void* d_w, int ty_code, void* d_x, voi
         return airtier_cuda_matvec_q2_0_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (rows >= 1024 && (ty_code == GGML_Q4_K || ty_code == GGML_Q5_K || ty_code == GGML_Q6_K)) {
         switch (ty_code) {
-            case GGML_Q4_K: k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
-            case GGML_Q5_K: k_matvec_q5_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
-            case GGML_Q6_K: k_matvec_q6_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
+            case GGML_Q4_K: k_matvec_q4_k_wpr_r2<<<(rows + 7) / 8, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
+            case GGML_Q5_K: k_matvec_q5_k_wpr_r2<<<(rows + 7) / 8, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
+            case GGML_Q6_K: k_matvec_q6_k_wpr_r2<<<(rows + 7) / 8, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
             default: return -1;
         }
     } else if (rows >= 3072) {
         switch (ty_code) {
             case GGML_F32:  k_matvec_f32_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const float*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
             case GGML_Q8_0: k_matvec_q8_0_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
-            case GGML_Q4_K: k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
-            case GGML_Q5_K: k_matvec_q5_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
-            case GGML_Q6_K: k_matvec_q6_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
+            case GGML_Q4_K: k_matvec_q4_k_wpr_r2<<<(rows + 7) / 8, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
+            case GGML_Q5_K: k_matvec_q5_k_wpr_r2<<<(rows + 7) / 8, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
+            case GGML_Q6_K: k_matvec_q6_k_wpr_r2<<<(rows + 7) / 8, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
             case GGML_Q2_0: k_matvec_q2_0_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
             default: return -1;
         }
