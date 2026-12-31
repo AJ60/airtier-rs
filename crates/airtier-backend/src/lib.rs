@@ -235,6 +235,46 @@ impl ComputeBackend for DynamicBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn try_gdp_step(
+        &self,
+        q_w: (&[u8], GgmlType),
+        k_w: (&[u8], GgmlType),
+        v_w: (&[u8], GgmlType),
+        a_w: (&[u8], GgmlType),
+        b_w: (&[u8], GgmlType),
+        g_w: (&[u8], GgmlType),
+        out_w: (&[u8], GgmlType),
+        conv_w: &[f32],
+        ssm_a: &[f32],
+        ssm_dt: &[f32],
+        ssm_norm: &[f32],
+        ssm_state: &mut [f32],
+        conv_state: &mut [f32],
+        x_norm: &[f32],
+        x_out: &mut [f32],
+        n_heads: usize,
+        k_dim: usize,
+        v_dim: usize,
+        q_len: usize,
+        k_len: usize,
+        v_len: usize,
+        conv_k: usize,
+        order: usize,
+        rms_eps: f32,
+    ) -> Option<Result<(), BackendError>> {
+        match self {
+            Self::Cpu(_) => None,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.try_gdp_step_cuda(
+                q_w, k_w, v_w, a_w, b_w, g_w, out_w,
+                conv_w, ssm_a, ssm_dt, ssm_norm, ssm_state, conv_state,
+                x_norm, x_out, n_heads, k_dim, v_dim, q_len, k_len, v_len,
+                conv_k, order, rms_eps,
+            ),
+        }
+    }
+
     fn try_matvec_resident(
         &self,
         layer: &str,
@@ -462,6 +502,40 @@ pub trait ComputeBackend: Send + Sync {
         _exp_xs: &[f32],
         _total_exp_x: usize,
         _exp_outs: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
+    /// Fused GPU Gated DeltaProduct (Mamba2) single-token step keeping `conv_state` & `ssm_state`
+    /// resident in VRAM (zero intermediate D2H/H2D syncs). Returns `None` on CPU backend or if
+    /// weights/state don't fit in VRAM so callers seamlessly fall back to CPU.
+    #[allow(clippy::too_many_arguments)]
+    fn try_gdp_step(
+        &self,
+        _q_w: (&[u8], GgmlType),
+        _k_w: (&[u8], GgmlType),
+        _v_w: (&[u8], GgmlType),
+        _a_w: (&[u8], GgmlType),
+        _b_w: (&[u8], GgmlType),
+        _g_w: (&[u8], GgmlType),
+        _out_w: (&[u8], GgmlType),
+        _conv_w: &[f32],
+        _ssm_a: &[f32],
+        _ssm_dt: &[f32],
+        _ssm_norm: &[f32],
+        _ssm_state: &mut [f32],
+        _conv_state: &mut [f32],
+        _x_norm: &[f32],
+        _x_out: &mut [f32],
+        _n_heads: usize,
+        _k_dim: usize,
+        _v_dim: usize,
+        _q_len: usize,
+        _k_len: usize,
+        _v_len: usize,
+        _conv_k: usize,
+        _order: usize,
+        _rms_eps: f32,
     ) -> Option<Result<(), BackendError>> {
         None
     }

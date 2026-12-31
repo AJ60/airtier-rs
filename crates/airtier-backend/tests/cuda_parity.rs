@@ -647,3 +647,182 @@ fn large_rows_dp4a_parity() {
         eprintln!("  sample r0: gpu={} cpu={} | r1: gpu={} cpu={} | r2: gpu={} cpu={}", gpu_out[0], ref_out[0], gpu_out[1], ref_out[1], gpu_out[2], ref_out[2]);
     }
 }
+
+#[test]
+fn gdp_step_parity() {
+    let cuda = match CudaBackend::new(64 * 1024 * 1024) {
+        Ok(c) => c,
+        Err(_) => {
+            eprintln!("SKIP: no CUDA device available");
+            return;
+        }
+    };
+    let dim = 64usize;
+    let n_heads = 4usize;
+    let k_dim = 16usize;
+    let v_dim = 32usize;
+    let inner_dim = n_heads * v_dim;
+    let order = 3usize;
+    let q_len = n_heads * k_dim;
+    let k_len = n_heads * k_dim * order;
+    let v_len = n_heads * v_dim * order;
+    let conv_ch = q_len + k_len + v_len;
+    let conv_k = 4usize;
+    let hist_len = conv_k - 1;
+    let beta_len = n_heads * order;
+    let rms_eps = 1e-6f32;
+
+    let mk = |n: usize, seed: f32, scale: f32| -> Vec<f32> {
+        (0..n).map(|i| (((i as f32) * 0.37 + seed).sin()) * scale).collect()
+    };
+    let as_bytes = |s: &[f32]| -> &[u8] {
+        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+    };
+    let silu = |v: f32| v / (1.0 + (-v).exp());
+
+    let wq = mk(q_len * dim, 0.1, 0.15);
+    let wk = mk(k_len * dim, 0.2, 0.12);
+    let wv = mk(v_len * dim, 0.3, 0.12);
+    let wa = mk(n_heads * dim, 0.4, 0.2);
+    let wb = mk(beta_len * dim, 0.5, 0.2);
+    let wg = mk(inner_dim * dim, 0.6, 0.15);
+    let wo = mk(dim * inner_dim, 0.7, 0.1);
+    let conv_w = mk(conv_ch * conv_k, 0.8, 0.25);
+    let ssm_a: Vec<f32> = (0..n_heads).map(|h| -0.15 - h as f32 * 0.07).collect();
+    let ssm_dt = mk(n_heads, 0.9, 0.1);
+    let ssm_norm: Vec<f32> = (0..inner_dim).map(|i| 0.8 + (i as f32 * 0.03).cos() * 0.2).collect();
+
+    let mut cpu_ssm = vec![0.0f32; n_heads * k_dim * v_dim];
+    let mut cpu_conv = mk(hist_len * conv_ch, 1.1, 0.2);
+    let mut gpu_ssm = cpu_ssm.clone();
+    let mut gpu_conv = cpu_conv.clone();
+
+    let matvec_f32 = |w: &[f32], rows: usize, cols: usize, x: &[f32]| -> Vec<f32> {
+        let mut o = vec![0.0f32; rows];
+        for r in 0..rows {
+            let row = &w[r * cols..(r + 1) * cols];
+            o[r] = row.iter().zip(x).map(|(a, b)| a * b).sum();
+        }
+        o
+    };
+
+    for step in 0..3 {
+        let x_norm = mk(dim, 2.0 + step as f32 * 1.3, 0.6);
+
+        // CPU reference
+        let mut qkv = matvec_f32(&wq, q_len, dim, &x_norm);
+        qkv.extend(matvec_f32(&wk, k_len, dim, &x_norm));
+        qkv.extend(matvec_f32(&wv, v_len, dim, &x_norm));
+        let alpha_raw = matvec_f32(&wa, n_heads, dim, &x_norm);
+        let beta_raw = matvec_f32(&wb, beta_len, dim, &x_norm);
+        let gate = matvec_f32(&wg, inner_dim, dim, &x_norm);
+
+        let mut qkv_conv = vec![0.0f32; conv_ch];
+        for c in 0..conv_ch {
+            let mut acc = 0.0f32;
+            for t in 0..hist_len {
+                acc += conv_w[c * conv_k + t] * cpu_conv[t * conv_ch + c];
+            }
+            acc += conv_w[c * conv_k + hist_len] * qkv[c];
+            qkv_conv[c] = silu(acc);
+        }
+        for t in 0..hist_len - 1 {
+            cpu_conv.copy_within((t + 1) * conv_ch..(t + 2) * conv_ch, t * conv_ch);
+        }
+        cpu_conv[(hist_len - 1) * conv_ch..].copy_from_slice(&qkv);
+
+        let q_all = &qkv_conv[0..q_len];
+        let k_all = &qkv_conv[q_len..q_len + k_len];
+        let v_all = &qkv_conv[q_len + k_len..conv_ch];
+        let mut y = vec![0.0f32; inner_dim];
+        let mut y_norm = vec![0.0f32; inner_dim];
+        for h in 0..n_heads {
+            let sp = (alpha_raw[h] + ssm_dt[h]).max(-20.0);
+            let softplus = if sp > 20.0 { sp } else { (1.0 + sp.exp()).ln() };
+            let g = (ssm_a[h] * softplus).exp().clamp(0.0, 1.0);
+            let state = &mut cpu_ssm[h * k_dim * v_dim..(h + 1) * k_dim * v_dim];
+            for j in 0..order {
+                let kj = &k_all[(j * n_heads + h) * k_dim..(j * n_heads + h + 1) * k_dim];
+                let vj = &v_all[(j * n_heads + h) * v_dim..(j * n_heads + h + 1) * v_dim];
+                let k_norm = kj.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-6);
+                let inv_k = 1.0 / k_norm;
+                let beta = 1.0 / (1.0 + (-beta_raw[j * n_heads + h]).exp());
+                let mut sk = vec![0.0f32; v_dim];
+                for ki in 0..k_dim {
+                    let kv = kj[ki] * inv_k;
+                    for vi in 0..v_dim {
+                        if j == 0 {
+                            state[ki * v_dim + vi] *= g;
+                        }
+                        sk[vi] += state[ki * v_dim + vi] * kv;
+                    }
+                }
+                for vi in 0..v_dim {
+                    sk[vi] = beta * (vj[vi] - sk[vi]);
+                }
+                for ki in 0..k_dim {
+                    let kv = kj[ki] * inv_k;
+                    for vi in 0..v_dim {
+                        state[ki * v_dim + vi] += kv * sk[vi];
+                    }
+                }
+            }
+            let qh = &q_all[h * k_dim..(h + 1) * k_dim];
+            let q_norm = qh.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-6);
+            let qs = (1.0 / (k_dim as f32).sqrt()) / q_norm;
+            for vi in 0..v_dim {
+                let mut yh = 0.0f32;
+                for ki in 0..k_dim {
+                    yh += state[ki * v_dim + vi] * qh[ki] * qs;
+                }
+                y[h * v_dim + vi] = yh * silu(gate[h * v_dim + vi]);
+            }
+            let ss: f32 = y[h * v_dim..(h + 1) * v_dim].iter().map(|&v| v * v).sum();
+            let inv_rms = 1.0 / (ss / v_dim as f32 + rms_eps).sqrt();
+            for vi in 0..v_dim {
+                let gi = h * v_dim + vi;
+                y_norm[gi] = y[gi] * inv_rms * ssm_norm[gi];
+            }
+        }
+        let cpu_out = matvec_f32(&wo, dim, inner_dim, &y_norm);
+
+        let mut gpu_out = vec![0.0f32; dim];
+        cuda.try_gdp_step_cuda(
+            (as_bytes(&wq), GgmlType::F32),
+            (as_bytes(&wk), GgmlType::F32),
+            (as_bytes(&wv), GgmlType::F32),
+            (as_bytes(&wa), GgmlType::F32),
+            (as_bytes(&wb), GgmlType::F32),
+            (as_bytes(&wg), GgmlType::F32),
+            (as_bytes(&wo), GgmlType::F32),
+            &conv_w,
+            &ssm_a,
+            &ssm_dt,
+            &ssm_norm,
+            &mut gpu_ssm,
+            &mut gpu_conv,
+            &x_norm,
+            &mut gpu_out,
+            n_heads,
+            k_dim,
+            v_dim,
+            q_len,
+            k_len,
+            v_len,
+            conv_k,
+            order,
+            rms_eps,
+        )
+        .expect("gdp returned None")
+        .expect("gdp cuda error");
+
+        let mut worst_rel = 0.0f32;
+        for i in 0..dim {
+            let denom = cpu_out[i].abs().max(1e-3);
+            let rel = (gpu_out[i] - cpu_out[i]).abs() / denom;
+            worst_rel = worst_rel.max(rel);
+            assert!(rel < 1e-4, "step={step} i={i}: gpu={} cpu={} rel={rel}", gpu_out[i], cpu_out[i]);
+        }
+        eprintln!("OK: gdp_step_parity step={step} worst_rel_err={worst_rel:.2e}");
+    }
+}

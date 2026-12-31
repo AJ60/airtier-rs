@@ -217,6 +217,10 @@ pub fn quantize_row_q8_k_into(x: &[f32], dst: &mut Q8KRow) {
         }
         return;
     }
+    quantize_row_q8_k_into_scalar(x, dst);
+}
+
+fn quantize_row_q8_k_into_scalar(x: &[f32], dst: &mut Q8KRow) {
     let nb = x.len() / 256;
     dst.d.clear();
     dst.d.reserve(nb);
@@ -1626,6 +1630,29 @@ mod tests {
             assert_eq!(reused.d, y.d);
             assert_eq!(reused.qs, y.qs);
             assert_eq!(reused.bsums, y.bsums);
+
+            // Verify AVX2 quantize_row_q8_k_into matches scalar reference (within 1 LSB on ties).
+            let x_big: Vec<f32> = (0..1024)
+                .map(|i| ((i as f32) * 0.137).sin() * 3.5 + ((i as f32) * 0.031).cos())
+                .collect();
+            let y_avx = quantize_row_q8_k(&x_big);
+            let mut y_sc = Q8KRow::empty();
+            quantize_row_q8_k_into_scalar(&x_big, &mut y_sc);
+            assert_eq!(y_avx.d.len(), y_sc.d.len());
+            for (bi, (&a, &b)) in y_avx.d.iter().zip(y_sc.d.iter()).enumerate() {
+                assert!((a - b).abs() < 1e-6, "q8k d[{bi}]: {a} vs {b}");
+            }
+            for (i, (&a, &b)) in y_avx.qs.iter().zip(y_sc.qs.iter()).enumerate() {
+                assert!((a as i32 - b as i32).abs() <= 1, "q8k qs[{i}]: {a} vs {b}");
+            }
+            for (g, (&a, &b)) in y_avx.bsums.iter().zip(y_sc.bsums.iter()).enumerate() {
+                let expected: i16 = y_avx.qs[g * 16..(g + 1) * 16]
+                    .iter()
+                    .map(|&v| v as i16)
+                    .sum();
+                assert_eq!(a, expected, "q8k bsum[{g}]: {a} vs {expected}");
+                assert!((a as i32 - b as i32).abs() <= 16, "q8k bsum[{g}] vs scalar: {a} vs {b}");
+            }
 
             // Multi-X Q2_0 x Q8_K matches single-X across chunk boundary (m_cnt = 11 > 8).
             let ys_multi: Vec<Q8KRow> = (0..11)

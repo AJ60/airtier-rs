@@ -96,6 +96,33 @@ unsafe extern "C" {
         rows: i32,
         cols: i32,
     ) -> i32;
+    fn airtier_cuda_gdp_step_dev(
+        d_q_w: *const c_void, ty_q: i32,
+        d_k_w: *const c_void, ty_k: i32,
+        d_v_w: *const c_void, ty_v: i32,
+        d_a_w: *const c_void, ty_a: i32,
+        d_b_w: *const c_void, ty_b: i32,
+        d_g_w: *const c_void, ty_g: i32,
+        d_out_w: *const c_void, ty_out: i32,
+        d_conv_w: *const c_void,
+        d_ssm_a: *const c_void,
+        d_ssm_dt: *const c_void,
+        d_ssm_norm: *const c_void,
+        d_ssm_state: *mut c_void,
+        d_conv_state: *mut c_void,
+        h_x_norm: *const f32,
+        h_out: *mut f32,
+        dim: i32,
+        n_heads: i32,
+        k_dim: i32,
+        v_dim: i32,
+        q_len: i32,
+        k_len: i32,
+        v_len: i32,
+        conv_k: i32,
+        order: i32,
+        rms_eps: f32,
+    ) -> i32;
     fn airtier_cuda_layer_forward_dev(
         d_attn_q: *const c_void, d_attn_k: *const c_void, d_attn_v: *const c_void, d_attn_out_w: *const c_void,
         d_ffn_gate: *const c_void, d_ffn_up: *const c_void, d_ffn_down: *const c_void,
@@ -195,6 +222,38 @@ impl CudaCache {
         } else {
             unsafe { airtier_cuda_free(ptr) };
         }
+    }
+
+    fn get_or_upload_gdp(&mut self, host_slice: &[u8]) -> Option<*mut c_void> {
+        let key = host_slice.as_ptr() as usize;
+        if let Some((ptr, len)) = self.weights.get(&key) {
+            if *len == host_slice.len() {
+                return Some(ptr.0);
+            }
+        }
+        // Allow up to 96 MiB over budget for tiny recurrent GDP state/params (already safely
+        // inside `new_auto`'s 256 MiB free-VRAM headroom on RTX 3050 4 GiB).
+        if self.used_bytes + host_slice.len() > self.budget_bytes + 96 * 1024 * 1024 {
+            return None;
+        }
+        let d_ptr = self.alloc_device(host_slice.len());
+        if d_ptr.is_null() {
+            return None;
+        }
+        let rc = unsafe {
+            airtier_cuda_upload_into(
+                d_ptr,
+                host_slice.as_ptr() as *const c_void,
+                host_slice.len(),
+            )
+        };
+        if rc != 0 {
+            self.release_device(d_ptr, host_slice.len());
+            return None;
+        }
+        self.used_bytes += host_slice.len();
+        self.weights.insert(key, (DevPtr(d_ptr), host_slice.len()));
+        Some(d_ptr)
     }
 
     fn get_or_upload(&mut self, host_slice: &[u8]) -> Option<*mut c_void> {
@@ -956,6 +1015,41 @@ impl ComputeBackend for CudaBackend {
         )
     }
 
+    fn try_gdp_step(
+        &self,
+        q_w: (&[u8], GgmlType),
+        k_w: (&[u8], GgmlType),
+        v_w: (&[u8], GgmlType),
+        a_w: (&[u8], GgmlType),
+        b_w: (&[u8], GgmlType),
+        g_w: (&[u8], GgmlType),
+        out_w: (&[u8], GgmlType),
+        conv_w: &[f32],
+        ssm_a: &[f32],
+        ssm_dt: &[f32],
+        ssm_norm: &[f32],
+        ssm_state: &mut [f32],
+        conv_state: &mut [f32],
+        x_norm: &[f32],
+        x_out: &mut [f32],
+        n_heads: usize,
+        k_dim: usize,
+        v_dim: usize,
+        q_len: usize,
+        k_len: usize,
+        v_len: usize,
+        conv_k: usize,
+        order: usize,
+        rms_eps: f32,
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_gdp_step_cuda(
+            self, q_w, k_w, v_w, a_w, b_w, g_w, out_w,
+            conv_w, ssm_a, ssm_dt, ssm_norm, ssm_state, conv_state,
+            x_norm, x_out, n_heads, k_dim, v_dim, q_len, k_len, v_len,
+            conv_k, order, rms_eps,
+        )
+    }
+
     fn fused_layer_forward_dev(
         &self,
         _layer: usize,
@@ -1590,6 +1684,85 @@ impl CudaBackend {
         unsafe { airtier_cuda_download_host(d_x_use as *const c_void, x_in_out.as_mut_ptr() as *mut c_void, bytes) };
         unsafe { airtier_cuda_free(cx) };
         unsafe { airtier_cuda_free(cattn) };
+        if rc != 0 {
+            return Some(Err(BackendError::CudaUnavailable));
+        }
+        Some(Ok(()))
+    }
+
+    pub fn try_gdp_step_cuda(
+        &self,
+        q_w: (&[u8], GgmlType),
+        k_w: (&[u8], GgmlType),
+        v_w: (&[u8], GgmlType),
+        a_w: (&[u8], GgmlType),
+        b_w: (&[u8], GgmlType),
+        g_w: (&[u8], GgmlType),
+        out_w: (&[u8], GgmlType),
+        conv_w: &[f32],
+        ssm_a: &[f32],
+        ssm_dt: &[f32],
+        ssm_norm: &[f32],
+        ssm_state: &mut [f32],
+        conv_state: &mut [f32],
+        x_norm: &[f32],
+        x_out: &mut [f32],
+        n_heads: usize,
+        k_dim: usize,
+        v_dim: usize,
+        q_len: usize,
+        k_len: usize,
+        v_len: usize,
+        conv_k: usize,
+        order: usize,
+        rms_eps: f32,
+    ) -> Option<Result<(), BackendError>> {
+        if self.trunk_cpu.load(Ordering::Relaxed) {
+            return None;
+        }
+        let ty_q = ggml_to_cuda_ty(q_w.1)?;
+        let ty_k = ggml_to_cuda_ty(k_w.1)?;
+        let ty_v = ggml_to_cuda_ty(v_w.1)?;
+        let ty_a = ggml_to_cuda_ty(a_w.1)?;
+        let ty_b = ggml_to_cuda_ty(b_w.1)?;
+        let ty_g = ggml_to_cuda_ty(g_w.1)?;
+        let ty_out = ggml_to_cuda_ty(out_w.1)?;
+        if k_dim > 256 || v_dim > 256 {
+            return None;
+        }
+
+        let as_bytes = |s: &[f32]| unsafe {
+            std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
+        };
+
+        let mut cache = self.cache.lock().ok()?;
+        let d_q = cache.get_or_upload(q_w.0)?;
+        let d_k = cache.get_or_upload(k_w.0)?;
+        let d_v = cache.get_or_upload(v_w.0)?;
+        let d_a = cache.get_or_upload(a_w.0)?;
+        let d_b = cache.get_or_upload(b_w.0)?;
+        let d_g = cache.get_or_upload(g_w.0)?;
+        let d_out = cache.get_or_upload(out_w.0)?;
+        let d_conv_w = cache.get_or_upload_gdp(as_bytes(conv_w))?;
+        let d_ssm_a = cache.get_or_upload_gdp(as_bytes(ssm_a))?;
+        let d_ssm_dt = cache.get_or_upload_gdp(as_bytes(ssm_dt))?;
+        let d_ssm_norm = cache.get_or_upload_gdp(as_bytes(ssm_norm))?;
+        let d_ssm_state = cache.get_or_upload_gdp(as_bytes(ssm_state))?;
+        let d_conv_state = cache.get_or_upload_gdp(as_bytes(conv_state))?;
+        drop(cache);
+
+        let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
+        let rc = unsafe {
+            airtier_cuda_gdp_step_dev(
+                d_q, ty_q, d_k, ty_k, d_v, ty_v, d_a, ty_a, d_b, ty_b, d_g, ty_g, d_out, ty_out,
+                d_conv_w, d_ssm_a, d_ssm_dt, d_ssm_norm, d_ssm_state, d_conv_state,
+                x_norm.as_ptr(), x_out.as_mut_ptr(),
+                x_norm.len() as i32,
+                n_heads as i32, k_dim as i32, v_dim as i32,
+                q_len as i32, k_len as i32, v_len as i32,
+                conv_k as i32, order as i32, rms_eps,
+            )
+        };
         if rc != 0 {
             return Some(Err(BackendError::CudaUnavailable));
         }

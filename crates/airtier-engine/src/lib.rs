@@ -3542,6 +3542,45 @@ fn gdp_ssm_forward<B: ComputeBackend>(
     let order = (k_len / (n_heads * k_dim)).max(1);
     let beta_len = n_heads * order;
 
+    // Fast path: fused CUDA GDP step keeps conv_state & ssm_state permanently in VRAM,
+    // eliminating 2 host<->device syncs, 10k-channel CPU conv1d, and 24-head Rayon barrier.
+    {
+        let fetch = |suffix: &str| -> Option<(&[u8], GgmlType)> {
+            let tn = format!("blk.{layer}.{suffix}");
+            let info = gguf.tensors.get(&tn)?;
+            let raw = gguf.tensor_bytes(&tn)?;
+            Some((raw, info.ggml_type))
+        };
+        if let (
+            Some(qw), Some(kw), Some(vw), Some(aw), Some(bw), Some(gw), Some(ow),
+        ) = (
+            fetch("attn_q.weight"),
+            fetch("attn_k.weight"),
+            fetch("attn_v.weight"),
+            fetch("ssm_alpha.weight"),
+            fetch("ssm_beta.weight"),
+            fetch("attn_gate.weight"),
+            fetch("attn_output.weight"),
+        ) {
+            let t_gpu = if profile_nemo() && layer == 0 {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            if let Some(Ok(())) = backend.try_gdp_step(
+                qw, kw, vw, aw, bw, gw, ow,
+                &lf.ssm_conv_w, &lf.ssm_a, &lf.ssm_dt, &lf.ssm_norm,
+                ssm_state, conv_state, x_norm, x_out,
+                n_heads, k_dim, v_dim, q_len, k_len, v_len, conv_k, order, rms_norm_eps,
+            ) {
+                if let Some(t) = t_gpu {
+                    eprintln!("  [gdp L00 GPU-fused] total={:.2}ms", t.elapsed().as_secs_f64() * 1000.0);
+                }
+                return Ok(());
+            }
+        }
+    }
+
     let mut qkv = vec![0.0f32; conv_ch];
     let mut alpha_raw = vec![0.0f32; n_heads];
     let mut beta_raw = vec![0.0f32; beta_len];
