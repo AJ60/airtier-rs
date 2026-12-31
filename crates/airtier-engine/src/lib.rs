@@ -1198,6 +1198,12 @@ pub struct NemochonkEngine<'a, B: ComputeBackend> {
     batch_hiddens: Vec<Vec<f32>>,
     /// Optional attached NemoChonk NextN MTP drafter (`blk.40`, `MXFP4` experts + RAM KV).
     mtp: Option<NemochonkMtpState<'a>>,
+    /// Pre-allocated reusable scratch buffers for zero-alloc `cpu_exp` / `gpu_exp` MoE dispatch.
+    moe_h_all: Vec<f32>,
+    moe_cpu_eo: Vec<f32>,
+    moe_gpu_eo: Vec<f32>,
+    moe_latent_q8k: airtier_backend::iq_quants::Q8KRow,
+    moe_h_q8k: Vec<airtier_backend::iq_quants::Q8KRow>,
 }
 
 /// NemoChonk NextN MTP draft layer (`blk.40`): keeps its tiny MQA KV cache in System RAM,
@@ -1457,6 +1463,11 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             mtp_pre_batch_hidden: vec![0.0f32; dim],
             batch_hiddens: Vec::new(),
             mtp: None,
+            moe_h_all: Vec::new(),
+            moe_cpu_eo: Vec::new(),
+            moe_gpu_eo: Vec::new(),
+            moe_latent_q8k: airtier_backend::iq_quants::Q8KRow::empty(),
+            moe_h_q8k: Vec::new(),
         })
     }
 
@@ -2939,9 +2950,17 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             airtier_format::prefetch_slices(&pf);
         }
 
-        // Borrow backend + read-only fields cleanly for parallel CPU+GPU overlap.
+        // Borrow backend + reusable scratch buffers cleanly for parallel CPU+GPU overlap.
         let backend_ref = &self.backend;
-        let mut gpu_eo_buf = vec![0.0f32; gpu_slots.len() * latent_dim];
+        let gpu_need = gpu_slots.len() * latent_dim;
+        if self.moe_gpu_eo.len() < gpu_need {
+            self.moe_gpu_eo.resize(gpu_need, 0.0);
+        }
+        let mut gpu_eo_buf = &mut self.moe_gpu_eo[..gpu_need];
+        let moe_h_all = &mut self.moe_h_all;
+        let moe_cpu_eo = &mut self.moe_cpu_eo;
+        let moe_latent_q8k = &mut self.moe_latent_q8k;
+        let moe_h_q8k = &mut self.moe_h_q8k;
         std::thread::scope(|scope| -> Result<(), EngineError> {
             let h_routed = scope.spawn(|| {
                 if cpu_slots.is_empty() {
@@ -2954,13 +2973,14 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 let d_row_bytes = (exp_ffn as u64 / d_be * d_bb) as usize;
                 let n_cpu = cpu_slots.len();
 
-                // Pre-quantize latent_in ONCE per layer for all IQ2_*/IQ1_S CPU up-projection slices.
+                // Pre-quantize latent_in ONCE per layer into reusable Q8_K buffer.
                 let lat_is_iq = matches!(
                     ui.ggml_type,
                     GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
                 );
                 let latent_q8k = if lat_is_iq {
-                    Some(airtier_backend::iq_quants::quantize_row_q8_k(&latent_in))
+                    airtier_backend::iq_quants::quantize_row_q8_k_into(&latent_in, moe_latent_q8k);
+                    Some(&*moe_latent_q8k)
                 } else {
                     None
                 };
@@ -2971,7 +2991,11 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 let up_slices_per_exp = ((n_threads * 3 + n_cpu - 1) / n_cpu.max(1)).clamp(2, 32);
                 let up_chunk_rows = (exp_ffn + up_slices_per_exp - 1) / up_slices_per_exp;
                 let up_chunks_per_exp = (exp_ffn + up_chunk_rows - 1) / up_chunk_rows;
-                let mut h_all = vec![0.0f32; n_cpu * exp_ffn];
+                let h_need = n_cpu * exp_ffn;
+                if moe_h_all.len() < h_need {
+                    moe_h_all.resize(h_need, 0.0);
+                }
+                let h_all = &mut moe_h_all[..h_need];
                 h_all
                     .par_chunks_mut(up_chunk_rows)
                     .enumerate()
@@ -2985,7 +3009,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         let eid = cpu_slots[cidx].1;
                         let u_off = eid * us + row_start * u_row_bytes;
                         let u_s = &ub[u_off..u_off + rows * u_row_bytes];
-                        if let Some(ref y) = latent_q8k {
+                        if let Some(y) = latent_q8k {
                             let _ = airtier_backend::matvec_q8k_serial(
                                 u_s,
                                 ui.ggml_type,
@@ -3008,27 +3032,31 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         relu2_inplace(&mut h_slice[..rows]);
                     });
 
-                // Pre-quantize each expert's ReLU² hidden vector ONCE sequentially (avoids an extra
-                // 16-thread Rayon barrier for ~10 small vectors on every MoE layer).
+                // Pre-quantize each expert's ReLU² hidden vector into reusable Q8_K buffers.
                 let dn_is_iq = matches!(
                     di.ggml_type,
                     GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
                 );
-                let h_q8k: Vec<airtier_backend::iq_quants::Q8KRow> = if dn_is_iq {
-                    let mut rows_q = Vec::with_capacity(n_cpu);
-                    for cidx in 0..n_cpu {
-                        rows_q.push(airtier_backend::iq_quants::quantize_row_q8_k(
-                            &h_all[cidx * exp_ffn..(cidx + 1) * exp_ffn],
-                        ));
+                if dn_is_iq {
+                    while moe_h_q8k.len() < n_cpu {
+                        moe_h_q8k.push(airtier_backend::iq_quants::Q8KRow::with_capacity_cols(exp_ffn));
                     }
-                    rows_q
-                } else {
-                    Vec::new()
-                };
+                    for cidx in 0..n_cpu {
+                        airtier_backend::iq_quants::quantize_row_q8_k_into(
+                            &h_all[cidx * exp_ffn..(cidx + 1) * exp_ffn],
+                            &mut moe_h_q8k[cidx],
+                        );
+                    }
+                }
+                let h_q8k = &*moe_h_q8k;
                 let dn_slices_per_exp = up_slices_per_exp;
                 let dn_chunk_rows = (latent_dim + dn_slices_per_exp - 1) / dn_slices_per_exp;
                 let dn_chunks_per_exp = (latent_dim + dn_chunk_rows - 1) / dn_chunk_rows;
-                let mut cpu_eo_buf = vec![0.0f32; n_cpu * latent_dim];
+                let eo_need = n_cpu * latent_dim;
+                if moe_cpu_eo.len() < eo_need {
+                    moe_cpu_eo.resize(eo_need, 0.0);
+                }
+                let cpu_eo_buf = &mut moe_cpu_eo[..eo_need];
                 cpu_eo_buf
                     .par_chunks_mut(dn_chunk_rows)
                     .enumerate()
@@ -3336,10 +3364,18 @@ fn relu2_inplace(v: &mut [f32]) {
         let r = *x;
         if r <= 0.0 {
             *x = 0.0;
+        } else if r <= 48.0 {
+            // Padé [7/6] rational tanh(r / 16.0): < 1e-6 error on [0, 3.0], zero libm calls.
+            let t = r * (1.0 / 16.0);
+            let t2 = t * t;
+            let num = t * (135_135.0 + t2 * (17_325.0 + t2 * (378.0 + t2)));
+            let den = 135_135.0 + t2 * (62_370.0 + t2 * (3_150.0 + t2 * 28.0));
+            let c = 16.0 * (num / den);
+            *x = c * c;
         } else if r >= 96.0 {
             *x = 256.0;
         } else {
-            let c = 16.0 * (r / 16.0).tanh();
+            let c = 16.0 * (r * (1.0 / 16.0)).tanh();
             *x = c * c;
         }
     }
