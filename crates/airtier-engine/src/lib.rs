@@ -2866,8 +2866,6 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             .unwrap_or(0);
 
         let mut expert_buf = vec![0.0f32; top_k * latent_dim];
-        let mut cpu_ms = 0.0f64;
-        let mut gpu_ms = 0.0f64;
 
         // Partition active routed experts into VRAM-resident (GPU) vs RAM/SSD (CPU).
         let (Some(ui), Some(di), Some(ub), Some(db)) = (
@@ -2971,13 +2969,10 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let moe_cpu_eo = &mut self.moe_cpu_eo;
         let moe_latent_q8k = &mut self.moe_latent_q8k;
         let moe_h_q8k = &mut self.moe_h_q8k;
-        let mut cpu_up_ms = 0.0f64;
-        let mut cpu_q8_ms = 0.0f64;
-        let mut cpu_dn_ms = 0.0f64;
         let n_cpu_log = cpu_slots.len();
         let t_m_scope = if prof { Some(std::time::Instant::now()) } else { None };
-        std::thread::scope(|scope| -> Result<(), EngineError> {
-            let h_routed = scope.spawn(|| {
+        let ((cpu_ms, cpu_up_ms, cpu_q8_ms, cpu_dn_ms), gpu_res) = rayon::join(
+            || {
                 if cpu_slots.is_empty() {
                     return (0.0, 0.0, 0.0, 0.0);
                 }
@@ -3126,9 +3121,9 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                     }
                     _ => (0.0, 0.0, 0.0, 0.0),
                 }
-            });
-
-            let tg = if prof { Some(std::time::Instant::now()) } else { None };
+            },
+            || -> Result<f64, EngineError> {
+                let tg = if prof { Some(std::time::Instant::now()) } else { None };
             // Run shared expert + ALL VRAM-pinned hot routed experts in ONE fused GPU launch
             // (1 H2D + 1 D2H + 1 sync instead of 10-20 syncs per layer!).
             let gpu_pairs: Vec<(&[u8], &[u8])> = gpu_slots
@@ -3181,14 +3176,10 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                     }
                 }
             }
-            gpu_ms = tg.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
-            let (cm, um, qm, dm) = h_routed.join().unwrap_or((0.0, 0.0, 0.0, 0.0));
-            cpu_ms = cm;
-            cpu_up_ms = um;
-            cpu_q8_ms = qm;
-            cpu_dn_ms = dm;
-            Ok(())
-        })?;
+                Ok(tg.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0))
+            },
+        );
+        let gpu_ms = gpu_res?;
         for (gidx, &(slot, _)) in gpu_slots.iter().enumerate() {
             expert_buf[slot * latent_dim..(slot + 1) * latent_dim]
                 .copy_from_slice(&gpu_eo_buf[gidx * latent_dim..(gidx + 1) * latent_dim]);

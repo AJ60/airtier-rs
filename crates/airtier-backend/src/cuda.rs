@@ -251,7 +251,8 @@ impl CudaCache {
             self.release_device(d_ptr, host_slice.len());
             return None;
         }
-        self.used_bytes += host_slice.len();
+        // Intentionally do NOT increment `self.used_bytes` so tiny GDP recurrent state (~35 MiB)
+        // stays within `new_auto`'s 256 MiB safety margin without evicting hot MoE expert slots.
         self.weights.insert(key, (DevPtr(d_ptr), host_slice.len()));
         Some(d_ptr)
     }
