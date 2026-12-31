@@ -1312,8 +1312,23 @@ pub fn matvec_q8k_serial(
                 return Ok(());
             }
             GgmlType::IQ2XS => {
-                for (r, dst) in out.iter_mut().enumerate().take(rows) {
-                    *dst = unsafe { iq_quants::dot_iq2_xs_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k) };
+                let mut r = 0usize;
+                while r + 1 < rows {
+                    let (v0, v1) = unsafe {
+                        iq_quants::dot_iq2_xs_q8_k_2row_avx2(
+                            &weight[r * row_bytes..(r + 1) * row_bytes],
+                            &weight[(r + 1) * row_bytes..(r + 2) * row_bytes],
+                            y_q8k,
+                        )
+                    };
+                    out[r] = v0;
+                    out[r + 1] = v1;
+                    r += 2;
+                }
+                if r < rows {
+                    out[r] = unsafe {
+                        iq_quants::dot_iq2_xs_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k)
+                    };
                 }
                 return Ok(());
             }
@@ -1324,8 +1339,23 @@ pub fn matvec_q8k_serial(
                 return Ok(());
             }
             GgmlType::IQ1S => {
-                for (r, dst) in out.iter_mut().enumerate().take(rows) {
-                    *dst = unsafe { iq_quants::dot_iq1_s_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k) };
+                let mut r = 0usize;
+                while r + 1 < rows {
+                    let (v0, v1) = unsafe {
+                        iq_quants::dot_iq1_s_q8_k_2row_avx2(
+                            &weight[r * row_bytes..(r + 1) * row_bytes],
+                            &weight[(r + 1) * row_bytes..(r + 2) * row_bytes],
+                            y_q8k,
+                        )
+                    };
+                    out[r] = v0;
+                    out[r + 1] = v1;
+                    r += 2;
+                }
+                if r < rows {
+                    out[r] = unsafe {
+                        iq_quants::dot_iq1_s_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k)
+                    };
                 }
                 return Ok(());
             }
@@ -1443,6 +1473,87 @@ pub fn matvec_q8k_parallel(
     }
     let _ = y_q8k;
     CpuBackend::new().matvec(weight, weight_type, rows, cols, x_f32, out)
+}
+
+/// Parallel multi-X `Q8_K` matmul reading each `Q2_0` weight row ONCE across up to 8 tokens,
+/// writing row-major `[rows, nb]` results into caller-provided `flat_out` (zero heap allocation).
+/// Returns `Ok(true)` if the fast multi-X kernel ran, or `Ok(false)` to fall back to per-token calls.
+pub fn matvec_multi_x_q8k_flat_parallel(
+    weight: &[u8],
+    weight_type: GgmlType,
+    rows: usize,
+    cols: usize,
+    ys: &[iq_quants::Q8KRow],
+    flat_out: &mut [f32],
+) -> Result<bool, BackendError> {
+    let nb = ys.len();
+    if nb == 0 || nb > 8 {
+        return Ok(false);
+    }
+    if flat_out.len() < rows * nb {
+        return Err(BackendError::ShapeMismatch {
+            expected: rows * nb,
+            got: flat_out.len(),
+        });
+    }
+    #[cfg(target_arch = "x86_64")]
+    if weight_type == GgmlType::Q2_0 && cols % 256 == 0 && iq_quants::has_avx2_fma() {
+        let row_bytes = (cols / 64) * 18;
+        if weight.len() < rows * row_bytes {
+            return Err(BackendError::ShapeMismatch {
+                expected: rows * row_bytes,
+                got: weight.len(),
+            });
+        }
+        let chunk = 128usize;
+        flat_out[..rows * nb]
+            .par_chunks_mut(chunk * nb)
+            .enumerate()
+            .for_each(|(ci, dst)| {
+                let r0 = ci * chunk;
+                let nr = (rows - r0).min(chunk);
+                for j in 0..nr {
+                    let r = r0 + j;
+                    unsafe {
+                        iq_quants::dot_q2_0_q8_k_multi_avx2(
+                            &weight[r * row_bytes..(r + 1) * row_bytes],
+                            ys,
+                            &mut dst[j * nb..(j + 1) * nb],
+                        );
+                    }
+                }
+            });
+        return Ok(true);
+    }
+    let _ = (weight, weight_type, rows, cols, flat_out);
+    Ok(false)
+}
+
+/// Parallel multi-X `Q8_K` matmul reading each `Q2_0` weight row ONCE across up to 8 tokens.
+/// Returns `Ok(true)` if the fast multi-X kernel ran, or `Ok(false)` to fall back to per-token calls.
+pub fn matvec_multi_x_q8k_parallel(
+    weight: &[u8],
+    weight_type: GgmlType,
+    rows: usize,
+    cols: usize,
+    ys: &[iq_quants::Q8KRow],
+    outs: &mut [Vec<f32>],
+) -> Result<bool, BackendError> {
+    let nb = ys.len();
+    if nb == 0 || nb > 8 || outs.len() != nb {
+        return Ok(false);
+    }
+    let mut flat = vec![0.0f32; rows * nb];
+    if !matvec_multi_x_q8k_flat_parallel(weight, weight_type, rows, cols, ys, &mut flat)? {
+        return Ok(false);
+    }
+    for m in 0..nb {
+        let dst = &mut outs[m];
+        for r in 0..rows {
+            dst[r] = flat[r * nb + m];
+        }
+    }
+    Ok(true)
 }
 
 /// Single-threaded multi-X matmul reading each quantized weight row ONCE across `xs`.

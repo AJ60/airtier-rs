@@ -2,12 +2,14 @@ pub mod grammar;
 pub mod moe;
 pub mod nemochonk;
 pub mod qwen35;
+pub mod qwen4exp;
 pub mod speculative;
 pub mod tokenizer;
 
 pub use tokenizer::{DecodeState, GgufTokenizer, TokenizerModel};
 pub use nemochonk::{NemochonkConfig, NemochonkLayerKind};
 pub use qwen35::{PrismHadamard, Qwen35Config, Qwen35Engine};
+pub use qwen4exp::Qwen4ExpConfig;
 
 use airtier_backend::{BackendError, ComputeBackend};
 use airtier_format::{GgmlType, GgufFile, MetadataValue};
@@ -496,6 +498,28 @@ impl Default for SamplingParams {
             temperature: 0.0,
             top_p: 0.9,
             seed: 42,
+        }
+    }
+}
+
+/// Apply standard repetition penalty (`llama.cpp` convention) over recent history token IDs.
+/// No-op when `penalty <= 1.0` or `history` is empty.
+#[inline]
+pub fn apply_repeat_penalty(logits: &mut [f32], history: &[u32], penalty: f32) {
+    if penalty <= 1.0 || history.is_empty() {
+        return;
+    }
+    let window_start = history.len().saturating_sub(256);
+    let mut seen = std::collections::HashSet::with_capacity(history.len() - window_start);
+    for &tok in &history[window_start..] {
+        if seen.insert(tok) {
+            if let Some(l) = logits.get_mut(tok as usize) {
+                if *l > 0.0 {
+                    *l /= penalty;
+                } else {
+                    *l *= penalty;
+                }
+            }
         }
     }
 }

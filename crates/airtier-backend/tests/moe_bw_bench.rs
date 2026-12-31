@@ -139,6 +139,83 @@ fn bench_iq2xs_iq1s_cpu_vs_ram() {
     let dt_q2_q8k = t_q2_q8k.elapsed().as_secs_f64();
     eprintln!("Q2_0 Q8_K AVX2 ({:.2} MiB): {:.3} ms => {:.2} GB/s", q2_bytes as f64 / 1048576.0, dt_q2_q8k * 1000.0 / q2_iters as f64, q2_bytes as f64 * q2_iters as f64 / dt_q2_q8k / 1e9);
 
+    // Test fused per-expert (up -> relu2 -> q8k -> dn) with ZERO intermediate barriers!
+    let y_lat_f = airtier_backend::iq_quants::quantize_row_q8_k(&x_lat);
+    let y_ffn_f = airtier_backend::iq_quants::quantize_row_q8_k(&x_ffn);
+    let t_fused = Instant::now();
+    for i in 0..iters {
+        let uw = &up_big[i % sets];
+        let dw = &dn_big[i % sets];
+        out_dn.par_chunks_mut(latent).enumerate().for_each(|(e, dst)| {
+            let mut h_loc = [0.0f32; 4096];
+            let u = &uw[e * up_exp_bytes..(e + 1) * up_exp_bytes];
+            let _ = airtier_backend::matvec_q8k_serial(u, GgmlType::IQ2XS, ffn, latent, &x_lat, &y_lat_f, &mut h_loc);
+            for v in &mut h_loc {
+                let r = if *v > 0.0 { *v } else { 0.0 };
+                *v = r * r;
+            }
+            let h_q = airtier_backend::iq_quants::quantize_row_q8_k(&h_loc);
+            let d_s = &dw[e * dn_exp_bytes..(e + 1) * dn_exp_bytes];
+            let _ = airtier_backend::matvec_q8k_serial(d_s, GgmlType::IQ1S, latent, ffn, &h_loc, &h_q, dst);
+        });
+    }
+    let dt_fused = t_fused.elapsed().as_secs_f64();
+    eprintln!("DRAM-bound 10-exp FUSED 1-barrier Q8K ({:.2} MiB): {:.3} ms/layer => {:.2} GB/s", tot_bytes as f64 / 1048576.0, dt_fused * 1000.0 / iters as f64, tot_bytes as f64 * iters as f64 / dt_fused / 1e9);
+
+    // Test 8-thread pool (1 per physical Zen 3 core, avoiding SMT L1d thrashing of 16 KiB IQ1S_GRID!).
+    let pool8 = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+    let t_8t = Instant::now();
+    pool8.install(|| {
+        for i in 0..iters {
+            let uw = &up_big[i % sets];
+            let dw = &dn_big[i % sets];
+            out_dn.par_chunks_mut(latent).enumerate().for_each(|(e, dst)| {
+                let mut h_loc = [0.0f32; 4096];
+                let u = &uw[e * up_exp_bytes..(e + 1) * up_exp_bytes];
+                let _ = airtier_backend::matvec_q8k_serial(u, GgmlType::IQ2XS, ffn, latent, &x_lat, &y_lat_f, &mut h_loc);
+                for v in &mut h_loc {
+                    let r = if *v > 0.0 { *v } else { 0.0 };
+                    *v = r * r;
+                }
+                let h_q = airtier_backend::iq_quants::quantize_row_q8_k(&h_loc);
+                let d_s = &dw[e * dn_exp_bytes..(e + 1) * dn_exp_bytes];
+                let _ = airtier_backend::matvec_q8k_serial(d_s, GgmlType::IQ1S, latent, ffn, &h_loc, &h_q, dst);
+            });
+        }
+    });
+    let dt_8t = t_8t.elapsed().as_secs_f64();
+    eprintln!("DRAM-bound 10-exp FUSED 8-core (no SMT!) Q8K ({:.2} MiB): {:.3} ms/layer => {:.2} GB/s", tot_bytes as f64 / 1048576.0, dt_8t * 1000.0 / iters as f64, tot_bytes as f64 * iters as f64 / dt_8t / 1e9);
+
+    let t_8t_lb = Instant::now();
+    let up_c8 = (ffn + 3) / 4;
+    let up_cpe8 = (ffn + up_c8 - 1) / up_c8;
+    let dn_c8 = (latent + 3) / 4;
+    let dn_cpe8 = (latent + dn_c8 - 1) / dn_c8;
+    pool8.install(|| {
+        for i in 0..iters {
+            let uw = &up_big[i % sets];
+            let dw = &dn_big[i % sets];
+            out_up.par_chunks_mut(up_c8).enumerate().for_each(|(tid, dst)| {
+                let e = tid / up_cpe8;
+                if e >= n_exp { return; }
+                let rs = (tid % up_cpe8) * up_c8;
+                let rows = dst.len().min(ffn - rs);
+                let off = e * up_exp_bytes + rs * up_row_bytes;
+                let _ = airtier_backend::matvec_q8k_serial(&uw[off..off + rows * up_row_bytes], GgmlType::IQ2XS, rows, latent, &x_lat, &y_lat_f, &mut dst[..rows]);
+            });
+            out_dn.par_chunks_mut(dn_c8).enumerate().for_each(|(tid, dst)| {
+                let e = tid / dn_cpe8;
+                if e >= n_exp { return; }
+                let rs = (tid % dn_cpe8) * dn_c8;
+                let rows = dst.len().min(latent - rs);
+                let off = e * dn_exp_bytes + rs * dn_row_bytes;
+                let _ = airtier_backend::matvec_q8k_serial(&dw[off..off + rows * dn_row_bytes], GgmlType::IQ1S, rows, ffn, &x_ffn, &y_ffn_f, &mut dst[..rows]);
+            });
+        }
+    });
+    let dt_8t_lb = t_8t_lb.elapsed().as_secs_f64();
+    eprintln!("DRAM-bound 10-exp 8-core LB Q8K ({:.2} MiB): {:.3} ms/layer => {:.2} GB/s", tot_bytes as f64 / 1048576.0, dt_8t_lb * 1000.0 / iters as f64, tot_bytes as f64 * iters as f64 / dt_8t_lb / 1e9);
+
     let y_lat = airtier_backend::iq_quants::quantize_row_q8_k(&x_lat);
     let y_ffn = airtier_backend::iq_quants::quantize_row_q8_k(&x_ffn);
     let t4 = Instant::now();

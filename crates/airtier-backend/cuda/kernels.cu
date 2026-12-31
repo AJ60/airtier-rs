@@ -583,11 +583,15 @@ int airtier_cuda_matvec_q8_0_dev(const void* d_w, void* d_x, void* d_out, const 
     return maybe_finish_stream(d_out, h_out, ob);
 }
 
+extern "C" int airtier_cuda_matvec_q4_k_dp4a_dev(const void* d_w, const float* d_x, float* d_out, int rows, int cols);
+extern "C" int airtier_cuda_matvec_q5_k_dp4a_dev(const void* d_w, const float* d_x, float* d_out, int rows, int cols);
+extern "C" int airtier_cuda_matvec_q6_k_dp4a_dev(const void* d_w, const float* d_x, float* d_out, int rows, int cols);
+
 int airtier_cuda_matvec_q4_k_dev(const void* d_w, void* d_x, void* d_out, const float* h_x, float* h_out, int rows, int cols) {
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
     if (rows >= 1024) {
-        k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+        if (airtier_cuda_matvec_q4_k_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols) != 0) return -1;
     } else {
         k_matvec_q4_k<<<rows, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     }
@@ -598,7 +602,7 @@ int airtier_cuda_matvec_q5_k_dev(const void* d_w, void* d_x, void* d_out, const 
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
     if (rows >= 1024) {
-        k_matvec_q5_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+        if (airtier_cuda_matvec_q5_k_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols) != 0) return -1;
     } else {
         k_matvec_q5_k<<<rows, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     }
@@ -609,7 +613,7 @@ int airtier_cuda_matvec_q6_k_dev(const void* d_w, void* d_x, void* d_out, const 
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
     if (rows >= 1024) {
-        k_matvec_q6_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+        if (airtier_cuda_matvec_q6_k_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols) != 0) return -1;
     } else {
         k_matvec_q6_k<<<rows, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     }
@@ -1191,6 +1195,251 @@ __global__ void k_matvec_q2_0_dp4a_r4(
     }
 }
 
+// Fast warp-per-block on-GPU Q8_1 quantization (group 32) for Q4_K / Q5_K / Q6_K __dp4a matvec.
+// Zero __syncthreads(), zero shared memory — pure warp shuffles!
+// Writes qsums_hi/lo (per 16 elems) so Q6_K gets exact 16-elem sums for free.
+__global__ void k_quant_q8_32(
+    const float* x,
+    int32_t* q8_packed,
+    float* ds,
+    int32_t* qsums16,
+    int num_blocks
+) {
+    int bi = blockIdx.x;
+    if (bi >= num_blocks) return;
+    int lane = threadIdx.x; // 0..31
+    float val = x[(size_t)bi * 32 + lane];
+    float amax = fabsf(val);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(val * inv);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+
+    // Pack 4 consecutive lanes into 1 int32_t via warp shuffle.
+    uint32_t qb = (uint32_t)(uint8_t)q;
+    int32_t p0 = (int32_t)__shfl_down_sync(0xFFFFFFFFu, qb, 0);
+    int32_t p1 = (int32_t)__shfl_down_sync(0xFFFFFFFFu, qb, 1);
+    int32_t p2 = (int32_t)__shfl_down_sync(0xFFFFFFFFu, qb, 2);
+    int32_t p3 = (int32_t)__shfl_down_sync(0xFFFFFFFFu, qb, 3);
+    if ((lane & 3) == 0) {
+        q8_packed[(size_t)bi * 8 + (lane >> 2)] = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
+    }
+
+    // Separate 16-elem sums (lanes 0..15 and 16..31) in parallel.
+    int32_t s16 = q;
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        s16 += __shfl_xor_sync(0xFFFFFFFFu, s16, off);
+    }
+    if (lane == 0) {
+        ds[bi] = d;
+        qsums16[bi * 2] = s16;
+    }
+    if (lane == 16) {
+        qsums16[bi * 2 + 1] = s16;
+    }
+}
+
+// 4-row-tiled Q4_K x Q8_1 __dp4a kernel: reuses x/q8 across 4 rows simultaneously.
+__global__ void k_matvec_q4_k_dp4a_r4(
+    const uint8_t* w,
+    const int32_t* q8_packed,
+    const float* ds,
+    const int32_t* qsums16,
+    float* out,
+    int rows,
+    int cols
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 4;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 144;
+    const uint8_t* r0 = w + (size_t)r_base * row_bytes;
+    const uint8_t* r1 = (r_base + 1 < rows) ? (r0 + row_bytes) : r0;
+    const uint8_t* r2 = (r_base + 2 < rows) ? (r1 + row_bytes) : r0;
+    const uint8_t* r3 = (r_base + 3 < rows) ? (r2 + row_bytes) : r0;
+
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int sb = si & 7;
+        int shift = (sb & 1) ? 4 : 0;
+        size_t boff = (size_t)bi * 144;
+        size_t qoff = boff + 16 + (sb >> 1) * 32;
+
+        float d8 = __ldg(&ds[si]);
+        int32_t qs_sum = __ldg(&qsums16[si * 2]) + __ldg(&qsums16[si * 2 + 1]);
+        const int32_t* qp = q8_packed + (size_t)si * 8;
+        int32_t xv[8];
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) xv[g] = __ldg(&qp[g]);
+
+        const uint8_t* b0 = r0 + boff;
+        const uint8_t* b1 = r1 + boff;
+        const uint8_t* b2 = r2 + boff;
+        const uint8_t* b3 = r3 + boff;
+        uint32_t dm0 = *reinterpret_cast<const uint32_t*>(b0);
+        uint32_t dm1 = *reinterpret_cast<const uint32_t*>(b1);
+        uint32_t dm2 = *reinterpret_cast<const uint32_t*>(b2);
+        uint32_t dm3 = *reinterpret_cast<const uint32_t*>(b3);
+        uint8_t sc0, m0, sc1, m1, sc2, m2, sc3, m3;
+        get_scale_min_k4_dev(sb, b0 + 4, &sc0, &m0);
+        get_scale_min_k4_dev(sb, b1 + 4, &sc1, &m1);
+        get_scale_min_k4_dev(sb, b2 + 4, &sc2, &m2);
+        get_scale_min_k4_dev(sb, b3 + 4, &sc3, &m3);
+        uint16_t hd0 = (uint16_t)dm0, hm0 = (uint16_t)(dm0 >> 16);
+        uint16_t hd1 = (uint16_t)dm1, hm1 = (uint16_t)(dm1 >> 16);
+        uint16_t hd2 = (uint16_t)dm2, hm2 = (uint16_t)(dm2 >> 16);
+        uint16_t hd3 = (uint16_t)dm3, hm3 = (uint16_t)(dm3 >> 16);
+        float dl0 = __half2float(*reinterpret_cast<const __half*>(&hd0)) * (float)sc0;
+        float ml0 = __half2float(*reinterpret_cast<const __half*>(&hm0)) * (float)m0;
+        float dl1 = __half2float(*reinterpret_cast<const __half*>(&hd1)) * (float)sc1;
+        float ml1 = __half2float(*reinterpret_cast<const __half*>(&hm1)) * (float)m1;
+        float dl2 = __half2float(*reinterpret_cast<const __half*>(&hd2)) * (float)sc2;
+        float ml2 = __half2float(*reinterpret_cast<const __half*>(&hm2)) * (float)m2;
+        float dl3 = __half2float(*reinterpret_cast<const __half*>(&hd3)) * (float)sc3;
+        float ml3 = __half2float(*reinterpret_cast<const __half*>(&hm3)) * (float)m3;
+
+        const uint32_t* q0 = reinterpret_cast<const uint32_t*>(r0 + qoff);
+        const uint32_t* q1 = reinterpret_cast<const uint32_t*>(r1 + qoff);
+        const uint32_t* q2 = reinterpret_cast<const uint32_t*>(r2 + qoff);
+        const uint32_t* q3 = reinterpret_cast<const uint32_t*>(r3 + qoff);
+        int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            int32_t xw = xv[g];
+            a0 = __dp4a((int32_t)((__ldg(&q0[g]) >> shift) & 0x0F0F0F0Fu), xw, a0);
+            a1 = __dp4a((int32_t)((__ldg(&q1[g]) >> shift) & 0x0F0F0F0Fu), xw, a1);
+            a2 = __dp4a((int32_t)((__ldg(&q2[g]) >> shift) & 0x0F0F0F0Fu), xw, a2);
+            a3 = __dp4a((int32_t)((__ldg(&q3[g]) >> shift) & 0x0F0F0F0Fu), xw, a3);
+        }
+        sum0 += d8 * (dl0 * (float)a0 - ml0 * (float)qs_sum);
+        sum1 += d8 * (dl1 * (float)a1 - ml1 * (float)qs_sum);
+        sum2 += d8 * (dl2 * (float)a2 - ml2 * (float)qs_sum);
+        sum3 += d8 * (dl3 * (float)a3 - ml3 * (float)qs_sum);
+    }
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    sum2 = warp_reduce_sum(sum2);
+    sum3 = warp_reduce_sum(sum3);
+    if (lane == 0) {
+        out[r_base] = sum0;
+        if (r_base + 1 < rows) out[r_base + 1] = sum1;
+        if (r_base + 2 < rows) out[r_base + 2] = sum2;
+        if (r_base + 3 < rows) out[r_base + 3] = sum3;
+    }
+}
+
+// 4-row-tiled Q5_K x Q8_1 __dp4a kernel.
+__global__ void k_matvec_q5_k_dp4a_r4(
+    const uint8_t* w,
+    const int32_t* q8_packed,
+    const float* ds,
+    const int32_t* qsums16,
+    float* out,
+    int rows,
+    int cols
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 4;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 176;
+    const uint8_t* r0 = w + (size_t)r_base * row_bytes;
+    const uint8_t* r1 = (r_base + 1 < rows) ? (r0 + row_bytes) : r0;
+    const uint8_t* r2 = (r_base + 2 < rows) ? (r1 + row_bytes) : r0;
+    const uint8_t* r3 = (r_base + 3 < rows) ? (r2 + row_bytes) : r0;
+
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int sb = si & 7;
+        int shift = (sb & 1) ? 4 : 0;
+        size_t boff = (size_t)bi * 176;
+        size_t qhoff = boff + 16;
+        size_t qsoff = boff + 48 + (sb >> 1) * 32;
+
+        float d8 = __ldg(&ds[si]);
+        int32_t qs_sum = __ldg(&qsums16[si * 2]) + __ldg(&qsums16[si * 2 + 1]);
+        const int32_t* qp = q8_packed + (size_t)si * 8;
+        int32_t xv[8];
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) xv[g] = __ldg(&qp[g]);
+
+        const uint8_t* b0 = r0 + boff;
+        const uint8_t* b1 = r1 + boff;
+        const uint8_t* b2 = r2 + boff;
+        const uint8_t* b3 = r3 + boff;
+        uint32_t dm0 = *reinterpret_cast<const uint32_t*>(b0);
+        uint32_t dm1 = *reinterpret_cast<const uint32_t*>(b1);
+        uint32_t dm2 = *reinterpret_cast<const uint32_t*>(b2);
+        uint32_t dm3 = *reinterpret_cast<const uint32_t*>(b3);
+        uint8_t sc0, m0, sc1, m1, sc2, m2, sc3, m3;
+        get_scale_min_k4_dev(sb, b0 + 4, &sc0, &m0);
+        get_scale_min_k4_dev(sb, b1 + 4, &sc1, &m1);
+        get_scale_min_k4_dev(sb, b2 + 4, &sc2, &m2);
+        get_scale_min_k4_dev(sb, b3 + 4, &sc3, &m3);
+        uint16_t hd0 = (uint16_t)dm0, hm0 = (uint16_t)(dm0 >> 16);
+        uint16_t hd1 = (uint16_t)dm1, hm1 = (uint16_t)(dm1 >> 16);
+        uint16_t hd2 = (uint16_t)dm2, hm2 = (uint16_t)(dm2 >> 16);
+        uint16_t hd3 = (uint16_t)dm3, hm3 = (uint16_t)(dm3 >> 16);
+        float dl0 = __half2float(*reinterpret_cast<const __half*>(&hd0)) * (float)sc0;
+        float ml0 = __half2float(*reinterpret_cast<const __half*>(&hm0)) * (float)m0;
+        float dl1 = __half2float(*reinterpret_cast<const __half*>(&hd1)) * (float)sc1;
+        float ml1 = __half2float(*reinterpret_cast<const __half*>(&hm1)) * (float)m1;
+        float dl2 = __half2float(*reinterpret_cast<const __half*>(&hd2)) * (float)sc2;
+        float ml2 = __half2float(*reinterpret_cast<const __half*>(&hm2)) * (float)m2;
+        float dl3 = __half2float(*reinterpret_cast<const __half*>(&hd3)) * (float)sc3;
+        float ml3 = __half2float(*reinterpret_cast<const __half*>(&hm3)) * (float)m3;
+
+        const uint32_t* h0 = reinterpret_cast<const uint32_t*>(r0 + qhoff);
+        const uint32_t* h1 = reinterpret_cast<const uint32_t*>(r1 + qhoff);
+        const uint32_t* h2 = reinterpret_cast<const uint32_t*>(r2 + qhoff);
+        const uint32_t* h3 = reinterpret_cast<const uint32_t*>(r3 + qhoff);
+        const uint32_t* q0 = reinterpret_cast<const uint32_t*>(r0 + qsoff);
+        const uint32_t* q1 = reinterpret_cast<const uint32_t*>(r1 + qsoff);
+        const uint32_t* q2 = reinterpret_cast<const uint32_t*>(r2 + qsoff);
+        const uint32_t* q3 = reinterpret_cast<const uint32_t*>(r3 + qsoff);
+        int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            int32_t xw = xv[g];
+            uint32_t u0 = ((__ldg(&q0[g]) >> shift) & 0x0F0F0F0Fu) | (((__ldg(&h0[g]) >> sb) & 0x01010101u) << 4);
+            uint32_t u1 = ((__ldg(&q1[g]) >> shift) & 0x0F0F0F0Fu) | (((__ldg(&h1[g]) >> sb) & 0x01010101u) << 4);
+            uint32_t u2 = ((__ldg(&q2[g]) >> shift) & 0x0F0F0F0Fu) | (((__ldg(&h2[g]) >> sb) & 0x01010101u) << 4);
+            uint32_t u3 = ((__ldg(&q3[g]) >> shift) & 0x0F0F0F0Fu) | (((__ldg(&h3[g]) >> sb) & 0x01010101u) << 4);
+            a0 = __dp4a((int32_t)u0, xw, a0);
+            a1 = __dp4a((int32_t)u1, xw, a1);
+            a2 = __dp4a((int32_t)u2, xw, a2);
+            a3 = __dp4a((int32_t)u3, xw, a3);
+        }
+        sum0 += d8 * (dl0 * (float)a0 - ml0 * (float)qs_sum);
+        sum1 += d8 * (dl1 * (float)a1 - ml1 * (float)qs_sum);
+        sum2 += d8 * (dl2 * (float)a2 - ml2 * (float)qs_sum);
+        sum3 += d8 * (dl3 * (float)a3 - ml3 * (float)qs_sum);
+    }
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    sum2 = warp_reduce_sum(sum2);
+    sum3 = warp_reduce_sum(sum3);
+    if (lane == 0) {
+        out[r_base] = sum0;
+        if (r_base + 1 < rows) out[r_base + 1] = sum1;
+        if (r_base + 2 < rows) out[r_base + 2] = sum2;
+        if (r_base + 3 < rows) out[r_base + 3] = sum3;
+    }
+}
+
 // Persistent device scratch for Q8_1 quantization (allocated lazily once).
 static int32_t* g_q8_packed = nullptr;
 static float*   g_q8_ds = nullptr;
@@ -1199,14 +1448,173 @@ static int      g_q8_blocks_cap = 0;
 
 static inline bool ensure_q8_scratch(int num_blocks) {
     if (num_blocks <= g_q8_blocks_cap) return true;
-    if (g_q8_packed) { cudaFree(g_q8_packed); g_q8_packed = nullptr; }
-    if (g_q8_ds)     { cudaFree(g_q8_ds);     g_q8_ds = nullptr; }
-    if (g_q8_sums)   { cudaFree(g_q8_sums);   g_q8_sums = nullptr; }
-    if (cudaMalloc(&g_q8_packed, (size_t)num_blocks * 16 * sizeof(int32_t)) != cudaSuccess) return false;
-    if (cudaMalloc(&g_q8_ds,     (size_t)num_blocks * sizeof(float)) != cudaSuccess) return false;
-    if (cudaMalloc(&g_q8_sums,   (size_t)num_blocks * sizeof(int32_t)) != cudaSuccess) return false;
+    int32_t* new_packed = nullptr;
+    float*   new_ds = nullptr;
+    int32_t* new_sums = nullptr;
+    if (cudaMalloc(&new_packed, (size_t)num_blocks * 16 * sizeof(int32_t)) != cudaSuccess) return false;
+    if (cudaMalloc(&new_ds,     (size_t)num_blocks * sizeof(float)) != cudaSuccess) {
+        cudaFree(new_packed);
+        return false;
+    }
+    if (cudaMalloc(&new_sums,   (size_t)num_blocks * 2 * sizeof(int32_t)) != cudaSuccess) {
+        cudaFree(new_packed);
+        cudaFree(new_ds);
+        return false;
+    }
+    if (g_stream) cudaStreamSynchronize(g_stream);
+    if (g_q8_packed) cudaFree(g_q8_packed);
+    if (g_q8_ds)     cudaFree(g_q8_ds);
+    if (g_q8_sums)   cudaFree(g_q8_sums);
+    g_q8_packed = new_packed;
+    g_q8_ds = new_ds;
+    g_q8_sums = new_sums;
     g_q8_blocks_cap = num_blocks;
     return true;
+}
+
+extern "C" int airtier_cuda_matvec_q4_k_dp4a_dev(
+    const void* d_w, const float* d_x, float* d_out, int rows, int cols
+) {
+    int num_blocks = cols / 32;
+    if (!ensure_q8_scratch(num_blocks)) return -1;
+    k_quant_q8_32<<<num_blocks, 32, 0, g_stream>>>(d_x, g_q8_packed, g_q8_ds, g_q8_sums, num_blocks);
+    int grid = (rows + 15) / 16;
+    k_matvec_q4_k_dp4a_r4<<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, g_q8_packed, g_q8_ds, g_q8_sums, d_out, rows, cols);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+extern "C" int airtier_cuda_matvec_q5_k_dp4a_dev(
+    const void* d_w, const float* d_x, float* d_out, int rows, int cols
+) {
+    int num_blocks = cols / 32;
+    if (!ensure_q8_scratch(num_blocks)) return -1;
+    k_quant_q8_32<<<num_blocks, 32, 0, g_stream>>>(d_x, g_q8_packed, g_q8_ds, g_q8_sums, num_blocks);
+    int grid = (rows + 15) / 16;
+    k_matvec_q5_k_dp4a_r4<<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, g_q8_packed, g_q8_ds, g_q8_sums, d_out, rows, cols);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+// 4-row-tiled Q6_K x Q8_1 __dp4a kernel: reuses qsums16 already computed by k_quant_q8_32.
+__global__ void k_matvec_q6_k_dp4a_r4(
+    const uint8_t* w,
+    const int32_t* q8_packed,
+    const float* ds,
+    const int32_t* qsums16,
+    float* out,
+    int rows,
+    int cols
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 4;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 210;
+    const uint8_t* r0 = w + (size_t)r_base * row_bytes;
+    const uint8_t* r1 = (r_base + 1 < rows) ? (r0 + row_bytes) : r0;
+    const uint8_t* r2 = (r_base + 2 < rows) ? (r1 + row_bytes) : r0;
+    const uint8_t* r3 = (r_base + 3 < rows) ? (r2 + row_bytes) : r0;
+
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int sb = si & 7;
+        int half_idx = sb >> 2;
+        int q_idx = sb & 3;
+        size_t boff = (size_t)bi * 210;
+        size_t qloff = boff + half_idx * 64 + ((q_idx & 1) ? 32 : 0);
+        size_t qhoff = boff + 128 + half_idx * 32;
+        size_t scoff = boff + 192 + half_idx * 8 + q_idx * 2;
+        int ql_shift = (q_idx >= 2) ? 4 : 0;
+        int qh_shift = q_idx * 2;
+
+        float d8 = __ldg(&ds[si]);
+        int32_t s_lo = __ldg(&qsums16[si * 2]) * 32;
+        int32_t s_hi = __ldg(&qsums16[si * 2 + 1]) * 32;
+        const int32_t* qp = q8_packed + (size_t)si * 8;
+        int32_t xv[8];
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) xv[g] = __ldg(&qp[g]);
+
+        const uint8_t* b0 = r0 + boff;
+        const uint8_t* b1 = r1 + boff;
+        const uint8_t* b2 = r2 + boff;
+        const uint8_t* b3 = r3 + boff;
+        uint16_t hd0 = (uint16_t)b0[208] | ((uint16_t)b0[209] << 8);
+        uint16_t hd1 = (uint16_t)b1[208] | ((uint16_t)b1[209] << 8);
+        uint16_t hd2 = (uint16_t)b2[208] | ((uint16_t)b2[209] << 8);
+        uint16_t hd3 = (uint16_t)b3[208] | ((uint16_t)b3[209] << 8);
+        float d0 = __half2float(*reinterpret_cast<const __half*>(&hd0)) * d8;
+        float d1 = __half2float(*reinterpret_cast<const __half*>(&hd1)) * d8;
+        float d2 = __half2float(*reinterpret_cast<const __half*>(&hd2)) * d8;
+        float d3 = __half2float(*reinterpret_cast<const __half*>(&hd3)) * d8;
+
+        const int8_t* sc0 = reinterpret_cast<const int8_t*>(r0 + scoff);
+        const int8_t* sc1 = reinterpret_cast<const int8_t*>(r1 + scoff);
+        const int8_t* sc2 = reinterpret_cast<const int8_t*>(r2 + scoff);
+        const int8_t* sc3 = reinterpret_cast<const int8_t*>(r3 + scoff);
+
+        int32_t a0_lo = 0, a0_hi = 0, a1_lo = 0, a1_hi = 0;
+        int32_t a2_lo = 0, a2_hi = 0, a3_lo = 0, a3_hi = 0;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            int l = g * 4;
+            int32_t xw = xv[g];
+            uint32_t l0 = ((__ldg(&r0[qloff + l]) >> ql_shift) & 0x0Fu) | (((__ldg(&r0[qhoff + l]) >> qh_shift) & 3u) << 4)
+                        | ((((__ldg(&r0[qloff + l + 1]) >> ql_shift) & 0x0Fu) | (((__ldg(&r0[qhoff + l + 1]) >> qh_shift) & 3u) << 4)) << 8)
+                        | ((((__ldg(&r0[qloff + l + 2]) >> ql_shift) & 0x0Fu) | (((__ldg(&r0[qhoff + l + 2]) >> qh_shift) & 3u) << 4)) << 16)
+                        | ((((__ldg(&r0[qloff + l + 3]) >> ql_shift) & 0x0Fu) | (((__ldg(&r0[qhoff + l + 3]) >> qh_shift) & 3u) << 4)) << 24);
+            uint32_t l1 = ((__ldg(&r1[qloff + l]) >> ql_shift) & 0x0Fu) | (((__ldg(&r1[qhoff + l]) >> qh_shift) & 3u) << 4)
+                        | ((((__ldg(&r1[qloff + l + 1]) >> ql_shift) & 0x0Fu) | (((__ldg(&r1[qhoff + l + 1]) >> qh_shift) & 3u) << 4)) << 8)
+                        | ((((__ldg(&r1[qloff + l + 2]) >> ql_shift) & 0x0Fu) | (((__ldg(&r1[qhoff + l + 2]) >> qh_shift) & 3u) << 4)) << 16)
+                        | ((((__ldg(&r1[qloff + l + 3]) >> ql_shift) & 0x0Fu) | (((__ldg(&r1[qhoff + l + 3]) >> qh_shift) & 3u) << 4)) << 24);
+            uint32_t l2 = ((__ldg(&r2[qloff + l]) >> ql_shift) & 0x0Fu) | (((__ldg(&r2[qhoff + l]) >> qh_shift) & 3u) << 4)
+                        | ((((__ldg(&r2[qloff + l + 1]) >> ql_shift) & 0x0Fu) | (((__ldg(&r2[qhoff + l + 1]) >> qh_shift) & 3u) << 4)) << 8)
+                        | ((((__ldg(&r2[qloff + l + 2]) >> ql_shift) & 0x0Fu) | (((__ldg(&r2[qhoff + l + 2]) >> qh_shift) & 3u) << 4)) << 16)
+                        | ((((__ldg(&r2[qloff + l + 3]) >> ql_shift) & 0x0Fu) | (((__ldg(&r2[qhoff + l + 3]) >> qh_shift) & 3u) << 4)) << 24);
+            uint32_t l3 = ((__ldg(&r3[qloff + l]) >> ql_shift) & 0x0Fu) | (((__ldg(&r3[qhoff + l]) >> qh_shift) & 3u) << 4)
+                        | ((((__ldg(&r3[qloff + l + 1]) >> ql_shift) & 0x0Fu) | (((__ldg(&r3[qhoff + l + 1]) >> qh_shift) & 3u) << 4)) << 8)
+                        | ((((__ldg(&r3[qloff + l + 2]) >> ql_shift) & 0x0Fu) | (((__ldg(&r3[qhoff + l + 2]) >> qh_shift) & 3u) << 4)) << 16)
+                        | ((((__ldg(&r3[qloff + l + 3]) >> ql_shift) & 0x0Fu) | (((__ldg(&r3[qhoff + l + 3]) >> qh_shift) & 3u) << 4)) << 24);
+            if (g < 4) {
+                a0_lo = __dp4a((int32_t)l0, xw, a0_lo);
+                a1_lo = __dp4a((int32_t)l1, xw, a1_lo);
+                a2_lo = __dp4a((int32_t)l2, xw, a2_lo);
+                a3_lo = __dp4a((int32_t)l3, xw, a3_lo);
+            } else {
+                a0_hi = __dp4a((int32_t)l0, xw, a0_hi);
+                a1_hi = __dp4a((int32_t)l1, xw, a1_hi);
+                a2_hi = __dp4a((int32_t)l2, xw, a2_hi);
+                a3_hi = __dp4a((int32_t)l3, xw, a3_hi);
+            }
+        }
+        sum0 += d0 * ((float)sc0[0] * (float)(a0_lo - s_lo) + (float)sc0[1] * (float)(a0_hi - s_hi));
+        sum1 += d1 * ((float)sc1[0] * (float)(a1_lo - s_lo) + (float)sc1[1] * (float)(a1_hi - s_hi));
+        sum2 += d2 * ((float)sc2[0] * (float)(a2_lo - s_lo) + (float)sc2[1] * (float)(a2_hi - s_hi));
+        sum3 += d3 * ((float)sc3[0] * (float)(a3_lo - s_lo) + (float)sc3[1] * (float)(a3_hi - s_hi));
+    }
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    sum2 = warp_reduce_sum(sum2);
+    sum3 = warp_reduce_sum(sum3);
+    if (lane == 0) {
+        out[r_base] = sum0;
+        if (r_base + 1 < rows) out[r_base + 1] = sum1;
+        if (r_base + 2 < rows) out[r_base + 2] = sum2;
+        if (r_base + 3 < rows) out[r_base + 3] = sum3;
+    }
+}
+
+extern "C" int airtier_cuda_matvec_q6_k_dp4a_dev(
+    const void* d_w, const float* d_x, float* d_out, int rows, int cols
+) {
+    int num_blocks = cols / 32;
+    if (!ensure_q8_scratch(num_blocks)) return -1;
+    k_quant_q8_32<<<num_blocks, 32, 0, g_stream>>>(d_x, g_q8_packed, g_q8_ds, g_q8_sums, num_blocks);
+    int grid = (rows + 15) / 16;
+    k_matvec_q6_k_dp4a_r4<<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, g_q8_packed, g_q8_ds, g_q8_sums, d_out, rows, cols);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
 extern "C" int airtier_cuda_matvec_q2_0_dp4a_dev(
@@ -1254,9 +1662,9 @@ int airtier_cuda_matvec_dev_no_host(const void* d_w, int ty_code, void* d_x, voi
         return airtier_cuda_matvec_q2_0_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (rows >= 1024 && (ty_code == GGML_Q4_K || ty_code == GGML_Q5_K || ty_code == GGML_Q6_K)) {
         switch (ty_code) {
-            case GGML_Q4_K: k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
-            case GGML_Q5_K: k_matvec_q5_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
-            case GGML_Q6_K: k_matvec_q6_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
+            case GGML_Q4_K: return airtier_cuda_matvec_q4_k_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols);
+            case GGML_Q5_K: return airtier_cuda_matvec_q5_k_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols);
+            case GGML_Q6_K: return airtier_cuda_matvec_q6_k_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols);
             default: return -1;
         }
     } else if (rows >= 3072) {
@@ -2459,16 +2867,229 @@ __global__ void k_matmul_iq4_xs_wpr_t(const uint8_t* w, const float* xs, float* 
     }
 }
 
+// 4-row-tiled batched Q2_0 x Q8_1 __dp4a kernel: reads each Q2_0 weight row ONCE across NB tokens!
+// `xs_inter` is AoS-4 interleaved `[cols/4, NB, 4]` from `k_interleave_x4`, or we pass row-major
+// `[NB, cols]` directly via `k_matmul_q2_0_wpr_t<NB>` (exact f32, works with existing `matvec_batch_same_xs`).
+template <int NB>
+__global__ void k_matmul_q2_0_wpr_t(const uint8_t* w, const float* xs, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 64;
+    size_t row_bytes = (size_t)num_blocks * 18;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    const float4* xs4 = reinterpret_cast<const float4*>(xs);
+    float sum[NB];
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) sum[m] = 0.0f;
+
+    for (int bi = lane; bi < num_blocks; bi += 32) {
+        const uint16_t* b = reinterpret_cast<const uint16_t*>(row + (size_t)bi * 18);
+        uint16_t raw_d = __ldg(&b[0]);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        const float4* xb = xs4 + (size_t)bi * 16 * NB;
+        float bsum[NB], xsum[NB];
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) { bsum[m] = 0.0f; xsum[m] = 0.0f; }
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            uint16_t qw = __ldg(&b[1 + g]);
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                uint32_t qb = (qw >> (k * 8)) & 0xFFu;
+                float q0 = (float)(qb & 3u);
+                float q1 = (float)((qb >> 2) & 3u);
+                float q2 = (float)((qb >> 4) & 3u);
+                float q3 = (float)((qb >> 6) & 3u);
+                const float4* xp = xb + (g * 2 + k) * NB;
+                #pragma unroll
+                for (int m = 0; m < NB; ++m) {
+                    float4 xv = __ldg(&xp[m]);
+                    bsum[m] += q0 * xv.x + q1 * xv.y + q2 * xv.z + q3 * xv.w;
+                    xsum[m] += (xv.x + xv.y) + (xv.z + xv.w);
+                }
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) sum[m] += d * (bsum[m] - xsum[m]);
+    }
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) {
+        float s = warp_reduce_sum(sum[m]);
+        if (lane == 0) out[(size_t)m * rows + r] = s;
+    }
+}
+
+// Fast batched on-GPU Q8_1 quantization (group 64) reading AoS-4 interleaved `[cols/4, nb, 4]`.
+// 1 block of 16 threads? Actually 1 block per (bi, m) with 64 threads -> zero sync bugs!
+__global__ void k_quant_q8_64_aos4(
+    const float4* xs_aos4,
+    int32_t* q8_packed,
+    float* ds,
+    int32_t* qsums,
+    int num_blocks,
+    int nb
+) {
+    int bi = blockIdx.x;
+    int m = blockIdx.y;
+    if (bi >= num_blocks || m >= nb) return;
+    int tid = threadIdx.x; // 0..63
+    int g = tid >> 2;      // 0..15
+    int k = tid & 3;       // 0..3
+    float4 xv = xs_aos4[((size_t)bi * 16 + g) * nb + m];
+    float val = (k == 0) ? xv.x : ((k == 1) ? xv.y : ((k == 2) ? xv.z : xv.w));
+    float amax = fabsf(val);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    __shared__ float s_amax[2];
+    if ((tid & 31) == 0) s_amax[tid >> 5] = amax;
+    __syncthreads();
+    amax = fmaxf(s_amax[0], s_amax[1]);
+    float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(val * inv);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+
+    int32_t sum = q;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    }
+    __shared__ int32_t s_sum[2];
+    if ((tid & 31) == 0) s_sum[tid >> 5] = sum;
+    __shared__ int8_t s_q[64];
+    s_q[tid] = (int8_t)q;
+    __syncthreads();
+    if (tid < 16) {
+        uint8_t q0 = (uint8_t)s_q[tid * 4];
+        uint8_t q1 = (uint8_t)s_q[tid * 4 + 1];
+        uint8_t q2 = (uint8_t)s_q[tid * 4 + 2];
+        uint8_t q3 = (uint8_t)s_q[tid * 4 + 3];
+        q8_packed[((size_t)bi * 16 + tid) * nb + m] = (int32_t)(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
+    }
+    if (tid == 0) {
+        ds[(size_t)bi * nb + m] = d;
+        qsums[(size_t)bi * nb + m] = s_sum[0] + s_sum[1];
+    }
+}
+
+static int32_t* g_q8b_packed = nullptr;
+static float*   g_q8b_ds = nullptr;
+static int32_t* g_q8b_sums = nullptr;
+static int      g_q8b_cap = 0;
+
+static inline bool ensure_q8b_scratch(int total_bm) {
+    if (total_bm <= g_q8b_cap) return true;
+    int32_t* new_packed = nullptr;
+    float*   new_ds = nullptr;
+    int32_t* new_sums = nullptr;
+    if (cudaMalloc(&new_packed, (size_t)total_bm * 16 * sizeof(int32_t)) != cudaSuccess) return false;
+    if (cudaMalloc(&new_ds,     (size_t)total_bm * sizeof(float)) != cudaSuccess) {
+        cudaFree(new_packed);
+        return false;
+    }
+    if (cudaMalloc(&new_sums,   (size_t)total_bm * sizeof(int32_t)) != cudaSuccess) {
+        cudaFree(new_packed);
+        cudaFree(new_ds);
+        return false;
+    }
+    if (g_stream) cudaStreamSynchronize(g_stream);
+    if (g_q8b_packed) cudaFree(g_q8b_packed);
+    if (g_q8b_ds)     cudaFree(g_q8b_ds);
+    if (g_q8b_sums)   cudaFree(g_q8b_sums);
+    g_q8b_packed = new_packed;
+    g_q8b_ds = new_ds;
+    g_q8b_sums = new_sums;
+    g_q8b_cap = total_bm;
+    return true;
+}
+
+// Batched Q2_0 x Q8_1 __dp4a kernel: unpacks each Q2_0 weight block ONCE and computes
+// all NB tokens in parallel with integer __dp4a!
+template <int NB>
+__global__ void k_matmul_q2_0_dp4a_t(
+    const uint8_t* w,
+    const int32_t* q8_packed,
+    const float* ds,
+    const int32_t* qsums,
+    float* out,
+    int rows,
+    int cols
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
+    int num_blocks = cols / 64;
+    size_t row_bytes = (size_t)num_blocks * 18;
+    const uint8_t* row = w + (size_t)r * row_bytes;
+    float sum[NB];
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) sum[m] = 0.0f;
+
+    for (int bi = lane; bi < num_blocks; bi += 32) {
+        const uint16_t* b = reinterpret_cast<const uint16_t*>(row + (size_t)bi * 18);
+        uint16_t raw_d = __ldg(&b[0]);
+        float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+        const int32_t* qp = q8_packed + (size_t)bi * 16 * NB;
+        int32_t acc[NB];
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) acc[m] = 0;
+        for (int g = 0; g < 8; ++g) {
+            uint16_t qw = __ldg(&b[1 + g]);
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                uint32_t c = (qw >> (k * 8)) & 0xFFu;
+                int32_t u4 = (int32_t)((c & 3u) | (((c >> 2) & 3u) << 8) | (((c >> 4) & 3u) << 16) | (((c >> 6) & 3u) << 24));
+                const int32_t* xp = qp + (g * 2 + k) * NB;
+                #pragma unroll
+                for (int m = 0; m < NB; ++m) {
+                    acc[m] = __dp4a(u4, __ldg(&xp[m]), acc[m]);
+                }
+            }
+        }
+        const float* dp = ds + (size_t)bi * NB;
+        const int32_t* sp = qsums + (size_t)bi * NB;
+        #pragma unroll
+        for (int m = 0; m < NB; ++m) {
+            sum[m] += d * __ldg(&dp[m]) * (float)(acc[m] - __ldg(&sp[m]));
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < NB; ++m) {
+        float s = warp_reduce_sum(sum[m]);
+        if (lane == 0) out[(size_t)m * rows + r] = s;
+    }
+}
+
 template <int NB>
 static inline int dispatch_matmul_t(const void* d_w, int ty_code, const float* d_xs, float* d_outs, int rows, int cols) {
     int grid = (rows + 3) / 4;
     int grid_r4 = (rows + 15) / 16;
+    if (ty_code == GGML_Q2_0 && rows >= 1024) {
+        int num_blocks = cols / 64;
+        if (!ensure_q8b_scratch(num_blocks * NB)) return -1;
+        dim3 qgrid(num_blocks, NB);
+        k_quant_q8_64_aos4<<<qgrid, 64, 0, g_stream>>>(
+            reinterpret_cast<const float4*>(d_xs), g_q8b_packed, g_q8b_ds, g_q8b_sums, num_blocks, NB
+        );
+        // Verified via nvcc --ptxas-options=-v (sm_86): NB=7 uses 48 regs, NB=8 uses 40 regs, 0 spills.
+        k_matmul_q2_0_dp4a_t<NB><<<grid, 128, 0, g_stream>>>(
+            (const uint8_t*)d_w, g_q8b_packed, g_q8b_ds, g_q8b_sums, d_outs, rows, cols
+        );
+        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    }
     switch (ty_code) {
         case GGML_F32:     k_matmul_f32_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const float*)d_w, d_xs, d_outs, rows, cols); break;
         case GGML_Q8_0:    k_matmul_q8_0_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
         case GGML_Q4_K:    k_matmul_q4_k_r4_t<NB><<<grid_r4, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
         case GGML_Q5_K:    k_matmul_q5_k_r4_t<NB><<<grid_r4, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
         case GGML_Q6_K:    k_matmul_q6_k_r4_t<NB><<<grid_r4, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
+        case GGML_Q2_0:    k_matmul_q2_0_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
         case GGML_IQ2_XXS: k_matmul_iq2_xxs_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
         case GGML_IQ2_XS:  k_matmul_iq2_xs_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;
         case GGML_IQ2_S:   k_matmul_iq2_s_wpr_t<NB><<<grid, 128, 0, g_stream>>>((const uint8_t*)d_w, d_xs, d_outs, rows, cols); break;

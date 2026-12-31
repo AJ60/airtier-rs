@@ -924,6 +924,9 @@ pub fn render_chat_prompt(
             prompt.push_str(&chat_format::render_chatml_prompt(messages));
             prompt
         }
+        chat_format::ChatFormat::MistralV15 => {
+            chat_format::render_mistral_v15_prompt(messages)
+        }
         chat_format::ChatFormat::Generic => {
             let mut prompt = String::new();
             if !tools.is_empty() {
@@ -996,13 +999,11 @@ pub fn generate_chat_qwen35(
         (0, 0)
     };
 
-    let mut logits = Vec::new();
-    for (i, &tok) in prompt_tokens[start_pos..].iter().enumerate() {
-        logits = state
-            .engine
-            .forward_token(&mut state.session_blocks, tok, start_pos + i)
-            .map_err(|e| GenError::Engine(e.to_string()))?;
-    }
+    let (prefill_logits, _) = state
+        .engine
+        .forward_tokens_batch(&mut state.session_blocks, &prompt_tokens[start_pos..], start_pos, false)
+        .map_err(|e| GenError::Engine(e.to_string()))?;
+    let mut logits = prefill_logits.into_iter().last().unwrap_or_default();
     state.session_tokens = prompt_tokens.clone();
 
     let sampling = SamplingParams {
@@ -1082,29 +1083,13 @@ pub fn generate_chat_qwen35(
             drafter.index(&history);
             let drafts = drafter.propose(&history);
             if !drafts.is_empty() {
-                let mut snaps = Vec::with_capacity(drafts.len() + 1);
-                let mut verify_logits = Vec::with_capacity(drafts.len() + 1);
                 let mut verify_toks = Vec::with_capacity(drafts.len() + 1);
                 verify_toks.push(cur_tok);
                 verify_toks.extend_from_slice(&drafts);
-                let mut err = None;
-                for (i, &t) in verify_toks.iter().enumerate() {
-                    match state.engine.forward_token(&mut state.session_blocks, t, pos + i) {
-                        Ok(lg) => {
-                            verify_logits.push(lg);
-                            if let Some(s) = state.engine.snapshot_state() {
-                                snaps.push(s);
-                            }
-                        }
-                        Err(e) => {
-                            err = Some(e);
-                            break;
-                        }
-                    }
-                }
-                if let Some(e) = err {
-                    return Err(GenError::Engine(e.to_string()));
-                }
+                let (verify_logits, snaps) = state
+                    .engine
+                    .forward_tokens_batch(&mut state.session_blocks, &verify_toks, pos, true)
+                    .map_err(|e| GenError::Engine(e.to_string()))?;
                 let target_preds: Vec<u32> = verify_logits
                     .iter()
                     .map(|lg| {

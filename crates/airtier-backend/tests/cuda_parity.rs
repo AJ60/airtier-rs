@@ -495,6 +495,7 @@ fn multi_x_batch_parity() {
         (GgmlType::IQ1S, 50usize, 128usize, 256usize, "IQ1_S"),
         (GgmlType::IQ4XS, 136usize, 128usize, 256usize, "IQ4_XS"),
         (GgmlType::MXFP4, 17usize, 128usize, 256usize, "MXFP4"),
+        (GgmlType::Q2_0, 18usize, 128usize, 256usize, "Q2_0"),
     ];
     let nb = 5usize;
     let mut rng = Rng(0xABCD_1234_5678_9EF0);
@@ -506,6 +507,8 @@ fn multi_x_batch_parity() {
             cols * 4
         } else if ty == GgmlType::Q8_0 || ty == GgmlType::MXFP4 {
             (cols / 32) * bb
+        } else if ty == GgmlType::Q2_0 {
+            (cols / 64) * bb
         } else {
             (cols / 256) * bb
         };

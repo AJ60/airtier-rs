@@ -27,6 +27,7 @@ pub enum ChatFormat {
     Generic,
     Atem,
     ChatMl,
+    MistralV15,
 }
 
 /// Decide which chat protocol a model speaks from its vocabulary's special tokens.
@@ -34,11 +35,54 @@ pub fn detect_chat_format(tokenizer: &GgufTokenizer) -> ChatFormat {
     let has = |s: &str| tokenizer.token_id(s).is_some();
     if has("<|start|>") && has("<|message|>") && has("<|eot|>") && has("<|eom|>") {
         ChatFormat::Atem
+    } else if has("[INST]") && has("[/INST]") && has("[MODEL_SETTINGS]") {
+        ChatFormat::MistralV15
     } else if has("<|im_start|>") && has("<|im_end|>") {
         ChatFormat::ChatMl
     } else {
         ChatFormat::Generic
     }
+}
+
+/// Render messages in Mistral InstructTokenizerV15 format (used by NemoChonk).
+/// Defaults `reasoning_effort` to `"low"` so short prompts answer directly without long think loops.
+pub fn render_mistral_v15_prompt(messages: &[ChatMessage]) -> String {
+    let mut out = String::new();
+    let mut emitted_settings = false;
+    for m in messages {
+        match m.role.as_str() {
+            "system" => {
+                out.push_str("[SYSTEM_PROMPT]");
+                if let Some(ref c) = m.content {
+                    out.push_str(c);
+                }
+                out.push_str("[/SYSTEM_PROMPT]");
+            }
+            "user" => {
+                if !emitted_settings {
+                    out.push_str("[MODEL_SETTINGS]{\"reasoning_effort\":\"low\"}[/MODEL_SETTINGS]");
+                    emitted_settings = true;
+                }
+                out.push_str("[INST]");
+                if let Some(ref c) = m.content {
+                    out.push_str(c);
+                }
+                out.push_str("[/INST]");
+            }
+            "assistant" => {
+                if let Some(ref c) = m.content {
+                    out.push_str(c);
+                }
+                out.push_str("</s>");
+            }
+            _ => {
+                if let Some(ref c) = m.content {
+                    out.push_str(c);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Render messages in ChatML format (`<|im_start|>role\ncontent<|im_end|>\n`).
@@ -833,5 +877,25 @@ mod tests {
         let calls = parse_atem_tool_calls(body, "tool", &tools);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.arguments, r#"{"city":"SF"}"#);
+    }
+
+    #[test]
+    fn mistral_v15_prompt_uses_low_reasoning_effort() {
+        let msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: Some("Be concise.".into()),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some("Hi".into()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            render_mistral_v15_prompt(&msgs),
+            "[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\":\"low\"}[/MODEL_SETTINGS][INST]Hi[/INST]"
+        );
     }
 }

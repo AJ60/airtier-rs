@@ -267,21 +267,42 @@ fn detect_nvcc_version() -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-/// Measure sequential host RAM read throughput using a single in-memory buffer.
+/// Measure sequential multi-threaded host RAM read throughput across all logical cores
+/// using contiguous 64-byte cache-line reads (reflects true dual-channel DDR4/DDR5 bandwidth).
 fn bench_ram_read_gbps(size_mib: usize) -> f64 {
-    let len = size_mib * 1024 * 1024;
-    let buf = vec![0x5Au8; len];
-    let passes = 4;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let len_u64 = (size_mib * 1024 * 1024) / 8;
+    let buf = vec![0x5A5A_5A5A_5A5A_5A5Au64; len_u64];
+    let passes = 4usize;
+    let chunk = (len_u64 + n_threads - 1) / n_threads;
+    let sink = AtomicU64::new(0);
     let start = Instant::now();
-    let mut acc: u64 = 0;
-    for _ in 0..passes {
-        for chunk in buf.chunks_exact(64) {
-            acc = acc.wrapping_add(chunk[0] as u64);
+    std::thread::scope(|s| {
+        for slice in buf.chunks(chunk) {
+            let sink_ref = &sink;
+            s.spawn(move || {
+                let mut a0 = 0u64;
+                let mut a1 = 0u64;
+                let mut a2 = 0u64;
+                let mut a3 = 0u64;
+                for _ in 0..passes {
+                    for c in slice.chunks_exact(4) {
+                        a0 = a0.wrapping_add(c[0]);
+                        a1 = a1.wrapping_add(c[1]);
+                        a2 = a2.wrapping_add(c[2]);
+                        a3 = a3.wrapping_add(c[3]);
+                    }
+                }
+                sink_ref.fetch_add(a0 ^ a1 ^ a2 ^ a3, Ordering::Relaxed);
+            });
         }
-    }
-    std::hint::black_box(acc);
+    });
+    std::hint::black_box(sink.load(Ordering::Relaxed));
     let elapsed = start.elapsed().as_secs_f64().max(1e-6);
-    ((len * passes) as f64 / 1e9) / elapsed
+    ((len_u64 * 8 * passes) as f64 / 1e9) / elapsed
 }
 
 /// Write and sequentially read back a temporary file to estimate disk throughput.

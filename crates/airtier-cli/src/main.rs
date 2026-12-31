@@ -79,6 +79,12 @@ enum Commands {
         /// Print raw JSON summary.
         #[arg(long)]
         json: bool,
+        /// Dump metadata key/value entries (large arrays truncated).
+        #[arg(long)]
+        dump_meta: bool,
+        /// Dump tensor names, dtypes, and shapes (optionally filtered by substring).
+        #[arg(long)]
+        dump_tensors: Option<String>,
     },
     /// Run a local GGUF model using the paged KV cache engine.
     Run {
@@ -99,14 +105,17 @@ enum Commands {
         /// Top-p nucleus sampling threshold.
         #[arg(long, default_value_t = 0.95)]
         top_p: f32,
+        /// Repetition penalty over last 256 tokens (1.0 = disabled; try 1.08 for greedy).
+        #[arg(long, default_value_t = 1.0)]
+        repeat_penalty: f32,
         /// Compute backend (auto, cpu, or cuda; cuda requires building with --features cuda).
         #[arg(long, default_value = "auto")]
         backend: String,
         /// VRAM budget in MiB for the CUDA weight cache (defaults to 3072, clamped to free VRAM).
         #[arg(long)]
         vram_mb: Option<usize>,
-        /// VRAM policy: `hybrid` (hot trunk + hot experts in VRAM, default) or `experts` (only hot MoE experts in VRAM; trunk and KV stay in RAM/SSD).
-        #[arg(long, default_value = "hybrid")]
+        /// VRAM policy: `auto` (hybrid when trunk fits in VRAM, experts-only otherwise; default), `hybrid`, or `experts`.
+        #[arg(long, default_value = "auto")]
         vram_policy: String,
         /// Optional speculative decoding mode (none, ngram, mtp, or auto).
         #[arg(long, default_value = "none")]
@@ -146,8 +155,8 @@ enum Commands {
         /// VRAM budget in MiB for the CUDA weight cache (defaults to 3072, clamped to free VRAM).
         #[arg(long)]
         vram_mb: Option<usize>,
-        /// VRAM policy: `hybrid` (hot trunk + hot experts in VRAM, default) or `experts` (only hot MoE experts in VRAM; trunk and KV stay in RAM/SSD).
-        #[arg(long, default_value = "hybrid")]
+        /// VRAM policy: `auto` (hybrid when trunk fits in VRAM, experts-only otherwise; default), `hybrid`, or `experts`.
+        #[arg(long, default_value = "auto")]
         vram_policy: String,
         /// Optional speculative decoding mode (none, ngram, mtp, or auto).
         #[arg(long, default_value = "none")]
@@ -334,7 +343,12 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Inspect { path, json } => {
+        Commands::Inspect {
+            path,
+            json,
+            dump_meta,
+            dump_tensors,
+        } => {
             let mp = MultipartGguf::open_auto_split(&path)
                 .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
             let summary = mp.primary().summary();
@@ -374,6 +388,38 @@ fn main() -> Result<()> {
                     mp.total_tensor_bytes() as f64 / (1024.0_f64.powi(3))
                 );
                 println!("DTypes:          {:?}", summary.dtypes);
+                if dump_meta {
+                    let mut keys: Vec<&String> = mp.primary().metadata.keys().collect();
+                    keys.sort();
+                    println!("\n=== Metadata ({}) ===", keys.len());
+                    for k in keys {
+                        let v = &mp.primary().metadata[k];
+                        let s = match v {
+                            airtier_format::MetadataValue::Array(arr) => {
+                                if arr.len() <= 16 {
+                                    format!("{arr:?}")
+                                } else {
+                                    format!("<array len={}>", arr.len())
+                                }
+                            }
+                            other => format!("{other:?}"),
+                        };
+                        println!("  {k} = {s}");
+                    }
+                }
+                if let Some(filter) = dump_tensors {
+                    let mut names: Vec<(&String, &airtier_format::TensorInfo)> = mp
+                        .shards
+                        .iter()
+                        .flat_map(|s| s.tensors.iter())
+                        .filter(|(n, _)| filter.is_empty() || n.contains(&filter))
+                        .collect();
+                    names.sort_by_key(|(n, _)| *n);
+                    println!("\n=== Tensors matching {:?} ({}) ===", filter, names.len());
+                    for (n, info) in names {
+                        println!("  {n:48} {:8?} {:?}", info.ggml_type, info.dims);
+                    }
+                }
             }
         }
         Commands::Run {
@@ -383,6 +429,7 @@ fn main() -> Result<()> {
             kv_dtype,
             temp,
             top_p,
+            repeat_penalty,
             backend,
             speculative,
             draft_k,
@@ -394,6 +441,21 @@ fn main() -> Result<()> {
         } => {
             let gguf = GgufFile::open_auto_split(&path)
                 .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
+            if let Some(q4) = airtier_engine::Qwen4ExpConfig::from_gguf(&gguf) {
+                anyhow::bail!(
+                    "qwen4exp ({} main layers: {} GDN + {} full-attn, {} NextN, HC={}x{}, MoE {}x{}, PLE layers={:?}) metadata parsed OK, \
+                     but the qwen4exp forward pass (Hyper-Connections GatedResidual, fused GDN, QSA indexer, PLE IQ4_NL table) is not yet implemented.",
+                    q4.n_layers,
+                    q4.n_recurrent(),
+                    q4.n_full_attn(),
+                    q4.nextn_predict_layers,
+                    q4.n_hc,
+                    q4.hc_low_rank,
+                    q4.expert_count,
+                    q4.expert_used_count,
+                    q4.ple_layers
+                );
+            }
             if gguf.shard_count() > 1 {
                 eprintln!("[airtier] opened {} split GGUF shards", gguf.shard_count());
             }
@@ -416,7 +478,7 @@ fn main() -> Result<()> {
             let _ = vram_mb;
             let backend = parse_backend(&backend)?;
             #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
-            let experts_only = vram_policy_experts_only(&vram_policy)?;
+            let experts_only = vram_policy_experts_only(&vram_policy, &gguf, vram_mb)?;
             let spec_mode = parse_spec_mode(&speculative, draft_k)?;
             if system.is_some() && !chat {
                 anyhow::bail!("--system requires --chat");
@@ -483,6 +545,7 @@ fn main() -> Result<()> {
                                 "CUDA",
                                 spec_mode,
                                 draft_k,
+                                repeat_penalty,
                             )?;
                             if let Err(e) = engine.save_expert_heat_cache(&cache_path) {
                                 eprintln!("[airtier] warning: failed to save expert-heat cache: {e}");
@@ -518,6 +581,7 @@ fn main() -> Result<()> {
                                 "CUDA",
                                 spec_mode,
                                 draft_k,
+                                repeat_penalty,
                             )?;
                             return Ok(());
                         } else {
@@ -545,6 +609,7 @@ fn main() -> Result<()> {
                                 "CUDA",
                                 spec_mode,
                                 draft_k,
+                                repeat_penalty,
                             )?;
                             return Ok(());
                         }
@@ -596,6 +661,7 @@ fn main() -> Result<()> {
                     "CPU",
                     spec_mode,
                     draft_k,
+                    repeat_penalty,
                 )?;
             } else if gguf
                 .metadata
@@ -625,6 +691,7 @@ fn main() -> Result<()> {
                     "CPU",
                     spec_mode,
                     draft_k,
+                    repeat_penalty,
                 )?;
             } else {
                 let mut engine = TransformerEngine::new(
@@ -649,6 +716,7 @@ fn main() -> Result<()> {
                     "CPU",
                     spec_mode,
                     draft_k,
+                    repeat_penalty,
                 )?;
             }
         }
@@ -1277,7 +1345,7 @@ fn main() -> Result<()> {
             let _ = vram_mb;
             let backend = parse_backend(&backend)?;
             #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
-            let experts_only = vram_policy_experts_only(&vram_policy)?;
+            let experts_only = vram_policy_experts_only(&vram_policy, &gguf, vram_mb)?;
             #[cfg(feature = "cuda")]
             let mut cuda_opt: Option<airtier_backend::cuda::CudaBackend> = None;
             #[cfg(not(feature = "cuda"))]
@@ -1503,6 +1571,7 @@ fn run_generation(
     backend_label: &str,
     spec_mode: SpecMode,
     draft_k: usize,
+    repeat_penalty: f32,
 ) -> Result<()> {
     let prompt_tokens = tokenizer.encode(prompt, true);
     if prompt_tokens.is_empty() {
@@ -1541,6 +1610,7 @@ fn run_generation(
     std::io::stdout().flush()?;
 
     // Pending verified target token ready to emit (and feed at `pos`).
+    airtier_engine::apply_repeat_penalty(&mut logits, &history, repeat_penalty);
     let mut cur_tok = sample_token(&logits, params, &mut rng);
     while generated < max_tokens {
         if cur_tok == tokenizer.eos_token_id {
@@ -1631,6 +1701,7 @@ fn run_generation(
 
         logits = engine.forward_token(&mut block_table, cur_tok, pos)?;
         pos += 1;
+        airtier_engine::apply_repeat_penalty(&mut logits, &history, repeat_penalty);
         cur_tok = sample_token(&logits, params, &mut rng);
     }
     let decode_s = decode_start.elapsed().as_secs_f64().max(1e-6);
@@ -1716,13 +1787,52 @@ fn parse_backend(value: &str) -> Result<&'static str> {
     }
 }
 
-/// Map `--vram-policy` to `trunk_cpu`: `experts` keeps only hot MoE experts in VRAM, `hybrid`
-/// (default) also keeps the per-token trunk in VRAM for speed.
-fn vram_policy_experts_only(raw: &str) -> Result<bool> {
+/// Map `--vram-policy` to `trunk_cpu`:
+/// - `hybrid`  => keep trunk + hot experts in VRAM (`false`)
+/// - `experts` => keep only hot MoE experts in VRAM (`true`)
+/// - `auto`    => `hybrid` when the non-expert dense trunk fits in the VRAM budget,
+///                automatically switching to `experts` for giant models whose trunk exceeds VRAM.
+fn vram_policy_experts_only(raw: &str, gguf: &GgufFile, cli_vram_mb: Option<usize>) -> Result<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "hybrid" => Ok(false),
         "experts" => Ok(true),
-        other => anyhow::bail!("unknown --vram-policy '{other}' (expected hybrid or experts)"),
+        "auto" => {
+            let trunk_bytes: u64 = gguf
+                .tensors
+                .iter()
+                .filter(|(n, _)| !n.contains("_exps."))
+                .map(|(_, info)| {
+                    info.ggml_type
+                        .byte_size(info.dims.iter().product())
+                        .unwrap_or(0)
+                })
+                .sum();
+            let budget_bytes: u64 = if let Some(mb) = cli_vram_mb {
+                (mb as u64) * 1024 * 1024
+            } else {
+                #[cfg(feature = "cuda")]
+                {
+                    (airtier_backend::cuda::CudaBackend::free_vram_bytes() as u64)
+                        .saturating_sub(350 * 1024 * 1024)
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    0
+                }
+            };
+            // Only switch to experts-only when the dense trunk is much larger than VRAM (> 2x budget);
+            // otherwise hybrid pins the hot trunk + remaining budget of hot experts (3.8x faster on 95B).
+            let experts_only = budget_bytes > 0 && trunk_bytes > budget_bytes.saturating_mul(2);
+            if experts_only {
+                eprintln!(
+                    "[airtier] vram-policy auto: trunk {:.2} GiB > budget {:.2} GiB => experts-only",
+                    trunk_bytes as f64 / (1024.0_f64.powi(3)),
+                    budget_bytes as f64 / (1024.0_f64.powi(3)),
+                );
+            }
+            Ok(experts_only)
+        }
+        other => anyhow::bail!("unknown --vram-policy '{other}' (expected auto, hybrid, or experts)"),
     }
 }
 

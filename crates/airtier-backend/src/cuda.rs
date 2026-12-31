@@ -326,12 +326,10 @@ impl CudaBackend {
         let backend = Self::new(usize::MAX)?;
         let free = Self::free_vram_bytes();
         let total = Self::total_vram_bytes();
-        // On Windows/WDDM, cudaMemGetInfo counts ~0.5-0.8 GiB of context/DWM memory as "used"
-        // even though it can be reclaimed for weight allocations. Size from *total* VRAM
-        // minus a fixed reserve, but never exceed reported free plus a 500 MiB slack.
-        let reserve = headroom_bytes.max(550 * 1024 * 1024);
-        let from_total = total.saturating_sub(reserve);
-        let from_free = free.saturating_add(500 * 1024 * 1024);
+        // Size from reported free VRAM minus a safety reserve so WDDM/DWM never pages VRAM over PCIe.
+        let reserve = headroom_bytes.max(256 * 1024 * 1024);
+        let from_total = total.saturating_sub(reserve.max(550 * 1024 * 1024));
+        let from_free = free.saturating_sub(256 * 1024 * 1024);
         let min_budget = 64 * 1024 * 1024;
         let budget = from_total.min(from_free).max(min_budget);
         backend.set_budget_bytes(budget);
@@ -1172,6 +1170,7 @@ impl CudaBackend {
             let _ = crate::validated_row_bytes(*ty, *rows, cols, weight, xs[0], &out[..*rows])?;
             let ok = ggml_to_cuda_ty(*ty).is_some()
                 && (!matches!(*ty, GgmlType::Q8_0 | GgmlType::MXFP4) || cols % 32 == 0)
+                && (*ty != GgmlType::Q2_0 || cols % 64 == 0)
                 && (!matches!(
                     *ty,
                     GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S | GgmlType::IQ4XS

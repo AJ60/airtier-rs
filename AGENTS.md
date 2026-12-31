@@ -14,9 +14,9 @@ cargo build --release -p airtier-cli --features cuda
 ```
 - Subcommands: `probe`, `plan`, `inspect`, `run`, `serve`, `connect`, `split`, `bench-moe`, `plan-gguf`, `bench-ctx`.
 - `cuda` is an **opt-in Cargo feature** (`airtier-cli/cuda` -> `airtier-backend/cuda`). Runtime `--backend cuda` bails unless built with `--features cuda`.
-- CUDA build uses `crates/airtier-backend/build.rs`, which invokes `nvcc` + `cudart` directly (not cudarc). Default arch is `sm_86`; override with `AIRTIER_CUDA_ARCH`. On Windows it hardcodes VS 2022 `vcvars64.bat` locations, so MSVC 2022 (Community/Professional/Enterprise/BuildTools) must be installed. Kernel edits in `cuda/kernels.cu` require matching `extern "C"` declarations in `src/cuda.rs`; `build.rs` only tracks `kernels.cu`.
+- CUDA build uses `crates/airtier-backend/build.rs`, which invokes `nvcc` + `cudart` directly (not cudarc). Default arch is `sm_86`; override with `AIRTIER_CUDA_ARCH`. On Windows it locates `vcvars64.bat` via `AIRTIER_VCVARS64`, `vswhere`, or common Visual Studio install paths; `build.rs` tracks `cuda/kernels.cu`, `cuda/iq_tables.cuh`, `build.rs`, and the build env vars. Kernel edits in `cuda/kernels.cu` require matching `extern "C"` declarations in `src/cuda.rs`.
 - `CudaBackend` uploads weights to persistent VRAM once (keyed by host slice pointer) up to a fixed budget and silently falls back to CPU when over budget, unsupported, or unavailable. CLI `run`/`serve` hardcode a 3 GiB CUDA budget.
-- Crate roles: `core` (types/planner), `format` (mmap GGUF/multipart + safetensors), `profile` (hardware probe/placement), `tier` (SLRU expert cache, double-buffer placement), `kv` (paged prefix KV cache), `backend` (quant kernels CPU AVX2/FMA + CUDA), `engine` (forward pass, tokenizer, speculative, NemoChonk config), `server` (axum OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`), `cli`.
+- Crate roles: `core` (types/planner), `format` (mmap GGUF/multipart + safetensors), `profile` (hardware probe/placement), `tier` (SLRU expert cache, double-buffer placement), `kv` (paged contiguous-slab prefix KV cache), `backend` (quant kernels CPU AVX2/FMA + CUDA), `engine` (forward pass, tokenizer, speculative, NemoChonk/Qwen35 engines, Qwen4Exp config), `server` (axum OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`, ATEM/ChatML/MistralV15 chat formats), `cli`.
 - `GgmlType` in `airtier-format` recognizes more layouts than `ComputeBackend::matvec` computes. Adding a quantization type requires at least format layout + CPU dispatch/tests; CUDA needs a kernel + FFI wiring. Embedding/norm loading supports an even smaller subset (F32/F16/Q8_0/Q4K/Q6K).
 - `airtier probe` writes `%USERPROFILE%\.airtier\profile.json` (or `$HOME/.airtier/profile.json`); `plan` loads it if present, otherwise probes live.
 - `bench-moe` and `bench-ctx` are model-specific benchmark harnesses (NemoChonk-95B-A7B) with hardcoded tensor/routing assumptions; no GGUF fixtures are included.
@@ -35,5 +35,5 @@ cargo build --release -p airtier-cli --features cuda
 
 ## Release
 
-- Only CI is `.github/workflows/release.yml` (PyPI). A GitHub Release tag must equal `version=` in `air_llm/setup.py` (leading `v` stripped) or the build fails.
+- `.github/workflows/ci.yml` runs CPU-only CI for both Rust (`cargo test --workspace --locked`, with advisory `fmt`/`clippy`) and Python (unit test subset). `.github/workflows/release.yml` handles PyPI publishing: a GitHub Release tag must equal `version=` in `air_llm/setup.py` (leading `v` stripped) or the build fails.
 - The workflow copies root `README.md` to `air_llm/README.md` at build time; that file is gitignored/generated, so edit the root README instead.

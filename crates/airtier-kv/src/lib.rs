@@ -44,42 +44,63 @@ impl KvPrecision {
 }
 
 #[derive(Debug, Clone)]
-enum StoredVector {
+enum KvSlab {
     F16(Vec<f16>),
     Q8_0 { scales: Vec<f16>, quants: Vec<i8> },
     Q4_0 { scales: Vec<f16>, packed: Vec<u8> },
 }
 
-impl StoredVector {
-    fn encode(src: &[f32], precision: KvPrecision) -> Self {
+impl KvSlab {
+    fn new(n_layers: usize, block_size: usize, kv_dim: usize, precision: KvPrecision) -> Self {
+        let slots = n_layers * block_size;
+        let num_blocks = (kv_dim + 31) / 32;
         match precision {
-            KvPrecision::F16 => Self::F16(src.iter().copied().map(f16::from_f32).collect()),
-            KvPrecision::Q8_0 => {
-                let num_blocks = (src.len() + 31) / 32;
-                let mut scales = Vec::with_capacity(num_blocks);
-                let mut quants = Vec::with_capacity(src.len());
-                for chunk in src.chunks(32) {
+            KvPrecision::F16 => Self::F16(vec![f16::ZERO; slots * kv_dim]),
+            KvPrecision::Q8_0 => Self::Q8_0 {
+                scales: vec![f16::ZERO; slots * num_blocks],
+                quants: vec![0i8; slots * kv_dim],
+            },
+            KvPrecision::Q4_0 => Self::Q4_0 {
+                scales: vec![f16::ZERO; slots * num_blocks],
+                packed: vec![0u8; slots * num_blocks * 16],
+            },
+        }
+    }
+
+    #[inline]
+    fn write_slot(&mut self, slot_idx: usize, kv_dim: usize, src: &[f32]) {
+        let num_blocks = (kv_dim + 31) / 32;
+        match self {
+            Self::F16(vals) => {
+                let base = slot_idx * kv_dim;
+                for (o, &v) in vals[base..base + kv_dim].iter_mut().zip(src.iter()) {
+                    *o = f16::from_f32(v);
+                }
+            }
+            Self::Q8_0 { scales, quants } => {
+                let s_base = slot_idx * num_blocks;
+                let q_base = slot_idx * kv_dim;
+                for (b, chunk) in src.chunks(32).enumerate() {
                     let amax = chunk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
                     let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
                     let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
-                    scales.push(f16::from_f32(d));
-                    for &v in chunk {
-                        let q = (v * inv_d).round().clamp(-127.0, 127.0) as i8;
-                        quants.push(q);
+                    scales[s_base + b] = f16::from_f32(d);
+                    let dst = &mut quants[q_base + b * 32..q_base + b * 32 + chunk.len()];
+                    for (o, &v) in dst.iter_mut().zip(chunk.iter()) {
+                        *o = (v * inv_d).round().clamp(-127.0, 127.0) as i8;
                     }
                 }
-                Self::Q8_0 { scales, quants }
             }
-            KvPrecision::Q4_0 => {
-                let num_blocks = (src.len() + 31) / 32;
-                let mut scales = Vec::with_capacity(num_blocks);
-                let mut packed = Vec::with_capacity(num_blocks * 16);
-                for chunk in src.chunks(32) {
+            Self::Q4_0 { scales, packed } => {
+                let s_base = slot_idx * num_blocks;
+                let p_base = slot_idx * num_blocks * 16;
+                for (b, chunk) in src.chunks(32).enumerate() {
                     let amax = chunk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
                     let d = if amax > 0.0 { amax / 7.0 } else { 0.0 };
                     let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
-                    scales.push(f16::from_f32(d));
-                    for i in 0..16 {
+                    scales[s_base + b] = f16::from_f32(d);
+                    let dst = &mut packed[p_base + b * 16..p_base + (b + 1) * 16];
+                    for (i, o) in dst.iter_mut().enumerate() {
                         let q0 = chunk
                             .get(i)
                             .map(|&v| ((v * inv_d).round().clamp(-8.0, 7.0) as i8 + 8) as u8)
@@ -88,36 +109,46 @@ impl StoredVector {
                             .get(i + 16)
                             .map(|&v| ((v * inv_d).round().clamp(-8.0, 7.0) as i8 + 8) as u8)
                             .unwrap_or(8);
-                        packed.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                        *o = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
                     }
                 }
-                Self::Q4_0 { scales, packed }
             }
         }
     }
 
-    fn decode_into(&self, dst: &mut [f32]) {
+    #[inline]
+    fn read_slot(&self, slot_idx: usize, kv_dim: usize, dst: &mut [f32]) {
+        let num_blocks = (kv_dim + 31) / 32;
         match self {
             Self::F16(vals) => {
-                for (o, &v) in dst.iter_mut().zip(vals.iter()) {
+                let base = slot_idx * kv_dim;
+                for (o, &v) in dst.iter_mut().zip(vals[base..base + kv_dim].iter()) {
                     *o = v.to_f32();
                 }
             }
             Self::Q8_0 { scales, quants } => {
-                for (b, (q_chunk, dst_chunk)) in
-                    quants.chunks(32).zip(dst.chunks_mut(32)).enumerate()
+                let s_base = slot_idx * num_blocks;
+                let q_base = slot_idx * kv_dim;
+                for (b, (q_chunk, dst_chunk)) in quants[q_base..q_base + kv_dim]
+                    .chunks(32)
+                    .zip(dst.chunks_mut(32))
+                    .enumerate()
                 {
-                    let d = scales[b].to_f32();
+                    let d = scales[s_base + b].to_f32();
                     for (o, &q) in dst_chunk.iter_mut().zip(q_chunk.iter()) {
                         *o = (q as f32) * d;
                     }
                 }
             }
             Self::Q4_0 { scales, packed } => {
-                for (b, (p_chunk, dst_chunk)) in
-                    packed.chunks(16).zip(dst.chunks_mut(32)).enumerate()
+                let s_base = slot_idx * num_blocks;
+                let p_base = slot_idx * num_blocks * 16;
+                for (b, (p_chunk, dst_chunk)) in packed[p_base..p_base + num_blocks * 16]
+                    .chunks(16)
+                    .zip(dst.chunks_mut(32))
+                    .enumerate()
                 {
-                    let d = scales[b].to_f32();
+                    let d = scales[s_base + b].to_f32();
                     for (i, &byte) in p_chunk.iter().enumerate() {
                         if let Some(o) = dst_chunk.get_mut(i) {
                             *o = ((byte & 0x0F) as i32 - 8) as f32 * d;
@@ -147,9 +178,10 @@ impl StoredVector {
 ///   the pool is full and a new block is needed. Only blocks with `cached && lease_count == 0`
 ///   are eligible for eviction, so an in-use or freshly matched block is never recycled.
 struct KvBlock {
-    /// Indexed by `[layer][slot]`
-    keys: Vec<Vec<Option<StoredVector>>>,
-    values: Vec<Vec<Option<StoredVector>>>,
+    /// Flat slab storage indexed by `layer * block_size + slot` (zero per-token heap allocs).
+    keys: KvSlab,
+    values: KvSlab,
+    present: Vec<bool>,
     prefix_hash: Option<u64>,
     lease_count: usize,
     cached: bool,
@@ -157,10 +189,11 @@ struct KvBlock {
 }
 
 impl KvBlock {
-    fn new(n_layers: usize, block_size: usize) -> Self {
+    fn new(n_layers: usize, block_size: usize, kv_dim: usize, precision: KvPrecision) -> Self {
         Self {
-            keys: (0..n_layers).map(|_| vec![None; block_size]).collect(),
-            values: (0..n_layers).map(|_| vec![None; block_size]).collect(),
+            keys: KvSlab::new(n_layers, block_size, kv_dim, precision),
+            values: KvSlab::new(n_layers, block_size, kv_dim, precision),
+            present: vec![false; n_layers * block_size],
             prefix_hash: None,
             lease_count: 1,
             cached: false,
@@ -169,12 +202,7 @@ impl KvBlock {
     }
 
     fn reset(&mut self) {
-        for layer in &mut self.keys {
-            layer.fill(None);
-        }
-        for layer in &mut self.values {
-            layer.fill(None);
-        }
+        self.present.fill(false);
         self.prefix_hash = None;
         self.lease_count = 1;
         self.cached = false;
@@ -345,7 +373,12 @@ impl PagedKvCache {
         }
         if self.pool.len() < self.max_blocks {
             let id = self.pool.len();
-            self.pool.push(KvBlock::new(self.n_layers, self.block_size));
+            self.pool.push(KvBlock::new(
+                self.n_layers,
+                self.block_size,
+                self.kv_dim,
+                self.precision,
+            ));
             return Ok(id);
         }
         // Pool is full: recycle the least-recently-used cache-pinned block that no sequence holds.
@@ -463,14 +496,15 @@ impl PagedKvCache {
         let phys = block_table[block_idx];
         if self.pool[phys].cached || self.pool[phys].lease_count > 1 {
             let new_id = self.allocate_block()?;
-            let (keys, values) = {
+            let (keys, values, present) = {
                 let src = &self.pool[phys];
-                (src.keys.clone(), src.values.clone())
+                (src.keys.clone(), src.values.clone(), src.present.clone())
             };
             {
                 let dst = &mut self.pool[new_id];
                 dst.keys = keys;
                 dst.values = values;
+                dst.present = present;
                 dst.prefix_hash = None;
                 dst.cached = false;
                 dst.lease_count = 1;
@@ -482,8 +516,11 @@ impl PagedKvCache {
         }
 
         let phys = block_table[block_idx];
-        self.pool[phys].keys[layer][slot] = Some(StoredVector::encode(k, self.precision));
-        self.pool[phys].values[layer][slot] = Some(StoredVector::encode(v, self.precision));
+        let slot_idx = layer * self.block_size + slot;
+        let block = &mut self.pool[phys];
+        block.keys.write_slot(slot_idx, self.kv_dim, k);
+        block.values.write_slot(slot_idx, self.kv_dim, v);
+        block.present[slot_idx] = true;
         Ok(())
     }
 
@@ -509,14 +546,15 @@ impl PagedKvCache {
                 pos,
                 len: block_table.len() * self.block_size,
             })?;
-        let vec =
-            self.pool[phys].keys[layer][slot]
-                .as_ref()
-                .ok_or(KvError::PositionOutOfRange {
-                    pos,
-                    len: block_table.len() * self.block_size,
-                })?;
-        vec.decode_into(dst);
+        let slot_idx = layer * self.block_size + slot;
+        let block = &self.pool[phys];
+        if !block.present[slot_idx] {
+            return Err(KvError::PositionOutOfRange {
+                pos,
+                len: block_table.len() * self.block_size,
+            });
+        }
+        block.keys.read_slot(slot_idx, self.kv_dim, dst);
         Ok(())
     }
 
@@ -542,14 +580,15 @@ impl PagedKvCache {
                 pos,
                 len: block_table.len() * self.block_size,
             })?;
-        let vec =
-            self.pool[phys].values[layer][slot]
-                .as_ref()
-                .ok_or(KvError::PositionOutOfRange {
-                    pos,
-                    len: block_table.len() * self.block_size,
-                })?;
-        vec.decode_into(dst);
+        let slot_idx = layer * self.block_size + slot;
+        let block = &self.pool[phys];
+        if !block.present[slot_idx] {
+            return Err(KvError::PositionOutOfRange {
+                pos,
+                len: block_table.len() * self.block_size,
+            });
+        }
+        block.values.read_slot(slot_idx, self.kv_dim, dst);
         Ok(())
     }
 }
@@ -924,5 +963,42 @@ mod tests {
             vec![a],
             "the first committer must keep ownership of the hash"
         );
+    }
+
+    #[test]
+    fn slab_roundtrip_all_precisions_and_layers() {
+        for (prec, tol) in [
+            (KvPrecision::F16, 1e-2f32),
+            (KvPrecision::Q8_0, 0.05f32),
+            (KvPrecision::Q4_0, 0.30f32),
+        ] {
+            let mut cache = PagedKvCache::new(3, 64, 64, 16, prec);
+            let mut bt = vec![cache.allocate_block().unwrap()];
+            for layer in 0..3 {
+                for pos in 0..16 {
+                    let k: Vec<f32> = (0..64)
+                        .map(|i| (((i + pos * 7 + layer * 13) as f32) * 0.13).sin() * 2.0)
+                        .collect();
+                    let v: Vec<f32> = (0..64)
+                        .map(|i| (((i + pos * 5 + layer * 11) as f32) * 0.17).cos() * 2.0)
+                        .collect();
+                    cache.write_kv(&mut bt, layer, pos, &k, &v).unwrap();
+                }
+            }
+            let mut k_out = vec![0.0f32; 64];
+            let mut v_out = vec![0.0f32; 64];
+            for layer in 0..3 {
+                for pos in 0..16 {
+                    cache.read_k(&bt, layer, pos, &mut k_out).unwrap();
+                    cache.read_v(&bt, layer, pos, &mut v_out).unwrap();
+                    for i in 0..64 {
+                        let rk = (((i + pos * 7 + layer * 13) as f32) * 0.13).sin() * 2.0;
+                        let rv = (((i + pos * 5 + layer * 11) as f32) * 0.17).cos() * 2.0;
+                        assert!((k_out[i] - rk).abs() <= tol, "{prec:?} l={layer} p={pos} k[{i}]");
+                        assert!((v_out[i] - rv).abs() <= tol, "{prec:?} l={layer} p={pos} v[{i}]");
+                    }
+                }
+            }
+        }
     }
 }
