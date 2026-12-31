@@ -327,6 +327,170 @@ pub(crate) unsafe fn dot_iq2_xxs_q8_k_avx2(row_bytes: &[u8], y: &Q8KRow) -> f32 
     }
 }
 
+/// 2-row ILP integer AVX2 `IQ2_XXS x Q8_K` dot product: loads `y` once across two rows
+/// and prefetches the next block (covers the largest expert group in `NemoChonk-UD-IQ2_XXS`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn dot_iq2_xxs_q8_k_2row_avx2(
+    r0: &[u8],
+    r1: &[u8],
+    y: &Q8KRow,
+) -> (f32, f32) {
+    unsafe {
+        let nb = y.d.len();
+        let mut tot0 = 0.0f32;
+        let mut tot1 = 0.0f32;
+        let p0_base = r0.as_ptr();
+        let p1_base = r1.as_ptr();
+        for bi in 0..nb {
+            if bi + 1 < nb {
+                _mm_prefetch(p0_base.add((bi + 1) * 66) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(p1_base.add((bi + 1) * 66) as *const i8, _MM_HINT_T0);
+            }
+            let b0 = p0_base.add(bi * 66);
+            let b1 = p1_base.add(bi * 66);
+            let d0 = f16::from_le_bytes([*b0, *b0.add(1)]).to_f32();
+            let d1 = f16::from_le_bytes([*b1, *b1.add(1)]).to_f32();
+            let qs0 = b0.add(2);
+            let qs1 = b1.add(2);
+            let yp = y.qs.as_ptr().add(bi * 256);
+            let mut acc0 = _mm256_setzero_si256();
+            let mut acc1 = _mm256_setzero_si256();
+            for ib in 0..8 {
+                let y_i8 = _mm256_loadu_si256(yp.add(ib * 32) as *const __m256i);
+
+                let q0 = qs0.add(ib * 8);
+                let aux0 = u32::from_le_bytes([*q0.add(4), *q0.add(5), *q0.add(6), *q0.add(7)]);
+                let g00 = *IQ2XXS_GRID.get_unchecked(*q0 as usize) as i64;
+                let g01 = *IQ2XXS_GRID.get_unchecked(*q0.add(1) as usize) as i64;
+                let g02 = *IQ2XXS_GRID.get_unchecked(*q0.add(2) as usize) as i64;
+                let g03 = *IQ2XXS_GRID.get_unchecked(*q0.add(3) as usize) as i64;
+                let s00 = *SIGNS_U64_LUT.get_unchecked(*KSIGNS_IQ2XS.get_unchecked((aux0 & 0x7F) as usize) as usize) as i64;
+                let s01 = *SIGNS_U64_LUT.get_unchecked(*KSIGNS_IQ2XS.get_unchecked(((aux0 >> 7) & 0x7F) as usize) as usize) as i64;
+                let s02 = *SIGNS_U64_LUT.get_unchecked(*KSIGNS_IQ2XS.get_unchecked(((aux0 >> 14) & 0x7F) as usize) as usize) as i64;
+                let s03 = *SIGNS_U64_LUT.get_unchecked(*KSIGNS_IQ2XS.get_unchecked(((aux0 >> 21) & 0x7F) as usize) as usize) as i64;
+                let p0 = _mm256_maddubs_epi16(
+                    _mm256_set_epi64x(g03, g02, g01, g00),
+                    _mm256_sign_epi8(y_i8, _mm256_set_epi64x(s03, s02, s01, s00)),
+                );
+                let ls0 = _mm256_set1_epi16(((aux0 >> 28) as i16) * 2 + 1);
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0, ls0));
+
+                let q1 = qs1.add(ib * 8);
+                let aux1 = u32::from_le_bytes([*q1.add(4), *q1.add(5), *q1.add(6), *q1.add(7)]);
+                let g10 = *IQ2XXS_GRID.get_unchecked(*q1 as usize) as i64;
+                let g11 = *IQ2XXS_GRID.get_unchecked(*q1.add(1) as usize) as i64;
+                let g12 = *IQ2XXS_GRID.get_unchecked(*q1.add(2) as usize) as i64;
+                let g13 = *IQ2XXS_GRID.get_unchecked(*q1.add(3) as usize) as i64;
+                let s10 = *SIGNS_U64_LUT.get_unchecked(*KSIGNS_IQ2XS.get_unchecked((aux1 & 0x7F) as usize) as usize) as i64;
+                let s11 = *SIGNS_U64_LUT.get_unchecked(*KSIGNS_IQ2XS.get_unchecked(((aux1 >> 7) & 0x7F) as usize) as usize) as i64;
+                let s12 = *SIGNS_U64_LUT.get_unchecked(*KSIGNS_IQ2XS.get_unchecked(((aux1 >> 14) & 0x7F) as usize) as usize) as i64;
+                let s13 = *SIGNS_U64_LUT.get_unchecked(*KSIGNS_IQ2XS.get_unchecked(((aux1 >> 21) & 0x7F) as usize) as usize) as i64;
+                let p1 = _mm256_maddubs_epi16(
+                    _mm256_set_epi64x(g13, g12, g11, g10),
+                    _mm256_sign_epi8(y_i8, _mm256_set_epi64x(s13, s12, s11, s10)),
+                );
+                let ls1 = _mm256_set1_epi16(((aux1 >> 28) as i16) * 2 + 1);
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1, ls1));
+            }
+            let yd = y.d[bi] * 0.125;
+            tot0 += d0 * yd * (hsum256_epi32(acc0) as f32);
+            tot1 += d1 * yd * (hsum256_epi32(acc1) as f32);
+        }
+        (tot0, tot1)
+    }
+}
+
+/// 2-row ILP integer AVX2 `IQ2_S x Q8_K` dot product: loads `y` once across two rows
+/// and prefetches the next block to hide DRAM and grid-LUT latency.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn dot_iq2_s_q8_k_2row_avx2(
+    r0: &[u8],
+    r1: &[u8],
+    y: &Q8KRow,
+) -> (f32, f32) {
+    unsafe {
+        let nb = y.d.len();
+        let mut tot0 = 0.0f32;
+        let mut tot1 = 0.0f32;
+        let p0_base = r0.as_ptr();
+        let p1_base = r1.as_ptr();
+        for bi in 0..nb {
+            if bi + 1 < nb {
+                _mm_prefetch(p0_base.add((bi + 1) * 82) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(p1_base.add((bi + 1) * 82) as *const i8, _MM_HINT_T0);
+            }
+            let b0 = p0_base.add(bi * 82);
+            let b1 = p1_base.add(bi * 82);
+            let d0 = f16::from_le_bytes([*b0, *b0.add(1)]).to_f32();
+            let d1 = f16::from_le_bytes([*b1, *b1.add(1)]).to_f32();
+            let qs0 = b0.add(2);
+            let sg0 = b0.add(34);
+            let qh0 = b0.add(66);
+            let sc0_all = b0.add(74);
+            let qs1 = b1.add(2);
+            let sg1 = b1.add(34);
+            let qh1 = b1.add(66);
+            let sc1_all = b1.add(74);
+            let yp = y.qs.as_ptr().add(bi * 256);
+            let mut acc0 = _mm256_setzero_si256();
+            let mut acc1 = _mm256_setzero_si256();
+            for ib in 0..8 {
+                let y_i8 = _mm256_loadu_si256(yp.add(ib * 32) as *const __m256i);
+
+                let qhi0 = *qh0.add(ib) as usize;
+                let qp0 = qs0.add(ib * 4);
+                let sp0 = sg0.add(ib * 4);
+                let g00 = *IQ2S_GRID.get_unchecked((*qp0 as usize) | ((qhi0 << 8) & 0x300)) as i64;
+                let g01 = *IQ2S_GRID.get_unchecked((*qp0.add(1) as usize) | ((qhi0 << 6) & 0x300)) as i64;
+                let g02 = *IQ2S_GRID.get_unchecked((*qp0.add(2) as usize) | ((qhi0 << 4) & 0x300)) as i64;
+                let g03 = *IQ2S_GRID.get_unchecked((*qp0.add(3) as usize) | ((qhi0 << 2) & 0x300)) as i64;
+                let s00 = *SIGNS_U64_LUT.get_unchecked(*sp0 as usize) as i64;
+                let s01 = *SIGNS_U64_LUT.get_unchecked(*sp0.add(1) as usize) as i64;
+                let s02 = *SIGNS_U64_LUT.get_unchecked(*sp0.add(2) as usize) as i64;
+                let s03 = *SIGNS_U64_LUT.get_unchecked(*sp0.add(3) as usize) as i64;
+                let p0 = _mm256_maddubs_epi16(
+                    _mm256_set_epi64x(g03, g02, g01, g00),
+                    _mm256_sign_epi8(y_i8, _mm256_set_epi64x(s03, s02, s01, s00)),
+                );
+                let sc0 = *sc0_all.add(ib);
+                let sc0_v = _mm256_set_m128i(
+                    _mm_set1_epi16(((sc0 >> 4) as i16) * 2 + 1),
+                    _mm_set1_epi16(((sc0 & 0x0F) as i16) * 2 + 1),
+                );
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0, sc0_v));
+
+                let qhi1 = *qh1.add(ib) as usize;
+                let qp1 = qs1.add(ib * 4);
+                let sp1 = sg1.add(ib * 4);
+                let g10 = *IQ2S_GRID.get_unchecked((*qp1 as usize) | ((qhi1 << 8) & 0x300)) as i64;
+                let g11 = *IQ2S_GRID.get_unchecked((*qp1.add(1) as usize) | ((qhi1 << 6) & 0x300)) as i64;
+                let g12 = *IQ2S_GRID.get_unchecked((*qp1.add(2) as usize) | ((qhi1 << 4) & 0x300)) as i64;
+                let g13 = *IQ2S_GRID.get_unchecked((*qp1.add(3) as usize) | ((qhi1 << 2) & 0x300)) as i64;
+                let s10 = *SIGNS_U64_LUT.get_unchecked(*sp1 as usize) as i64;
+                let s11 = *SIGNS_U64_LUT.get_unchecked(*sp1.add(1) as usize) as i64;
+                let s12 = *SIGNS_U64_LUT.get_unchecked(*sp1.add(2) as usize) as i64;
+                let s13 = *SIGNS_U64_LUT.get_unchecked(*sp1.add(3) as usize) as i64;
+                let p1 = _mm256_maddubs_epi16(
+                    _mm256_set_epi64x(g13, g12, g11, g10),
+                    _mm256_sign_epi8(y_i8, _mm256_set_epi64x(s13, s12, s11, s10)),
+                );
+                let sc1 = *sc1_all.add(ib);
+                let sc1_v = _mm256_set_m128i(
+                    _mm_set1_epi16(((sc1 >> 4) as i16) * 2 + 1),
+                    _mm_set1_epi16(((sc1 & 0x0F) as i16) * 2 + 1),
+                );
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1, sc1_v));
+            }
+            let yd = y.d[bi] * 0.125;
+            tot0 += d0 * yd * (hsum256_epi32(acc0) as f32);
+            tot1 += d1 * yd * (hsum256_epi32(acc1) as f32);
+        }
+        (tot0, tot1)
+    }
+}
+
 /// 2-row ILP integer AVX2 `IQ2_XS x Q8_K` dot product: loads each `y` vector once across two
 /// weight rows and prefetches the next block to hide DRAM and grid-LUT latency on Zen 3+.
 #[cfg(target_arch = "x86_64")]
@@ -1270,13 +1434,19 @@ mod tests {
             let y = quantize_row_q8_k(&x);
             let x_dq: Vec<f32> = y.qs.iter().enumerate().map(|(i, &q)| q as f32 * y.d[i / 256]).collect();
             let q_xxs = unsafe { dot_iq2_xxs_q8_k_avx2(&b_xxs, &y) };
+            let (q_xxs0, q_xxs1) = unsafe { dot_iq2_xxs_q8_k_2row_avx2(&b_xxs, &b_xxs, &y) };
             let q_xs = unsafe { dot_iq2_xs_q8_k_avx2(&b_xs, &y) };
             let (q_xs0, q_xs1) = unsafe { dot_iq2_xs_q8_k_2row_avx2(&b_xs, &b_xs, &y) };
             let q_s = unsafe { dot_iq2_s_q8_k_avx2(&b_s, &y) };
+            let (q_s0, q_s1) = unsafe { dot_iq2_s_q8_k_2row_avx2(&b_s, &b_s, &y) };
             let q_1s = unsafe { dot_iq1_s_q8_k_avx2(&b_1s, &y) };
             let (q_1s0, q_1s1) = unsafe { dot_iq1_s_q8_k_2row_avx2(&b_1s, &b_1s, &y) };
+            assert_eq!(q_xxs0, q_xxs);
+            assert_eq!(q_xxs1, q_xxs);
             assert_eq!(q_xs0, q_xs);
             assert_eq!(q_xs1, q_xs);
+            assert_eq!(q_s0, q_s);
+            assert_eq!(q_s1, q_s);
             assert_eq!(q_1s0, q_1s);
             assert_eq!(q_1s1, q_1s);
             let d_xxs = dot_iq2_xxs_scalar(&b_xxs, &x_dq);

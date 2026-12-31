@@ -1306,8 +1306,23 @@ pub fn matvec_q8k_serial(
     if avx2 {
         match weight_type {
             GgmlType::IQ2XXS => {
-                for (r, dst) in out.iter_mut().enumerate().take(rows) {
-                    *dst = unsafe { iq_quants::dot_iq2_xxs_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k) };
+                let mut r = 0usize;
+                while r + 1 < rows {
+                    let (v0, v1) = unsafe {
+                        iq_quants::dot_iq2_xxs_q8_k_2row_avx2(
+                            &weight[r * row_bytes..(r + 1) * row_bytes],
+                            &weight[(r + 1) * row_bytes..(r + 2) * row_bytes],
+                            y_q8k,
+                        )
+                    };
+                    out[r] = v0;
+                    out[r + 1] = v1;
+                    r += 2;
+                }
+                if r < rows {
+                    out[r] = unsafe {
+                        iq_quants::dot_iq2_xxs_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k)
+                    };
                 }
                 return Ok(());
             }
@@ -1333,8 +1348,23 @@ pub fn matvec_q8k_serial(
                 return Ok(());
             }
             GgmlType::IQ2S => {
-                for (r, dst) in out.iter_mut().enumerate().take(rows) {
-                    *dst = unsafe { iq_quants::dot_iq2_s_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k) };
+                let mut r = 0usize;
+                while r + 1 < rows {
+                    let (v0, v1) = unsafe {
+                        iq_quants::dot_iq2_s_q8_k_2row_avx2(
+                            &weight[r * row_bytes..(r + 1) * row_bytes],
+                            &weight[(r + 1) * row_bytes..(r + 2) * row_bytes],
+                            y_q8k,
+                        )
+                    };
+                    out[r] = v0;
+                    out[r + 1] = v1;
+                    r += 2;
+                }
+                if r < rows {
+                    out[r] = unsafe {
+                        iq_quants::dot_iq2_s_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k)
+                    };
                 }
                 return Ok(());
             }
