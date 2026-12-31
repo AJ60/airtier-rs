@@ -591,7 +591,7 @@ int airtier_cuda_matvec_q4_k_dev(const void* d_w, void* d_x, void* d_out, const 
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
     if (rows >= 1024) {
-        if (airtier_cuda_matvec_q4_k_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols) != 0) return -1;
+        k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else {
         k_matvec_q4_k<<<rows, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     }
@@ -602,7 +602,7 @@ int airtier_cuda_matvec_q5_k_dev(const void* d_w, void* d_x, void* d_out, const 
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
     if (rows >= 1024) {
-        if (airtier_cuda_matvec_q5_k_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols) != 0) return -1;
+        k_matvec_q5_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else {
         k_matvec_q5_k<<<rows, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     }
@@ -613,7 +613,7 @@ int airtier_cuda_matvec_q6_k_dev(const void* d_w, void* d_x, void* d_out, const 
     size_t xb = (size_t)cols * sizeof(float), ob = (size_t)rows * sizeof(float);
     if (!g_async_mode) { run_stream_roundtrip(d_x, d_out, h_x, h_out, xb, ob); }
     if (rows >= 1024) {
-        if (airtier_cuda_matvec_q6_k_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols) != 0) return -1;
+        k_matvec_q6_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else {
         k_matvec_q6_k<<<rows, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     }
@@ -1662,9 +1662,9 @@ int airtier_cuda_matvec_dev_no_host(const void* d_w, int ty_code, void* d_x, voi
         return airtier_cuda_matvec_q2_0_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (rows >= 1024 && (ty_code == GGML_Q4_K || ty_code == GGML_Q5_K || ty_code == GGML_Q6_K)) {
         switch (ty_code) {
-            case GGML_Q4_K: return airtier_cuda_matvec_q4_k_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols);
-            case GGML_Q5_K: return airtier_cuda_matvec_q5_k_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols);
-            case GGML_Q6_K: return airtier_cuda_matvec_q6_k_dp4a_dev(d_w, (const float*)d_x, (float*)d_out, rows, cols);
+            case GGML_Q4_K: k_matvec_q4_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
+            case GGML_Q5_K: k_matvec_q5_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
+            case GGML_Q6_K: k_matvec_q6_k_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols); break;
             default: return -1;
         }
     } else if (rows >= 3072) {

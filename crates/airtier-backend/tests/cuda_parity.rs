@@ -586,3 +586,64 @@ fn multi_x_batch_parity() {
         _keep_weights.push(w);
     }
 }
+
+#[test]
+fn large_rows_dp4a_parity() {
+    let Some(backend) = CudaBackend::new(256 * 1024 * 1024).ok() else {
+        eprintln!("skipping large_rows_dp4a_parity: no CUDA device");
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let cases = [
+        (GgmlType::Q4K, 144usize, "Q4_K"),
+        (GgmlType::Q5K, 176usize, "Q5_K"),
+        (GgmlType::Q6K, 210usize, "Q6_K"),
+    ];
+    let rows = 1024usize;
+    let cols = 1024usize;
+    let mut rng = Rng(0xDEAD_BEEF_1234_5678);
+    let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+    for (ty, bb, name) in cases {
+        let row_bytes = (cols / 256) * bb;
+        let mut w = vec![0u8; rows * row_bytes];
+        for b in &mut w {
+            rng.0 = rng.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (rng.0 >> 32) as u8;
+        }
+        for r in 0..rows {
+            for bi in 0..(cols / 256) {
+                let off = r * row_bytes + bi * bb;
+                let d_bits = half::f16::from_f32(0.05 + ((r + bi) % 7) as f32 * 0.01).to_le_bytes();
+                if ty == GgmlType::Q6K {
+                    w[off + 208..off + 210].copy_from_slice(&d_bits);
+                } else {
+                    w[off..off + 2].copy_from_slice(&d_bits);
+                    w[off + 2..off + 4].copy_from_slice(&d_bits);
+                }
+            }
+        }
+        let mut ref_out = vec![0.0f32; rows];
+        let mut gpu_out = vec![0.0f32; rows];
+        cpu.matvec(&w, ty, rows, cols, &x, &mut ref_out).unwrap();
+        backend.matvec(&w, ty, rows, cols, &x, &mut gpu_out).unwrap();
+        let mut worst_rel = 0.0f32;
+        let mut worst_row = 0usize;
+        let mut n_bad = 0usize;
+        for r in 0..rows {
+            let denom = ref_out[r].abs().max(1e-2);
+            let rel = (gpu_out[r] - ref_out[r]).abs() / denom;
+            if rel > 0.05 { n_bad += 1; }
+            if rel > worst_rel {
+                worst_rel = rel;
+                worst_row = r;
+            }
+        }
+        eprintln!(
+            "large_rows {name} rows={rows} cols={cols}: n_bad={n_bad}/{rows} worst_rel={worst_rel:.3e} (row {worst_row}: gpu={} cpu={})",
+            gpu_out[worst_row], ref_out[worst_row]
+        );
+        assert_eq!(n_bad, 0, "{name} rows={rows} had {n_bad} rows exceeding 5% relative error");
+        assert!(worst_rel < 1e-2, "{name} rows={rows} worst_rel={worst_rel:.3e} >= 1e-2");
+        eprintln!("  sample r0: gpu={} cpu={} | r1: gpu={} cpu={} | r2: gpu={} cpu={}", gpu_out[0], ref_out[0], gpu_out[1], ref_out[1], gpu_out[2], ref_out[2]);
+    }
+}
