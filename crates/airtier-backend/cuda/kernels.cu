@@ -1105,6 +1105,75 @@ typedef enum {
     GGML_IQ2_XXS = 6, GGML_IQ2_XS = 7, GGML_IQ1_S = 8, GGML_IQ2_S = 9, GGML_MXFP4 = 10, GGML_IQ4_XS = 11
 } GgmlTypeTy;
 
+// Exact warp-per-row IQ2_XXS (256 elems / 66 bytes per block, float4 x + 4-row tile when rows>=4).
+__global__ void k_matvec_iq2_xxs_wpr_r4(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 4;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 66;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    bool v1 = (r_base + 1) < rows, v2 = (r_base + 2) < rows, v3 = (r_base + 3) < rows;
+    const uint8_t* row0 = w + (size_t)r_base * row_bytes;
+    const uint8_t* row1 = row0 + row_bytes;
+    const uint8_t* row2 = row1 + row_bytes;
+    const uint8_t* row3 = row2 + row_bytes;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const float4* xp4 = x4 + ((size_t)bi * 64 + ib * 8);
+        float4 xv[8];
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) xv[l] = xp4[l];
+
+        #define IQ2XXS_ACC(ROW, SUM) do { \
+            const uint8_t* b = (ROW) + (size_t)bi * 66; \
+            uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8); \
+            float d = __half2float(*reinterpret_cast<const __half*>(&raw_d)); \
+            const uint8_t* qsub = b + 2 + ib * 8; \
+            uint32_t aux1 = (uint32_t)qsub[4] | ((uint32_t)qsub[5] << 8) \
+                          | ((uint32_t)qsub[6] << 16) | ((uint32_t)qsub[7] << 24); \
+            float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f; \
+            float sacc = 0.0f; \
+            _Pragma("unroll") \
+            for (int l = 0; l < 4; ++l) { \
+                uint64_t g = __ldg(&c_iq2xxs_grid[qsub[l]]); \
+                uint8_t signs = __ldg(&c_ksigns_iq2xs[(aux1 >> (7 * l)) & 0x7Fu]); \
+                float4 a = xv[l * 2]; \
+                float4 c = xv[l * 2 + 1]; \
+                sacc += (((signs & 1u) ? -1.0f : 1.0f) * (float)((g      ) & 0xFFu)) * a.x; \
+                sacc += (((signs & 2u) ? -1.0f : 1.0f) * (float)((g >>  8) & 0xFFu)) * a.y; \
+                sacc += (((signs & 4u) ? -1.0f : 1.0f) * (float)((g >> 16) & 0xFFu)) * a.z; \
+                sacc += (((signs & 8u) ? -1.0f : 1.0f) * (float)((g >> 24) & 0xFFu)) * a.w; \
+                sacc += (((signs & 16u)? -1.0f : 1.0f) * (float)((g >> 32) & 0xFFu)) * c.x; \
+                sacc += (((signs & 32u)? -1.0f : 1.0f) * (float)((g >> 40) & 0xFFu)) * c.y; \
+                sacc += (((signs & 64u)? -1.0f : 1.0f) * (float)((g >> 48) & 0xFFu)) * c.z; \
+                sacc += (((signs & 128u)?-1.0f : 1.0f) * (float)((g >> 56) & 0xFFu)) * c.w; \
+            } \
+            (SUM) += db * sacc; \
+        } while (0)
+
+        IQ2XXS_ACC(row0, sum0);
+        if (v1) IQ2XXS_ACC(row1, sum1);
+        if (v2) IQ2XXS_ACC(row2, sum2);
+        if (v3) IQ2XXS_ACC(row3, sum3);
+        #undef IQ2XXS_ACC
+    }
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    sum2 = warp_reduce_sum(sum2);
+    sum3 = warp_reduce_sum(sum3);
+    if (lane == 0) {
+        out[r_base] = sum0;
+        if (v1) out[r_base + 1] = sum1;
+        if (v2) out[r_base + 2] = sum2;
+        if (v3) out[r_base + 3] = sum3;
+    }
+}
+
 // Exact warp-per-row IQ2_XXS (256 elems / 66 bytes per block, constant-cache codebook).
 __global__ void k_matvec_iq2_xxs_wpr(const uint8_t* w, const float* x, float* out, int rows, int cols) {
     int warp = threadIdx.x >> 5;
@@ -1143,6 +1212,78 @@ __global__ void k_matvec_iq2_xxs_wpr(const uint8_t* w, const float* x, float* ou
     }
     sum = warp_reduce_sum(sum);
     if (lane == 0) out[r] = sum;
+}
+
+// Exact 4-row-tiled IQ2_XS (256 elems / 74 bytes per block, float4 x reuse across 4 rows).
+__global__ void k_matvec_iq2_xs_wpr_r4(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 4;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 74;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    bool v1 = (r_base + 1) < rows, v2 = (r_base + 2) < rows, v3 = (r_base + 3) < rows;
+    const uint8_t* row0 = w + (size_t)r_base * row_bytes;
+    const uint8_t* row1 = row0 + row_bytes;
+    const uint8_t* row2 = row1 + row_bytes;
+    const uint8_t* row3 = row2 + row_bytes;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const float4* xp4 = x4 + ((size_t)bi * 64 + ib * 8);
+        float4 xv[8];
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) xv[l] = xp4[l];
+
+        #define IQ2XS_ACC(ROW, SUM) do { \
+            const uint8_t* b = (ROW) + (size_t)bi * 74; \
+            uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8); \
+            float d = __half2float(*reinterpret_cast<const __half*>(&raw_d)); \
+            uint8_t sc = b[66 + ib]; \
+            float db0 = d * (0.5f + (float)(sc & 0x0Fu)) * 0.25f; \
+            float db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f; \
+            const uint8_t* qsub = b + 2 + ib * 8; \
+            float s0 = 0.0f, s1 = 0.0f; \
+            _Pragma("unroll") \
+            for (int l = 0; l < 4; ++l) { \
+                uint16_t q16 = (uint16_t)qsub[l * 2] | ((uint16_t)qsub[l * 2 + 1] << 8); \
+                uint64_t g = __ldg(&c_iq2xs_grid[q16 & 0x1FFu]); \
+                uint8_t signs = __ldg(&c_ksigns_iq2xs[q16 >> 9]); \
+                float4 a = xv[l * 2]; \
+                float4 c = xv[l * 2 + 1]; \
+                float ls = 0.0f; \
+                ls += (((signs & 1u) ? -1.0f : 1.0f) * (float)((g      ) & 0xFFu)) * a.x; \
+                ls += (((signs & 2u) ? -1.0f : 1.0f) * (float)((g >>  8) & 0xFFu)) * a.y; \
+                ls += (((signs & 4u) ? -1.0f : 1.0f) * (float)((g >> 16) & 0xFFu)) * a.z; \
+                ls += (((signs & 8u) ? -1.0f : 1.0f) * (float)((g >> 24) & 0xFFu)) * a.w; \
+                ls += (((signs & 16u)? -1.0f : 1.0f) * (float)((g >> 32) & 0xFFu)) * c.x; \
+                ls += (((signs & 32u)? -1.0f : 1.0f) * (float)((g >> 40) & 0xFFu)) * c.y; \
+                ls += (((signs & 64u)? -1.0f : 1.0f) * (float)((g >> 48) & 0xFFu)) * c.z; \
+                ls += (((signs & 128u)?-1.0f : 1.0f) * (float)((g >> 56) & 0xFFu)) * c.w; \
+                if (l < 2) s0 += ls; else s1 += ls; \
+            } \
+            (SUM) += db0 * s0 + db1 * s1; \
+        } while (0)
+
+        IQ2XS_ACC(row0, sum0);
+        if (v1) IQ2XS_ACC(row1, sum1);
+        if (v2) IQ2XS_ACC(row2, sum2);
+        if (v3) IQ2XS_ACC(row3, sum3);
+        #undef IQ2XS_ACC
+    }
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    sum2 = warp_reduce_sum(sum2);
+    sum3 = warp_reduce_sum(sum3);
+    if (lane == 0) {
+        out[r_base] = sum0;
+        if (v1) out[r_base + 1] = sum1;
+        if (v2) out[r_base + 2] = sum2;
+        if (v3) out[r_base + 3] = sum3;
+    }
 }
 
 // Exact warp-per-row IQ2_XS (256 elems / 74 bytes per block, constant-cache codebook).
@@ -1186,6 +1327,79 @@ __global__ void k_matvec_iq2_xs_wpr(const uint8_t* w, const float* x, float* out
     }
     sum = warp_reduce_sum(sum);
     if (lane == 0) out[r] = sum;
+}
+
+// Exact 4-row-tiled IQ1_S (256 elems / 50 bytes per block, float4 x reuse across 4 rows).
+__global__ void k_matvec_iq1_s_wpr_r4(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 4;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 50;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    bool v1 = (r_base + 1) < rows, v2 = (r_base + 2) < rows, v3 = (r_base + 3) < rows;
+    const uint8_t* row0 = w + (size_t)r_base * row_bytes;
+    const uint8_t* row1 = row0 + row_bytes;
+    const uint8_t* row2 = row1 + row_bytes;
+    const uint8_t* row3 = row2 + row_bytes;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const float4* xp4 = x4 + ((size_t)bi * 64 + ib * 8);
+        float4 xv[8];
+        float sx = 0.0f;
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            xv[l] = xp4[l];
+            sx += (xv[l].x + xv[l].y) + (xv[l].z + xv[l].w);
+        }
+
+        #define IQ1S_ACC(ROW, SUM) do { \
+            const uint8_t* b = (ROW) + (size_t)bi * 50; \
+            uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8); \
+            float d = __half2float(*reinterpret_cast<const __half*>(&raw_d)); \
+            const uint8_t* qs = b + 2 + ib * 4; \
+            uint16_t qhi = (uint16_t)b[34 + ib * 2] | ((uint16_t)b[35 + ib * 2] << 8); \
+            float dl = d * (float)(2 * ((qhi >> 12) & 7u) + 1); \
+            float delta = (qhi & 0x8000u) ? -0.125f : 0.125f; \
+            float sg = 0.0f; \
+            _Pragma("unroll") \
+            for (int l = 0; l < 4; ++l) { \
+                uint32_t g_idx = (uint32_t)qs[l] | (((uint32_t)(qhi >> (3 * l)) & 7u) << 8); \
+                uint64_t g = __ldg(&c_iq1s_grid[g_idx]); \
+                float4 a = xv[l * 2]; \
+                float4 c = xv[l * 2 + 1]; \
+                sg += (float)(int8_t)((g      ) & 0xFFu) * a.x; \
+                sg += (float)(int8_t)((g >>  8) & 0xFFu) * a.y; \
+                sg += (float)(int8_t)((g >> 16) & 0xFFu) * a.z; \
+                sg += (float)(int8_t)((g >> 24) & 0xFFu) * a.w; \
+                sg += (float)(int8_t)((g >> 32) & 0xFFu) * c.x; \
+                sg += (float)(int8_t)((g >> 40) & 0xFFu) * c.y; \
+                sg += (float)(int8_t)((g >> 48) & 0xFFu) * c.z; \
+                sg += (float)(int8_t)((g >> 56) & 0xFFu) * c.w; \
+            } \
+            (SUM) += dl * (sg + delta * sx); \
+        } while (0)
+
+        IQ1S_ACC(row0, sum0);
+        if (v1) IQ1S_ACC(row1, sum1);
+        if (v2) IQ1S_ACC(row2, sum2);
+        if (v3) IQ1S_ACC(row3, sum3);
+        #undef IQ1S_ACC
+    }
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    sum2 = warp_reduce_sum(sum2);
+    sum3 = warp_reduce_sum(sum3);
+    if (lane == 0) {
+        out[r_base] = sum0;
+        if (v1) out[r_base + 1] = sum1;
+        if (v2) out[r_base + 2] = sum2;
+        if (v3) out[r_base + 3] = sum3;
+    }
 }
 
 // Exact warp-per-row IQ1_S (256 elems / 50 bytes per block, factored delta * sum(x)).
@@ -2096,11 +2310,11 @@ int airtier_cuda_d2h_sync(const void* d_src, float* h_dst, size_t bytes) {
 // Matvec against already-resident device weights with device-resident x/out (no host round-trip).
 int airtier_cuda_matvec_dev_no_host(const void* d_w, int ty_code, void* d_x, void* d_out, int rows, int cols) {
     if (ty_code == GGML_IQ2_XXS) {
-        k_matvec_iq2_xxs_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+        k_matvec_iq2_xxs_wpr_r4<<<(rows + 15) / 16, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (ty_code == GGML_IQ2_XS) {
-        k_matvec_iq2_xs_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+        k_matvec_iq2_xs_wpr_r4<<<(rows + 15) / 16, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (ty_code == GGML_IQ1_S) {
-        k_matvec_iq1_s_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+        k_matvec_iq1_s_wpr_r4<<<(rows + 15) / 16, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (ty_code == GGML_IQ2_S) {
         k_matvec_iq2_s_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (ty_code == GGML_MXFP4) {
