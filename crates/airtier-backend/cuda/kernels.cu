@@ -1443,6 +1443,80 @@ __global__ void k_matvec_iq1_s_wpr(const uint8_t* w, const float* x, float* out,
     if (lane == 0) out[r] = sum;
 }
 
+// Exact 4-row-tiled IQ2_S (256 elems / 82 bytes per block, float4 x reuse across 4 rows).
+__global__ void k_matvec_iq2_s_wpr_r4(const uint8_t* w, const float* x, float* out, int rows, int cols) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r_base = (blockIdx.x * 4 + warp) * 4;
+    if (r_base >= rows) return;
+    int num_blocks = cols / 256;
+    int total_subs = num_blocks * 8;
+    size_t row_bytes = (size_t)num_blocks * 82;
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    bool v1 = (r_base + 1) < rows, v2 = (r_base + 2) < rows, v3 = (r_base + 3) < rows;
+    const uint8_t* row0 = w + (size_t)r_base * row_bytes;
+    const uint8_t* row1 = row0 + row_bytes;
+    const uint8_t* row2 = row1 + row_bytes;
+    const uint8_t* row3 = row2 + row_bytes;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    for (int si = lane; si < total_subs; si += 32) {
+        int bi = si >> 3;
+        int ib = si & 7;
+        const float4* xp4 = x4 + ((size_t)bi * 64 + ib * 8);
+        float4 xv[8];
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) xv[l] = xp4[l];
+
+        #define IQ2S_ACC(ROW, SUM) do { \
+            const uint8_t* b = (ROW) + (size_t)bi * 82; \
+            uint16_t raw_d = (uint16_t)b[0] | ((uint16_t)b[1] << 8); \
+            float d = __half2float(*reinterpret_cast<const __half*>(&raw_d)); \
+            const uint8_t* qs = b + 2 + ib * 4; \
+            const uint8_t* signs_sub = b + 34 + ib * 4; \
+            int qhi = (int)b[66 + ib]; \
+            uint8_t sc = b[74 + ib]; \
+            float db0 = d * (0.5f + (float)(sc & 0x0Fu)) * 0.25f; \
+            float db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f; \
+            float s0 = 0.0f, s1 = 0.0f; \
+            _Pragma("unroll") \
+            for (int l = 0; l < 4; ++l) { \
+                int g_idx = (int)qs[l] | ((qhi << (8 - 2 * l)) & 0x300); \
+                uint64_t g = __ldg(&c_iq2s_grid[g_idx]); \
+                uint8_t signs = signs_sub[l]; \
+                float4 a = xv[l * 2]; \
+                float4 c = xv[l * 2 + 1]; \
+                float ls = 0.0f; \
+                ls += (((signs & 1u) ? -1.0f : 1.0f) * (float)((g      ) & 0xFFu)) * a.x; \
+                ls += (((signs & 2u) ? -1.0f : 1.0f) * (float)((g >>  8) & 0xFFu)) * a.y; \
+                ls += (((signs & 4u) ? -1.0f : 1.0f) * (float)((g >> 16) & 0xFFu)) * a.z; \
+                ls += (((signs & 8u) ? -1.0f : 1.0f) * (float)((g >> 24) & 0xFFu)) * a.w; \
+                ls += (((signs & 16u)? -1.0f : 1.0f) * (float)((g >> 32) & 0xFFu)) * c.x; \
+                ls += (((signs & 32u)? -1.0f : 1.0f) * (float)((g >> 40) & 0xFFu)) * c.y; \
+                ls += (((signs & 64u)? -1.0f : 1.0f) * (float)((g >> 48) & 0xFFu)) * c.z; \
+                ls += (((signs & 128u)?-1.0f : 1.0f) * (float)((g >> 56) & 0xFFu)) * c.w; \
+                if (l < 2) s0 += ls; else s1 += ls; \
+            } \
+            (SUM) += db0 * s0 + db1 * s1; \
+        } while (0)
+
+        IQ2S_ACC(row0, sum0);
+        if (v1) IQ2S_ACC(row1, sum1);
+        if (v2) IQ2S_ACC(row2, sum2);
+        if (v3) IQ2S_ACC(row3, sum3);
+        #undef IQ2S_ACC
+    }
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    sum2 = warp_reduce_sum(sum2);
+    sum3 = warp_reduce_sum(sum3);
+    if (lane == 0) {
+        out[r_base] = sum0;
+        if (v1) out[r_base + 1] = sum1;
+        if (v2) out[r_base + 2] = sum2;
+        if (v3) out[r_base + 3] = sum3;
+    }
+}
+
 // Exact warp-per-row IQ2_S (256 elems / 82 bytes per block, __ldg read-only codebook).
 __global__ void k_matvec_iq2_s_wpr(const uint8_t* w, const float* x, float* out, int rows, int cols) {
     int warp = threadIdx.x >> 5;
@@ -2316,7 +2390,7 @@ int airtier_cuda_matvec_dev_no_host(const void* d_w, int ty_code, void* d_x, voi
     } else if (ty_code == GGML_IQ1_S) {
         k_matvec_iq1_s_wpr_r4<<<(rows + 15) / 16, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (ty_code == GGML_IQ2_S) {
-        k_matvec_iq2_s_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
+        k_matvec_iq2_s_wpr_r4<<<(rows + 15) / 16, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (ty_code == GGML_MXFP4) {
         k_matvec_mxfp4_wpr<<<(rows + 3) / 4, 128, 0, g_stream>>>((const uint8_t*)d_w, (const float*)d_x, (float*)d_out, rows, cols);
     } else if (ty_code == GGML_IQ4_XS) {

@@ -1444,6 +1444,22 @@ pub fn matvec_q8k_serial(
             }
             GgmlType::IQ1S => {
                 let mut r = 0usize;
+                while r + 3 < rows {
+                    let (v0, v1, v2, v3) = unsafe {
+                        iq_quants::dot_iq1_s_q8_k_4row_avx2(
+                            &weight[r * row_bytes..(r + 1) * row_bytes],
+                            &weight[(r + 1) * row_bytes..(r + 2) * row_bytes],
+                            &weight[(r + 2) * row_bytes..(r + 3) * row_bytes],
+                            &weight[(r + 3) * row_bytes..(r + 4) * row_bytes],
+                            y_q8k,
+                        )
+                    };
+                    out[r] = v0;
+                    out[r + 1] = v1;
+                    out[r + 2] = v2;
+                    out[r + 3] = v3;
+                    r += 4;
+                }
                 while r + 1 < rows {
                     let (v0, v1) = unsafe {
                         iq_quants::dot_iq1_s_q8_k_2row_avx2(

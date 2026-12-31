@@ -633,7 +633,7 @@ pub(crate) unsafe fn dot_iq2_s_q8_k_2row_avx2(
     }
 }
 
-/// 2-row ILP integer AVX2 `IQ2_XS x Q8_K` dot product: loads each `y` vector once across two
+/// 4-row ILP integer AVX2 `IQ2_XXS x Q8_K` dot product: reuses `y` and sign-expansion masks
 /// weight rows and prefetches the next block to hide DRAM and grid-LUT latency on Zen 3+.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -734,7 +734,7 @@ pub(crate) unsafe fn dot_iq2_xs_q8_k_2row_avx2(
     }
 }
 
-/// 2-row ILP integer AVX2 `IQ1_S x Q8_K` dot product: loads `y` and `bsum` once across two rows
+/// 4-row ILP integer AVX2 `IQ2_XXS x Q8_K` dot product: reuses `y` and sign-expansion masks
 /// and prefetches the next block to hide DRAM and 16 KiB `IQ1S_GRID` LUT latency.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -800,6 +800,87 @@ pub(crate) unsafe fn dot_iq1_s_q8_k_2row_avx2(
             tot1 += d1 * yd * ((hsum256_epi32(acc1) as f32) + IQ1S_DELTA * (ds1 as f32));
         }
         (tot0, tot1)
+    }
+}
+
+/// 4-row ILP integer AVX2 `IQ1_S x Q8_K` dot product: shares `y` and `bsums` across 4 rows
+/// with 4 independent accumulator chains to hide DRAM & 16 KiB `IQ1S_GRID` latency.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn dot_iq1_s_q8_k_4row_avx2(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    y: &Q8KRow,
+) -> (f32, f32, f32, f32) {
+    unsafe {
+        let nb = y.d.len();
+        let ones_u8 = _mm256_set1_epi8(1);
+        let mut tot0 = 0.0f32;
+        let mut tot1 = 0.0f32;
+        let mut tot2 = 0.0f32;
+        let mut tot3 = 0.0f32;
+        let p0_base = r0.as_ptr();
+        let p1_base = r1.as_ptr();
+        let p2_base = r2.as_ptr();
+        let p3_base = r3.as_ptr();
+        for bi in 0..nb {
+            if bi + 2 < nb {
+                let off = (bi + 2) * 50;
+                _mm_prefetch(p0_base.add(off) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(p1_base.add(off) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(p2_base.add(off) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(p3_base.add(off) as *const i8, _MM_HINT_T0);
+            }
+            let b0 = p0_base.add(bi * 50);
+            let b1 = p1_base.add(bi * 50);
+            let b2 = p2_base.add(bi * 50);
+            let b3 = p3_base.add(bi * 50);
+            let d0 = f16::from_le_bytes([*b0, *b0.add(1)]).to_f32();
+            let d1 = f16::from_le_bytes([*b1, *b1.add(1)]).to_f32();
+            let d2 = f16::from_le_bytes([*b2, *b2.add(1)]).to_f32();
+            let d3 = f16::from_le_bytes([*b3, *b3.add(1)]).to_f32();
+            let (qs0, qh0) = (b0.add(2), b0.add(34));
+            let (qs1, qh1) = (b1.add(2), b1.add(34));
+            let (qs2, qh2) = (b2.add(2), b2.add(34));
+            let (qs3, qh3) = (b3.add(2), b3.add(34));
+            let yp = y.qs.as_ptr().add(bi * 256);
+            let bp = y.bsums.as_ptr().add(bi * 16);
+            let mut acc0 = _mm256_setzero_si256();
+            let mut acc1 = _mm256_setzero_si256();
+            let mut acc2 = _mm256_setzero_si256();
+            let mut acc3 = _mm256_setzero_si256();
+            let (mut ds0, mut ds1, mut ds2, mut ds3) = (0i32, 0i32, 0i32, 0i32);
+            for ib in 0..8 {
+                let y_i8 = _mm256_loadu_si256(yp.add(ib * 32) as *const __m256i);
+                let bsum = (*bp.add(ib * 2) as i32) + (*bp.add(ib * 2 + 1) as i32);
+                macro_rules! step_row {
+                    ($qs:expr, $qh:expr, $acc:expr, $ds:expr) => {{
+                        let qhi = u16::from_le_bytes([*$qh.add(ib * 2), *$qh.add(ib * 2 + 1)]);
+                        let qp = $qs.add(ib * 4);
+                        let g0 = *IQ1S_GRID.get_unchecked((*qp as usize) | (((qhi & 7) as usize) << 8)) as i64;
+                        let g1 = *IQ1S_GRID.get_unchecked((*qp.add(1) as usize) | ((((qhi >> 3) & 7) as usize) << 8)) as i64;
+                        let g2 = *IQ1S_GRID.get_unchecked((*qp.add(2) as usize) | ((((qhi >> 6) & 7) as usize) << 8)) as i64;
+                        let g3 = *IQ1S_GRID.get_unchecked((*qp.add(3) as usize) | ((((qhi >> 9) & 7) as usize) << 8)) as i64;
+                        let p16 = _mm256_maddubs_epi16(ones_u8, _mm256_sign_epi8(y_i8, _mm256_set_epi64x(g3, g2, g1, g0)));
+                        let ls = (2 * ((qhi >> 12) & 7) + 1) as i32;
+                        $acc = _mm256_add_epi32($acc, _mm256_madd_epi16(p16, _mm256_set1_epi16(ls as i16)));
+                        $ds += if (qhi & 0x8000) != 0 { -ls } else { ls } * bsum;
+                    }};
+                }
+                step_row!(qs0, qh0, acc0, ds0);
+                step_row!(qs1, qh1, acc1, ds1);
+                step_row!(qs2, qh2, acc2, ds2);
+                step_row!(qs3, qh3, acc3, ds3);
+            }
+            let yd = y.d[bi];
+            tot0 += d0 * yd * ((hsum256_epi32(acc0) as f32) + IQ1S_DELTA * (ds0 as f32));
+            tot1 += d1 * yd * ((hsum256_epi32(acc1) as f32) + IQ1S_DELTA * (ds1 as f32));
+            tot2 += d2 * yd * ((hsum256_epi32(acc2) as f32) + IQ1S_DELTA * (ds2 as f32));
+            tot3 += d3 * yd * ((hsum256_epi32(acc3) as f32) + IQ1S_DELTA * (ds3 as f32));
+        }
+        (tot0, tot1, tot2, tot3)
     }
 }
 
@@ -1596,6 +1677,11 @@ mod tests {
             let (q_s0, q_s1) = unsafe { dot_iq2_s_q8_k_2row_avx2(&b_s, &b_s, &y) };
             let q_1s = unsafe { dot_iq1_s_q8_k_avx2(&b_1s, &y) };
             let (q_1s0, q_1s1) = unsafe { dot_iq1_s_q8_k_2row_avx2(&b_1s, &b_1s, &y) };
+            let (q_1s40, q_1s41, q_1s42, q_1s43) = unsafe { dot_iq1_s_q8_k_4row_avx2(&b_1s, &b_1s, &b_1s, &b_1s, &y) };
+            assert_eq!(q_1s40, q_1s);
+            assert_eq!(q_1s41, q_1s);
+            assert_eq!(q_1s42, q_1s);
+            assert_eq!(q_1s43, q_1s);
             assert_eq!(q_xxs0, q_xxs);
             assert_eq!(q_xxs1, q_xxs);
             assert_eq!(q_xs0, q_xs);
