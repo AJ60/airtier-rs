@@ -2999,7 +2999,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 // (avoids the 24-task-on-16-thread two-wave imbalance from a fixed 4 slices).
                 let n_threads = rayon::current_num_threads().max(1);
                 let up_slices_per_exp = ((n_threads * 3 + n_cpu - 1) / n_cpu.max(1)).clamp(2, 32);
-                let up_chunk_rows = (exp_ffn + up_slices_per_exp - 1) / up_slices_per_exp;
+                let up_chunk_rows = (((exp_ffn + up_slices_per_exp - 1) / up_slices_per_exp) + 3) & !3;
                 let up_chunks_per_exp = (exp_ffn + up_chunk_rows - 1) / up_chunk_rows;
                 let h_need = n_cpu * exp_ffn;
                 if moe_h_all.len() < h_need {
@@ -3062,7 +3062,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 let h_q8k = &*moe_h_q8k;
                 let tc_after_q8 = if prof { Some(std::time::Instant::now()) } else { None };
                 let dn_slices_per_exp = up_slices_per_exp;
-                let dn_chunk_rows = (latent_dim + dn_slices_per_exp - 1) / dn_slices_per_exp;
+                let dn_chunk_rows = (((latent_dim + dn_slices_per_exp - 1) / dn_slices_per_exp) + 3) & !3;
                 let dn_chunks_per_exp = (latent_dim + dn_chunk_rows - 1) / dn_chunk_rows;
                 let eo_need = n_cpu * latent_dim;
                 if moe_cpu_eo.len() < eo_need {
