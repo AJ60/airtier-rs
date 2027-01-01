@@ -2978,55 +2978,101 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 cpu_items
                     .par_iter()
                     .zip(cpu_payloads.par_iter())
-                    .map(|((_eid, uses), &(u_s, d_s))| {
-                        let m = uses.len();
-                        let xs: Vec<&[f32]> = uses
-                            .iter()
-                            .map(|&(b, _)| &lat_in_ref[b * latent_dim..(b + 1) * latent_dim])
-                            .collect();
-                        let mut hs: Vec<Vec<f32>> = (0..m).map(|_| vec![0.0f32; exp_ffn]).collect();
-                        if m == 1 && lat_is_iq {
-                            let b = uses[0].0;
-                            let _ = airtier_backend::matvec_q8k_serial(
-                                u_s,
-                                ui.ggml_type,
-                                exp_ffn,
-                                latent_dim,
-                                xs[0],
-                                &lat_q8k_ref[b],
-                                &mut hs[0],
-                            );
-                        } else {
-                            let mut h_refs: Vec<&mut [f32]> = hs.iter_mut().map(|v| v.as_mut_slice()).collect();
-                            let _ = airtier_backend::matvec_multi_x_serial(u_s, ui.ggml_type, exp_ffn, latent_dim, &xs, &mut h_refs);
-                        }
-                        for h in &mut hs {
-                            relu2_inplace(h);
-                        }
-                        let mut eo_vecs: Vec<Vec<f32>> = (0..m).map(|_| vec![0.0f32; latent_dim]).collect();
-                        if m == 1 && dn_is_iq {
-                            let mut h_q8k = airtier_backend::iq_quants::Q8KRow::with_capacity_cols(exp_ffn);
-                            airtier_backend::iq_quants::quantize_row_q8_k_into(&hs[0], &mut h_q8k);
-                            let _ = airtier_backend::matvec_q8k_serial(
-                                d_s,
-                                di.ggml_type,
-                                latent_dim,
-                                exp_ffn,
-                                &hs[0],
-                                &h_q8k,
-                                &mut eo_vecs[0],
-                            );
-                        } else {
-                            let h_xs: Vec<&[f32]> = hs.iter().map(|v| v.as_slice()).collect();
-                            let mut o_refs: Vec<&mut [f32]> = eo_vecs.iter_mut().map(|v| v.as_mut_slice()).collect();
-                            let _ = airtier_backend::matvec_multi_x_serial(d_s, di.ggml_type, latent_dim, exp_ffn, &h_xs, &mut o_refs);
-                        }
-                        let mut flat = Vec::with_capacity(m * latent_dim);
-                        for v in eo_vecs {
-                            flat.extend_from_slice(&v);
-                        }
-                        flat
-                    })
+                    .map_init(
+                        || {
+                            (
+                                Vec::<f32>::with_capacity(exp_ffn),
+                                Vec::<f32>::with_capacity(latent_dim),
+                                if dn_is_iq {
+                                    airtier_backend::iq_quants::Q8KRow::with_capacity_cols(exp_ffn)
+                                } else {
+                                    airtier_backend::iq_quants::Q8KRow::with_capacity_cols(0)
+                                },
+                            )
+                        },
+                        |(h_buf, eo_buf, h_q8k), ((_eid, uses), &(u_s, d_s))| {
+                            let m = uses.len();
+                            if m == 1 && lat_is_iq {
+                                let b = uses[0].0;
+                                let x0 = &lat_in_ref[b * latent_dim..(b + 1) * latent_dim];
+                                h_buf.resize(exp_ffn, 0.0);
+                                let _ = airtier_backend::matvec_q8k_serial(
+                                    u_s,
+                                    ui.ggml_type,
+                                    exp_ffn,
+                                    latent_dim,
+                                    x0,
+                                    &lat_q8k_ref[b],
+                                    &mut h_buf[..exp_ffn],
+                                );
+                                relu2_inplace(&mut h_buf[..exp_ffn]);
+                                eo_buf.resize(latent_dim, 0.0);
+                                if dn_is_iq {
+                                    airtier_backend::iq_quants::quantize_row_q8_k_into(
+                                        &h_buf[..exp_ffn],
+                                        h_q8k,
+                                    );
+                                    let _ = airtier_backend::matvec_q8k_serial(
+                                        d_s,
+                                        di.ggml_type,
+                                        latent_dim,
+                                        exp_ffn,
+                                        &h_buf[..exp_ffn],
+                                        h_q8k,
+                                        &mut eo_buf[..latent_dim],
+                                    );
+                                } else {
+                                    let _ = airtier_backend::matvec_serial(
+                                        d_s,
+                                        di.ggml_type,
+                                        latent_dim,
+                                        exp_ffn,
+                                        &h_buf[..exp_ffn],
+                                        &mut eo_buf[..latent_dim],
+                                    );
+                                }
+                                return eo_buf[..latent_dim].to_vec();
+                            }
+
+                            let xs: Vec<&[f32]> = uses
+                                .iter()
+                                .map(|&(b, _)| &lat_in_ref[b * latent_dim..(b + 1) * latent_dim])
+                                .collect();
+                            h_buf.resize(m * exp_ffn, 0.0);
+                            {
+                                let mut h_refs: Vec<&mut [f32]> = h_buf[..m * exp_ffn]
+                                    .chunks_exact_mut(exp_ffn)
+                                    .collect();
+                                let _ = airtier_backend::matvec_multi_x_serial(
+                                    u_s,
+                                    ui.ggml_type,
+                                    exp_ffn,
+                                    latent_dim,
+                                    &xs,
+                                    &mut h_refs,
+                                );
+                            }
+                            relu2_inplace(&mut h_buf[..m * exp_ffn]);
+                            eo_buf.resize(m * latent_dim, 0.0);
+                            {
+                                let h_xs: Vec<&[f32]> = h_buf[..m * exp_ffn]
+                                    .chunks_exact(exp_ffn)
+                                    .collect();
+                                let mut o_refs: Vec<&mut [f32]> = eo_buf[..m * latent_dim]
+                                    .chunks_exact_mut(latent_dim)
+                                    .collect();
+                                let _ = airtier_backend::matvec_multi_x_serial(
+                                    d_s,
+                                    di.ggml_type,
+                                    latent_dim,
+                                    exp_ffn,
+                                    &h_xs,
+                                    &mut o_refs,
+                                );
+                            }
+                            eo_buf[..m * latent_dim].to_vec()
+                        },
+                    )
                     .collect::<Vec<Vec<f32>>>()
             },
             || {
