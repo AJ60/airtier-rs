@@ -2,8 +2,9 @@ use crate::{BackendError, ComputeBackend, CpuBackend};
 use airtier_format::GgmlType;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// Map `GgmlType` to the `GgmlTypeTy` enum value declared in `cuda/kernels.cu`.
 #[inline]
@@ -123,6 +124,34 @@ unsafe extern "C" {
         order: i32,
         rms_eps: f32,
     ) -> i32;
+    fn airtier_cuda_gdp_batch_dev(
+        d_q_w: *const c_void, ty_q: i32,
+        d_k_w: *const c_void, ty_k: i32,
+        d_v_w: *const c_void, ty_v: i32,
+        d_a_w: *const c_void, ty_a: i32,
+        d_b_w: *const c_void, ty_b: i32,
+        d_g_w: *const c_void, ty_g: i32,
+        d_out_w: *const c_void, ty_out: i32,
+        d_conv_w: *const c_void,
+        d_ssm_a: *const c_void,
+        d_ssm_dt: *const c_void,
+        d_ssm_norm: *const c_void,
+        d_ssm_state: *mut c_void,
+        d_conv_state: *mut c_void,
+        h_xs_norm: *const f32,
+        h_outs: *mut f32,
+        dim: i32,
+        nb: i32,
+        n_heads: i32,
+        k_dim: i32,
+        v_dim: i32,
+        q_len: i32,
+        k_len: i32,
+        v_len: i32,
+        conv_k: i32,
+        order: i32,
+        rms_eps: f32,
+    ) -> i32;
     fn airtier_cuda_layer_forward_dev(
         d_attn_q: *const c_void, d_attn_k: *const c_void, d_attn_v: *const c_void, d_attn_out_w: *const c_void,
         d_ffn_gate: *const c_void, d_ffn_up: *const c_void, d_ffn_down: *const c_void,
@@ -181,8 +210,23 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[derive(Debug, Clone, Copy)]
 struct DevPtr(*mut c_void);
 unsafe impl Send for DevPtr {}
+unsafe impl Sync for DevPtr {}
+
+/// Device-resident GDP read-write state (`ssm_state` / `conv_state`) for one layer.
+///
+/// Keyed by the stable host-slice pointer (the engine's per-layer `Vec`s are sized once and
+/// never re-allocated), so the state is uploaded to VRAM once and then modified in place on
+/// the device. The `dirty` flag tracks whether the device copy diverges from the host slice,
+/// which lets snapshots / session restore / import stay coherent without a D2H on every step.
+#[derive(Debug, Clone, Copy)]
+struct GdpDeviceState {
+    ptr: DevPtr,
+    len: usize,
+    dirty: bool,
+}
 
 struct CudaCache {
     weights: HashMap<usize, (DevPtr, usize)>,
@@ -191,6 +235,8 @@ struct CudaCache {
     /// Reusable free device buffers (exact-size) so expert swaps avoid cudaMalloc/cudaFree.
     pool: Vec<(DevPtr, usize)>,
     pool_bytes: usize,
+    /// Device-resident GDP read-write state, keyed by stable host-slice pointer.
+    gdp_states: HashMap<usize, GdpDeviceState>,
     // Persistent device activation buffers for fused layer forward (allocated once, reused).
     d_x: Option<(DevPtr, usize)>,
     d_x_norm: Option<(DevPtr, usize)>,
@@ -287,6 +333,110 @@ impl CudaCache {
         Some(d_ptr)
     }
 
+    /// Return the device pointer for GDP read-write state (`ssm_state` / `conv_state`), uploading
+    /// from `host_slice` once on first use. The device copy is then modified in place by the
+    /// GDP kernel; call `gdp_mark_dirty` / `gdp_sync_to_host` to keep host and device coherent.
+    fn gdp_state_device(&mut self, host_slice: &[f32]) -> Option<*mut c_void> {
+        let key = host_slice.as_ptr() as usize;
+        let bytes = host_slice.len() * core::mem::size_of::<f32>();
+        if let Some(st) = self.gdp_states.get(&key) {
+            if st.len == bytes {
+                return Some(st.ptr.0);
+            }
+        }
+        let d_ptr = self.alloc_device(bytes);
+        if d_ptr.is_null() {
+            return None;
+        }
+        let rc = unsafe {
+            airtier_cuda_upload_into(
+                d_ptr,
+                host_slice.as_ptr() as *const c_void,
+                bytes,
+            )
+        };
+        if rc != 0 {
+            self.release_device(d_ptr, bytes);
+            return None;
+        }
+        self.gdp_states.insert(key, GdpDeviceState { ptr: DevPtr(d_ptr), len: bytes, dirty: false });
+        Some(d_ptr)
+    }
+
+    /// Force-upload `host_slice` to the device-resident GDP state (used after `import_session_state`,
+    /// `reset_session`, or snapshot restore so the GPU resumes from the host's state).
+    fn gdp_sync_from_host(&mut self, host_slice: &[f32]) -> bool {
+        let key = host_slice.as_ptr() as usize;
+        let bytes = host_slice.len() * core::mem::size_of::<f32>();
+        match self.gdp_states.get_mut(&key) {
+            Some(st) if st.len == bytes => {
+                let rc = unsafe {
+                    airtier_cuda_upload_into(
+                        st.ptr.0,
+                        host_slice.as_ptr() as *const c_void,
+                        bytes,
+                    )
+                };
+                if rc != 0 {
+                    return false;
+                }
+                st.dirty = false;
+                true
+            }
+            _ => {
+                let d_ptr = self.alloc_device(bytes);
+                if d_ptr.is_null() {
+                    return false;
+                }
+                let rc = unsafe {
+                    airtier_cuda_upload_into(
+                        d_ptr,
+                        host_slice.as_ptr() as *const c_void,
+                        bytes,
+                    )
+                };
+                if rc != 0 {
+                    self.release_device(d_ptr, bytes);
+                    return false;
+                }
+                self.gdp_states.insert(key, GdpDeviceState { ptr: DevPtr(d_ptr), len: bytes, dirty: false });
+                true
+            }
+        }
+    }
+
+    /// Download the device-resident GDP state back to `host_slice` if it has been modified on
+    /// the device (`dirty`). Used before snapshots, session export, and reset so the host stays
+    /// coherent with the GPU. Returns `true` if the host now reflects the device state.
+    fn gdp_sync_to_host(&mut self, host_slice: &mut [f32]) -> bool {
+        let key = host_slice.as_ptr() as usize;
+        let bytes = host_slice.len() * core::mem::size_of::<f32>();
+        let Some(st) = self.gdp_states.get_mut(&key) else {
+            return false;
+        };
+        if st.len != bytes || !st.dirty {
+            return true;
+        }
+        unsafe {
+            airtier_cuda_download_host(
+                st.ptr.0,
+                host_slice.as_mut_ptr() as *mut c_void,
+                bytes,
+            )
+        };
+        st.dirty = false;
+        true
+    }
+
+    /// Mark the GDP state backing `host_slice` as dirty (device has been modified). Called by
+    /// `try_gdp_step_cuda` after each step so `gdp_sync_to_host` knows a D2H is needed.
+    fn gdp_mark_dirty(&mut self, host_slice: &[f32]) {
+        let key = host_slice.as_ptr() as usize;
+        if let Some(st) = self.gdp_states.get_mut(&key) {
+            st.dirty = true;
+        }
+    }
+
     fn ensure_scratch(&mut self, x_bytes: usize, out_bytes: usize) -> Option<(*mut c_void, *mut c_void)> {
         let dx_ok = self.d_x.as_ref().is_some_and(|(_, cap)| *cap >= x_bytes);
         if !dx_ok {
@@ -319,6 +469,9 @@ impl Drop for CudaCache {
         for (_, (ptr, _)) in self.weights.drain() {
             unsafe { airtier_cuda_free(ptr.0) };
         }
+        for (_, st) in self.gdp_states.drain() {
+            unsafe { airtier_cuda_free(st.ptr.0) };
+        }
         for (ptr, _) in self.pool.drain(..) {
             unsafe { airtier_cuda_free(ptr.0) };
         }
@@ -347,6 +500,12 @@ pub struct CudaBackend {
     /// MoE experts routed through `try_moe_shared_and_experts` / `cache_weight_if_fits` are
     /// pinned in VRAM (`--vram-policy experts`).
     trunk_cpu: AtomicBool,
+    /// Adaptive VRAM management: minimum free bytes to maintain.
+    vram_watermark_bytes: AtomicUsize,
+    /// Last adjustment timestamp (nanos since `boot_time`) to limit adjustment frequency.
+    last_adjust_ns: AtomicU64,
+    /// Monotonic origin for rate-limiting `adjust_budget_from_free_vram`.
+    boot_time: Instant,
 }
 
 impl CudaBackend {
@@ -363,6 +522,7 @@ impl CudaBackend {
                 budget_bytes: vram_budget_bytes,
                 pool: Vec::new(),
                 pool_bytes: 0,
+                gdp_states: HashMap::new(),
                 d_x: None,
                 d_x_norm: None,
                 d_q: None,
@@ -377,6 +537,9 @@ impl CudaBackend {
             device_count: count,
             layer_cache: Mutex::new(HashMap::new()),
             trunk_cpu: AtomicBool::new(false),
+            vram_watermark_bytes: AtomicUsize::new(64 * 1024 * 1024), // 64 MiB safety watermark
+            last_adjust_ns: AtomicU64::new(0),
+            boot_time: Instant::now(),
         })
     }
 
@@ -412,6 +575,51 @@ impl CudaBackend {
         if let Ok(mut cache) = self.cache.lock() {
             cache.budget_bytes = budget_bytes;
         }
+    }
+
+    /// Set the minimum free VRAM watermark in bytes. When free VRAM drops below this,
+    /// `adjust_budget_from_free_vram` will evict coldest pinned experts to make room.
+    pub fn set_vram_watermark(&self, bytes: usize) {
+        self.vram_watermark_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Sample free VRAM and adapt the budget: if free VRAM is below the watermark, reduce
+    /// the budget to force expert eviction on the next cache miss. If free VRAM is comfortably
+    /// above the watermark, increase the budget to pin more experts.
+    ///
+    /// Call periodically (e.g. once per decode step) — adjustments are rate-limited to once
+    /// per second to avoid thrashing.
+    pub fn adjust_budget_from_free_vram(&self) {
+        // Rate limit: at most once per second.
+        let now = self.boot_time.elapsed().as_nanos() as u64;
+        let last = self.last_adjust_ns.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 1_000_000_000 {
+            return;
+        }
+        let free = unsafe { airtier_cuda_free_bytes() };
+        let budget = self.cache.lock().map(|c| c.budget_bytes).unwrap_or(0);
+        let used = self.cache.lock().map(|c| c.used_bytes).unwrap_or(0);
+        let watermark = self.vram_watermark_bytes.load(Ordering::Relaxed);
+        let new_budget = if free < watermark {
+            // Free VRAM is low: shrink budget to force evictions.
+            (budget.saturating_sub(32 * 1024 * 1024)).max(64 * 1024 * 1024)
+        } else if free > watermark * 4 && used > budget * 9 / 10 {
+            // Free VRAM is plentiful and budget is nearly full: grow it.
+            (budget + 32 * 1024 * 1024).min(free.saturating_sub(watermark))
+        } else {
+            budget
+        };
+        if new_budget != budget {
+            self.set_budget_bytes(new_budget);
+            eprintln!(
+                "[airtier] adaptive VRAM: free={}MiB used={}MiB budget={}MiB => {}MiB",
+                free / (1024 * 1024),
+                used / (1024 * 1024),
+                budget / (1024 * 1024),
+                new_budget / (1024 * 1024),
+            );
+        }
+        self.last_adjust_ns.store(now, Ordering::Relaxed);
     }
 
     pub fn device_count(&self) -> i32 {
@@ -1051,6 +1259,62 @@ impl ComputeBackend for CudaBackend {
         )
     }
 
+    fn try_gdp_batch(
+        &self,
+        q_w: (&[u8], GgmlType),
+        k_w: (&[u8], GgmlType),
+        v_w: (&[u8], GgmlType),
+        a_w: (&[u8], GgmlType),
+        b_w: (&[u8], GgmlType),
+        g_w: (&[u8], GgmlType),
+        out_w: (&[u8], GgmlType),
+        conv_w: &[f32],
+        ssm_a: &[f32],
+        ssm_dt: &[f32],
+        ssm_norm: &[f32],
+        ssm_state: &mut [f32],
+        conv_state: &mut [f32],
+        xs_norm: &[f32],
+        xs_out: &mut [f32],
+        nb: usize,
+        n_heads: usize,
+        k_dim: usize,
+        v_dim: usize,
+        q_len: usize,
+        k_len: usize,
+        v_len: usize,
+        conv_k: usize,
+        order: usize,
+        rms_eps: f32,
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_gdp_batch_cuda(
+            self, q_w, k_w, v_w, a_w, b_w, g_w, out_w,
+            conv_w, ssm_a, ssm_dt, ssm_norm, ssm_state, conv_state,
+            xs_norm, xs_out, nb, n_heads, k_dim, v_dim, q_len, k_len, v_len,
+            conv_k, order, rms_eps,
+        )
+    }
+
+    fn sync_gdp_state_from_host(&self, ssm_state: &[f32], conv_state: &[f32]) -> bool {
+        let mut cache = match self.cache.lock() {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let ok = cache.gdp_sync_from_host(ssm_state) && cache.gdp_sync_from_host(conv_state);
+        drop(cache);
+        ok
+    }
+
+    fn sync_gdp_state_to_host(&self, ssm_state: &mut [f32], conv_state: &mut [f32]) -> bool {
+        let mut cache = match self.cache.lock() {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let ok = cache.gdp_sync_to_host(ssm_state) && cache.gdp_sync_to_host(conv_state);
+        drop(cache);
+        ok
+    }
+
     fn fused_layer_forward_dev(
         &self,
         _layer: usize,
@@ -1233,10 +1497,10 @@ impl CudaBackend {
         if nb == 1 {
             return self.matvec_batch_same_x(xs[0], ops);
         }
-        if nb > 8 {
+        if nb > 16 {
             let mut off = 0;
             while off < nb {
-                let end = (off + 8).min(nb);
+                let end = (off + 16).min(nb);
                 let chunk_nb = end - off;
                 let mut sub_outs: Vec<Vec<f32>> = ops.iter().map(|(_, _, r, _)| vec![0.0f32; chunk_nb * *r]).collect();
                 let mut sub_ops: Vec<(&[u8], GgmlType, usize, &mut [f32])> = ops
@@ -1401,7 +1665,7 @@ impl CudaBackend {
         let (d_sh_up, ty_su, d_sh_dn, ty_sd, sh_len, dim, nb, h_sh_in, h_sh_out) =
             if let Some((su, sut, sd, sdt, sl, nb_v, sin, sout)) = shared {
                 let d_dim = sin.len() / nb_v.max(1);
-                if nb_v > 8 || !valid_cols(sut, d_dim) || !valid_cols(sdt, sl) {
+                if nb_v > 16 || !valid_cols(sut, d_dim) || !valid_cols(sdt, sl) {
                     return None;
                 }
                 let sut_c = ggml_to_cuda_ty(sut)?;
@@ -1418,7 +1682,7 @@ impl CudaBackend {
         let mut counts: Vec<i32> = Vec::with_capacity(n_exp);
         let mut max_m = 1usize;
         for &(u_s, d_s, m) in experts {
-            if m > 8 {
+            if m > 16 {
                 return None;
             }
             max_m = max_m.max(m);
@@ -1748,8 +2012,11 @@ impl CudaBackend {
         let d_ssm_a = cache.get_or_upload_gdp(as_bytes(ssm_a))?;
         let d_ssm_dt = cache.get_or_upload_gdp(as_bytes(ssm_dt))?;
         let d_ssm_norm = cache.get_or_upload_gdp(as_bytes(ssm_norm))?;
-        let d_ssm_state = cache.get_or_upload_gdp(as_bytes(ssm_state))?;
-        let d_conv_state = cache.get_or_upload_gdp(as_bytes(conv_state))?;
+        // Read-write GDP state is kept device-resident (uploaded once per layer) instead of
+        // re-uploaded every step. The device copy is modified in place by the kernel and marked
+        // dirty so callers can sync it back to the host before snapshots / restore / import.
+        let d_ssm_state = cache.gdp_state_device(ssm_state)?;
+        let d_conv_state = cache.gdp_state_device(conv_state)?;
         drop(cache);
 
         let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
@@ -1767,6 +2034,98 @@ impl CudaBackend {
         if rc != 0 {
             return Some(Err(BackendError::CudaUnavailable));
         }
+        // The GDP kernel mutated the device state; mark it dirty so the host slice is refreshed
+        // on the next explicit sync (snapshot / export / restore / import).
+        let mut cache = self.cache.lock().ok()?;
+        cache.gdp_mark_dirty(ssm_state);
+        cache.gdp_mark_dirty(conv_state);
+        drop(cache);
+        Some(Ok(()))
+    }
+
+    pub fn try_gdp_batch_cuda(
+        &self,
+        q_w: (&[u8], GgmlType),
+        k_w: (&[u8], GgmlType),
+        v_w: (&[u8], GgmlType),
+        a_w: (&[u8], GgmlType),
+        b_w: (&[u8], GgmlType),
+        g_w: (&[u8], GgmlType),
+        out_w: (&[u8], GgmlType),
+        conv_w: &[f32],
+        ssm_a: &[f32],
+        ssm_dt: &[f32],
+        ssm_norm: &[f32],
+        ssm_state: &mut [f32],
+        conv_state: &mut [f32],
+        xs_norm: &[f32],
+        xs_out: &mut [f32],
+        nb: usize,
+        n_heads: usize,
+        k_dim: usize,
+        v_dim: usize,
+        q_len: usize,
+        k_len: usize,
+        v_len: usize,
+        conv_k: usize,
+        order: usize,
+        rms_eps: f32,
+    ) -> Option<Result<(), BackendError>> {
+        if self.trunk_cpu.load(Ordering::Relaxed) || nb == 0 || nb > 16 {
+            return None;
+        }
+        let dim = xs_norm.len() / nb;
+        if dim == 0 || xs_norm.len() != nb * dim || xs_out.len() != nb * dim {
+            return None;
+        }
+        let ty_q = ggml_to_cuda_ty(q_w.1)?;
+        let ty_k = ggml_to_cuda_ty(k_w.1)?;
+        let ty_v = ggml_to_cuda_ty(v_w.1)?;
+        let ty_a = ggml_to_cuda_ty(a_w.1)?;
+        let ty_b = ggml_to_cuda_ty(b_w.1)?;
+        let ty_g = ggml_to_cuda_ty(g_w.1)?;
+        let ty_out = ggml_to_cuda_ty(out_w.1)?;
+        if k_dim > 256 || v_dim > 256 {
+            return None;
+        }
+        let as_bytes = |s: &[f32]| unsafe {
+            std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
+        };
+        let mut cache = self.cache.lock().ok()?;
+        let d_q = cache.get_or_upload(q_w.0)?;
+        let d_k = cache.get_or_upload(k_w.0)?;
+        let d_v = cache.get_or_upload(v_w.0)?;
+        let d_a = cache.get_or_upload(a_w.0)?;
+        let d_b = cache.get_or_upload(b_w.0)?;
+        let d_g = cache.get_or_upload(g_w.0)?;
+        let d_out = cache.get_or_upload(out_w.0)?;
+        let d_conv_w = cache.get_or_upload_gdp(as_bytes(conv_w))?;
+        let d_ssm_a = cache.get_or_upload_gdp(as_bytes(ssm_a))?;
+        let d_ssm_dt = cache.get_or_upload_gdp(as_bytes(ssm_dt))?;
+        let d_ssm_norm = cache.get_or_upload_gdp(as_bytes(ssm_norm))?;
+        let d_ssm_state = cache.gdp_state_device(ssm_state)?;
+        let d_conv_state = cache.gdp_state_device(conv_state)?;
+        drop(cache);
+
+        let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
+        let rc = unsafe {
+            airtier_cuda_gdp_batch_dev(
+                d_q, ty_q, d_k, ty_k, d_v, ty_v, d_a, ty_a, d_b, ty_b, d_g, ty_g, d_out, ty_out,
+                d_conv_w, d_ssm_a, d_ssm_dt, d_ssm_norm, d_ssm_state, d_conv_state,
+                xs_norm.as_ptr(), xs_out.as_mut_ptr(),
+                dim as i32, nb as i32,
+                n_heads as i32, k_dim as i32, v_dim as i32,
+                q_len as i32, k_len as i32, v_len as i32,
+                conv_k as i32, order as i32, rms_eps,
+            )
+        };
+        if rc != 0 {
+            return Some(Err(BackendError::CudaUnavailable));
+        }
+        let mut cache = self.cache.lock().ok()?;
+        cache.gdp_mark_dirty(ssm_state);
+        cache.gdp_mark_dirty(conv_state);
+        drop(cache);
         Some(Ok(()))
     }
 }

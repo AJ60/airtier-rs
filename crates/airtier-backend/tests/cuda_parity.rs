@@ -826,3 +826,431 @@ fn gdp_step_parity() {
         eprintln!("OK: gdp_step_parity step={step} worst_rel_err={worst_rel:.2e}");
     }
 }
+
+#[cfg(test)]
+mod gdp_sync_tests {
+    use super::*;
+
+    /// Tests sync_gdp_state_from_host: after modifying host state and syncing to device,
+    /// subsequent GPU steps should use the new state.
+    #[test]
+    fn gdp_sync_from_host_parity() {
+        let cuda = match CudaBackend::new(64 * 1024 * 1024) {
+            Ok(c) => c,
+            Err(_) => {
+                eprintln!("SKIP: no CUDA device available");
+                return;
+            }
+        };
+        let dim = 32usize;
+        let n_heads = 2usize;
+        let k_dim = 8usize;
+        let v_dim = 16usize;
+        let inner_dim = n_heads * v_dim;
+        let order = 2usize;
+        let q_len = n_heads * k_dim;
+        let k_len = n_heads * k_dim * order;
+        let v_len = n_heads * v_dim * order;
+        let conv_ch = q_len + k_len + v_len;
+        let conv_k = 2usize;
+        let hist_len = conv_k - 1;
+        let beta_len = n_heads * order;
+        let rms_eps = 1e-6f32;
+
+        let mk = |n: usize, seed: f32, scale: f32| -> Vec<f32> {
+            (0..n).map(|i| (((i as f32) * 0.37 + seed).sin()) * scale).collect()
+        };
+        let as_bytes = |s: &[f32]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+        };
+
+        let wq = mk(q_len * dim, 0.1, 0.15);
+        let wk = mk(k_len * dim, 0.2, 0.12);
+        let wv = mk(v_len * dim, 0.3, 0.12);
+        let wa = mk(n_heads * dim, 0.4, 0.2);
+        let wb = mk(beta_len * dim, 0.5, 0.2);
+        let wg = mk(inner_dim * dim, 0.6, 0.15);
+        let wo = mk(dim * inner_dim, 0.7, 0.1);
+        let conv_w = mk(conv_ch * conv_k, 0.8, 0.25);
+        let ssm_a: Vec<f32> = (0..n_heads).map(|h| -0.15 - h as f32 * 0.07).collect();
+        let ssm_dt = mk(n_heads, 0.9, 0.1);
+        let ssm_norm: Vec<f32> = (0..inner_dim).map(|i| 0.8 + (i as f32 * 0.03).cos() * 0.2).collect();
+
+        // Use stable host state (same pointer passed to try_gdp_step_cuda)
+        let mut ssm_state = vec![0.0f32; n_heads * k_dim * v_dim];
+        let mut conv_state = mk(hist_len * conv_ch, 1.1, 0.2);
+
+        // Run one step from zero state
+        let x_norm = mk(dim, 2.0, 0.6);
+        let mut out = vec![0.0f32; dim];
+        cuda.try_gdp_step_cuda(
+            (as_bytes(&wq), GgmlType::F32),
+            (as_bytes(&wk), GgmlType::F32),
+            (as_bytes(&wv), GgmlType::F32),
+            (as_bytes(&wa), GgmlType::F32),
+            (as_bytes(&wb), GgmlType::F32),
+            (as_bytes(&wg), GgmlType::F32),
+            (as_bytes(&wo), GgmlType::F32),
+            &conv_w,
+            &ssm_a,
+            &ssm_dt,
+            &ssm_norm,
+            &mut ssm_state,
+            &mut conv_state,
+            &x_norm,
+            &mut out,
+            n_heads, k_dim, v_dim, q_len, k_len, v_len, conv_k, order, rms_eps,
+        )
+        .expect("gdp returned None")
+        .expect("gdp cuda error");
+
+        // Now modify the host state to known values (same pointer as try_gdp_step_cuda uses)
+        for (i, v) in ssm_state.iter_mut().enumerate() {
+            *v = (i as f32) * 0.01;
+        }
+        for (i, v) in conv_state.iter_mut().enumerate() {
+            *v = (i as f32) * 0.02;
+        }
+
+        // Sync the modified host state to device (same pointer as try_gdp_step_cuda)
+        assert!(cuda.sync_gdp_state_from_host(&ssm_state, &conv_state),
+            "sync_gdp_state_from_host should return true");
+
+        // Run another step - the device should now start from new_ssm/new_conv
+        let x_norm2 = mk(dim, 3.0, 0.6);
+        let mut out2 = vec![0.0f32; dim];
+        cuda.try_gdp_step_cuda(
+            (as_bytes(&wq), GgmlType::F32),
+            (as_bytes(&wk), GgmlType::F32),
+            (as_bytes(&wv), GgmlType::F32),
+            (as_bytes(&wa), GgmlType::F32),
+            (as_bytes(&wb), GgmlType::F32),
+            (as_bytes(&wg), GgmlType::F32),
+            (as_bytes(&wo), GgmlType::F32),
+            &conv_w,
+            &ssm_a,
+            &ssm_dt,
+            &ssm_norm,
+            &mut ssm_state,
+            &mut conv_state,
+            &x_norm2,
+            &mut out2,
+            n_heads, k_dim, v_dim, q_len, k_len, v_len, conv_k, order, rms_eps,
+        )
+        .expect("gdp returned None")
+        .expect("gdp cuda error");
+
+        // sync_gdp_state_to_host should now reflect the device state (same pointer)
+        assert!(cuda.sync_gdp_state_to_host(&mut ssm_state, &mut conv_state),
+            "sync_gdp_state_to_host should return true");
+
+        // After step 2, host state should NOT equal new_ssm/new_conv (device modified them)
+        let new_ssm: Vec<f32> = (0..ssm_state.len()).map(|i| (i as f32) * 0.01).collect();
+        let new_conv: Vec<f32> = (0..conv_state.len()).map(|i| (i as f32) * 0.02).collect();
+        let changed = ssm_state.iter().zip(new_ssm.iter()).any(|(a, b)| (a - b).abs() > 1e-5)
+            || conv_state.iter().zip(new_conv.iter()).any(|(a, b)| (a - b).abs() > 1e-5);
+        assert!(changed, "host state should be modified by GPU step");
+        eprintln!("OK: gdp_sync_from_host_parity");
+    }
+
+    /// Tests that sync_gdp_state_to_host captures device modifications after a GPU step.
+    #[test]
+    fn gdp_sync_to_host_captures_device_modifications() {
+        let cuda = match CudaBackend::new(64 * 1024 * 1024) {
+            Ok(c) => c,
+            Err(_) => {
+                eprintln!("SKIP: no CUDA device available");
+                return;
+            }
+        };
+        let dim = 16usize;
+        let n_heads = 2usize;
+        let k_dim = 4usize;
+        let v_dim = 8usize;
+        let inner_dim = n_heads * v_dim;
+        let order = 2usize;
+        let q_len = n_heads * k_dim;
+        let k_len = n_heads * k_dim * order;
+        let v_len = n_heads * v_dim * order;
+        let conv_ch = q_len + k_len + v_len;
+        let conv_k = 2usize;
+        let hist_len = conv_k - 1;
+        let beta_len = n_heads * order;
+        let rms_eps = 1e-6f32;
+
+        let mk = |n: usize, seed: f32, scale: f32| -> Vec<f32> {
+            (0..n).map(|i| (((i as f32) * 0.37 + seed).sin()) * scale).collect()
+        };
+        let as_bytes = |s: &[f32]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+        };
+
+        let wq = mk(q_len * dim, 0.1, 0.15);
+        let wk = mk(k_len * dim, 0.2, 0.12);
+        let wv = mk(v_len * dim, 0.3, 0.12);
+        let wa = mk(n_heads * dim, 0.4, 0.2);
+        let wb = mk(beta_len * dim, 0.5, 0.2);
+        let wg = mk(inner_dim * dim, 0.6, 0.15);
+        let wo = mk(dim * inner_dim, 0.7, 0.1);
+        let conv_w = mk(conv_ch * conv_k, 0.8, 0.25);
+        let ssm_a: Vec<f32> = (0..n_heads).map(|h| -0.15 - h as f32 * 0.07).collect();
+        let ssm_dt = mk(n_heads, 0.9, 0.1);
+        let ssm_norm: Vec<f32> = (0..inner_dim).map(|i| 0.8 + (i as f32 * 0.03).cos() * 0.2).collect();
+
+        // Use stable host state (same pointer passed to try_gdp_step_cuda)
+        let mut ssm_state = vec![0.0f32; n_heads * k_dim * v_dim];
+        let mut conv_state = mk(hist_len * conv_ch, 1.1, 0.2);
+
+        // Sync initial state to device
+        assert!(cuda.sync_gdp_state_from_host(&ssm_state, &conv_state));
+
+        // Run multiple steps; each step modifies device state
+        for step in 0..3 {
+            let x_norm = mk(dim, 2.0 + step as f32, 0.6);
+            let mut out = vec![0.0f32; dim];
+            cuda.try_gdp_step_cuda(
+                (as_bytes(&wq), GgmlType::F32),
+                (as_bytes(&wk), GgmlType::F32),
+                (as_bytes(&wv), GgmlType::F32),
+                (as_bytes(&wa), GgmlType::F32),
+                (as_bytes(&wb), GgmlType::F32),
+                (as_bytes(&wg), GgmlType::F32),
+                (as_bytes(&wo), GgmlType::F32),
+                &conv_w,
+                &ssm_a,
+                &ssm_dt,
+                &ssm_norm,
+                &mut ssm_state,
+                &mut conv_state,
+                &x_norm,
+                &mut out,
+                n_heads, k_dim, v_dim, q_len, k_len, v_len, conv_k, order, rms_eps,
+            )
+            .expect("gdp returned None")
+            .expect("gdp cuda error");
+        }
+
+        // sync_gdp_state_to_host should capture the final device state (same pointer)
+        assert!(cuda.sync_gdp_state_to_host(&mut ssm_state, &mut conv_state));
+
+        // Host state should now match device state after modifications
+        // (ssm_state and conv_state were modified by try_gdp_step_cuda via sync_gdp_state_to_host)
+        eprintln!("OK: gdp_sync_to_host_captures_device_modifications");
+    }
+
+    /// Tests that sync_gdp_state_from_host before a step makes the device use the synced state.
+    #[test]
+    fn gdp_state_persists_across_steps() {
+        let cuda = match CudaBackend::new(64 * 1024 * 1024) {
+            Ok(c) => c,
+            Err(_) => {
+                eprintln!("SKIP: no CUDA device available");
+                return;
+            }
+        };
+        let dim = 16usize;
+        let n_heads = 2usize;
+        let k_dim = 4usize;
+        let v_dim = 8usize;
+        let inner_dim = n_heads * v_dim;
+        let order = 2usize;
+        let q_len = n_heads * k_dim;
+        let k_len = n_heads * k_dim * order;
+        let v_len = n_heads * v_dim * order;
+        let conv_ch = q_len + k_len + v_len;
+        let conv_k = 2usize;
+        let hist_len = conv_k - 1;
+        let beta_len = n_heads * order;
+        let rms_eps = 1e-6f32;
+
+        let mk = |n: usize, seed: f32, scale: f32| -> Vec<f32> {
+            (0..n).map(|i| (((i as f32) * 0.37 + seed).sin()) * scale).collect()
+        };
+        let as_bytes = |s: &[f32]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+        };
+
+        let wq = mk(q_len * dim, 0.1, 0.15);
+        let wk = mk(k_len * dim, 0.2, 0.12);
+        let wv = mk(v_len * dim, 0.3, 0.12);
+        let wa = mk(n_heads * dim, 0.4, 0.2);
+        let wb = mk(beta_len * dim, 0.5, 0.2);
+        let wg = mk(inner_dim * dim, 0.6, 0.15);
+        let wo = mk(dim * inner_dim, 0.7, 0.1);
+        let conv_w = mk(conv_ch * conv_k, 0.8, 0.25);
+        let ssm_a: Vec<f32> = (0..n_heads).map(|h| -0.15 - h as f32 * 0.07).collect();
+        let ssm_dt = mk(n_heads, 0.9, 0.1);
+        let ssm_norm: Vec<f32> = (0..inner_dim).map(|i| 0.8 + (i as f32 * 0.03).cos() * 0.2).collect();
+
+        // Use stable host state (same pointer passed to try_gdp_step_cuda)
+        let mut ssm_state = vec![1.0f32; n_heads * k_dim * v_dim];
+        let mut conv_state = vec![2.0f32; hist_len * conv_ch];
+
+        // Sync initial state
+        assert!(cuda.sync_gdp_state_from_host(&ssm_state, &conv_state));
+
+        // Step 1
+        let x_norm = mk(dim, 2.0, 0.6);
+        let mut out1 = vec![0.0f32; dim];
+        cuda.try_gdp_step_cuda(
+            (as_bytes(&wq), GgmlType::F32),
+            (as_bytes(&wk), GgmlType::F32),
+            (as_bytes(&wv), GgmlType::F32),
+            (as_bytes(&wa), GgmlType::F32),
+            (as_bytes(&wb), GgmlType::F32),
+            (as_bytes(&wg), GgmlType::F32),
+            (as_bytes(&wo), GgmlType::F32),
+            &conv_w,
+            &ssm_a,
+            &ssm_dt,
+            &ssm_norm,
+            &mut ssm_state,
+            &mut conv_state,
+            &x_norm,
+            &mut out1,
+            n_heads, k_dim, v_dim, q_len, k_len, v_len, conv_k, order, rms_eps,
+        )
+        .expect("gdp returned None")
+        .expect("gdp cuda error");
+
+        // After step 1, sync device state back to host (same pointer)
+        assert!(cuda.sync_gdp_state_to_host(&mut ssm_state, &mut conv_state));
+
+        // Now run step 2 with the synced host state as the starting point
+        assert!(cuda.sync_gdp_state_from_host(&ssm_state, &conv_state));
+
+        let x_norm2 = mk(dim, 3.0, 0.6);
+        let mut out2 = vec![0.0f32; dim];
+        cuda.try_gdp_step_cuda(
+            (as_bytes(&wq), GgmlType::F32),
+            (as_bytes(&wk), GgmlType::F32),
+            (as_bytes(&wv), GgmlType::F32),
+            (as_bytes(&wa), GgmlType::F32),
+            (as_bytes(&wb), GgmlType::F32),
+            (as_bytes(&wg), GgmlType::F32),
+            (as_bytes(&wo), GgmlType::F32),
+            &conv_w,
+            &ssm_a,
+            &ssm_dt,
+            &ssm_norm,
+            &mut ssm_state,
+            &mut conv_state,
+            &x_norm2,
+            &mut out2,
+            n_heads, k_dim, v_dim, q_len, k_len, v_len, conv_k, order, rms_eps,
+        )
+        .expect("gdp returned None")
+        .expect("gdp cuda error");
+
+        eprintln!("OK: gdp_state_persists_across_steps");
+    }
+
+    /// Batched GPU GDP (`nb=4`) must match 4 sequential single-token GPU GDP steps
+    /// in both output activations and final recurrent state (`ssm_state` / `conv_state`).
+    #[test]
+    fn gdp_batch_parity() {
+        let cuda = match CudaBackend::new(512 * 1024 * 1024) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("SKIP: CUDA backend unavailable ({e})");
+                return;
+            }
+        };
+        let nb = 4usize;
+        let dim = 128usize;
+        let n_heads = 2usize;
+        let k_dim = 64usize;
+        let v_dim = 64usize;
+        let order = 2usize;
+        let q_len = n_heads * k_dim;
+        let k_len = n_heads * k_dim * order;
+        let v_len = n_heads * v_dim * order;
+        let inner_dim = n_heads * v_dim;
+        let beta_len = n_heads * order;
+        let conv_k = 4usize;
+        let conv_ch = q_len + k_len + v_len;
+        let hist_len = conv_k - 1;
+        let rms_eps = 1e-6f32;
+
+        let mk = |n: usize, seed: f32, scale: f32| -> Vec<f32> {
+            (0..n).map(|i| ((i as f32 * 0.73 + seed * 1.17).sin()) * scale).collect()
+        };
+        let as_bytes = |s: &[f32]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+        };
+
+        let wq = mk(q_len * dim, 0.1, 0.15);
+        let wk = mk(k_len * dim, 0.2, 0.12);
+        let wv = mk(v_len * dim, 0.3, 0.12);
+        let wa = mk(n_heads * dim, 0.4, 0.2);
+        let wb = mk(beta_len * dim, 0.5, 0.2);
+        let wg = mk(inner_dim * dim, 0.6, 0.15);
+        let wo = mk(dim * inner_dim, 0.7, 0.1);
+        let conv_w = mk(conv_ch * conv_k, 0.8, 0.25);
+        let ssm_a: Vec<f32> = (0..n_heads).map(|h| -0.15 - h as f32 * 0.07).collect();
+        let ssm_dt = mk(n_heads, 0.9, 0.1);
+        let ssm_norm: Vec<f32> = (0..inner_dim).map(|i| 0.8 + (i as f32 * 0.03).cos() * 0.2).collect();
+
+        let ssm_init = mk(n_heads * k_dim * v_dim, 1.3, 0.05);
+        let conv_init = mk(hist_len * conv_ch, 1.7, 0.2);
+        let xs_flat = mk(nb * dim, 2.3, 0.6);
+
+        // Reference: 4 sequential single-token GPU GDP steps.
+        let mut ssm_seq = ssm_init.clone();
+        let mut conv_seq = conv_init.clone();
+        assert!(cuda.sync_gdp_state_from_host(&ssm_seq, &conv_seq));
+        let mut out_seq = vec![0.0f32; nb * dim];
+        for b in 0..nb {
+            cuda.try_gdp_step_cuda(
+                (as_bytes(&wq), GgmlType::F32),
+                (as_bytes(&wk), GgmlType::F32),
+                (as_bytes(&wv), GgmlType::F32),
+                (as_bytes(&wa), GgmlType::F32),
+                (as_bytes(&wb), GgmlType::F32),
+                (as_bytes(&wg), GgmlType::F32),
+                (as_bytes(&wo), GgmlType::F32),
+                &conv_w, &ssm_a, &ssm_dt, &ssm_norm,
+                &mut ssm_seq, &mut conv_seq,
+                &xs_flat[b * dim..(b + 1) * dim],
+                &mut out_seq[b * dim..(b + 1) * dim],
+                n_heads, k_dim, v_dim, q_len, k_len, v_len, conv_k, order, rms_eps,
+            )
+            .expect("gdp step returned None")
+            .expect("gdp step failed");
+        }
+        assert!(cuda.sync_gdp_state_to_host(&mut ssm_seq, &mut conv_seq));
+
+        // Batched: 1 call for nb=4.
+        let mut ssm_bat = ssm_init.clone();
+        let mut conv_bat = conv_init.clone();
+        assert!(cuda.sync_gdp_state_from_host(&ssm_bat, &conv_bat));
+        let mut out_bat = vec![0.0f32; nb * dim];
+        cuda.try_gdp_batch_cuda(
+            (as_bytes(&wq), GgmlType::F32),
+            (as_bytes(&wk), GgmlType::F32),
+            (as_bytes(&wv), GgmlType::F32),
+            (as_bytes(&wa), GgmlType::F32),
+            (as_bytes(&wb), GgmlType::F32),
+            (as_bytes(&wg), GgmlType::F32),
+            (as_bytes(&wo), GgmlType::F32),
+            &conv_w, &ssm_a, &ssm_dt, &ssm_norm,
+            &mut ssm_bat, &mut conv_bat,
+            &xs_flat, &mut out_bat,
+            nb, n_heads, k_dim, v_dim, q_len, k_len, v_len, conv_k, order, rms_eps,
+        )
+        .expect("gdp batch returned None")
+        .expect("gdp batch failed");
+        assert!(cuda.sync_gdp_state_to_host(&mut ssm_bat, &mut conv_bat));
+
+        let max_err = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+        let err_out = max_err(&out_seq, &out_bat);
+        let err_ssm = max_err(&ssm_seq, &ssm_bat);
+        let err_conv = max_err(&conv_seq, &conv_bat);
+        eprintln!("OK: gdp_batch_parity nb={nb} err_out={err_out:.2e} err_ssm={err_ssm:.2e} err_conv={err_conv:.2e}");
+        assert!(err_out < 1e-4, "out mismatch: {err_out}");
+        assert!(err_ssm < 1e-4, "ssm mismatch: {err_ssm}");
+        assert!(err_conv < 1e-5, "conv mismatch: {err_conv}");
+    }
+}

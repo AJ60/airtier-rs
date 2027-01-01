@@ -3917,6 +3917,14 @@ int airtier_cuda_matvec_multi_x_dev_no_host(
         case 6: return dispatch_matmul_t<6>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
         case 7: return dispatch_matmul_t<7>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
         case 8: return dispatch_matmul_t<8>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 9: return dispatch_matmul_t<9>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 10: return dispatch_matmul_t<10>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 11: return dispatch_matmul_t<11>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 12: return dispatch_matmul_t<12>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 13: return dispatch_matmul_t<13>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 14: return dispatch_matmul_t<14>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 15: return dispatch_matmul_t<15>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
+        case 16: return dispatch_matmul_t<16>(d_w, ty_code, (const float*)d_xs, (float*)d_outs, rows, cols);
         default: return -1;
     }
 }
@@ -4285,6 +4293,172 @@ int airtier_cuda_gdp_step_dev(
     if (cudaMemcpyAsync(g_h_out, d_out, out_bytes, cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) return -1;
     if (cudaStreamSynchronize(g_stream) != cudaSuccess) return -2;
     memcpy(h_out, g_h_out, out_bytes);
+    return 0;
+}
+
+__global__ void k_gdp_conv1d_silu_split(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ conv_w,
+    float* __restrict__ conv_state,
+    float* __restrict__ qkv_conv,
+    int q_len,
+    int k_len,
+    int v_len,
+    int conv_k
+) {
+    int conv_ch = q_len + k_len + v_len;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_ch) return;
+    float qv = (c < q_len) ? q[c] : ((c < q_len + k_len) ? k[c - q_len] : v[c - q_len - k_len]);
+    int hist_len = conv_k - 1;
+    const float* w = conv_w + (size_t)c * conv_k;
+    float acc = 0.0f;
+    if (hist_len > 0) {
+        float prev = conv_state[c];
+        acc += w[0] * prev;
+        for (int t = 1; t < hist_len; ++t) {
+            float cur = conv_state[(size_t)t * conv_ch + c];
+            acc += w[t] * cur;
+            conv_state[(size_t)(t - 1) * conv_ch + c] = cur;
+        }
+        acc += w[hist_len] * qv;
+        conv_state[(size_t)(hist_len - 1) * conv_ch + c] = qv;
+    } else {
+        acc = qv;
+    }
+    qkv_conv[c] = acc / (1.0f + expf(-acc));
+}
+
+// Batched GDP Mamba2 step for nb in [1, 16]:
+// - Reads each weight matrix ONCE across all nb tokens using airtier_cuda_matvec_multi_x_dev_no_host
+// - Advances device-resident conv_state and ssm_state sequentially on g_stream (zero host sync!)
+// - Runs a single batched output projection and a single H2D / D2H / sync per layer.
+int airtier_cuda_gdp_batch_dev(
+    const void* d_q_w, int ty_q,
+    const void* d_k_w, int ty_k,
+    const void* d_v_w, int ty_v,
+    const void* d_a_w, int ty_a,
+    const void* d_b_w, int ty_b,
+    const void* d_g_w, int ty_g,
+    const void* d_out_w, int ty_out,
+    const void* d_conv_w,
+    const void* d_ssm_a,
+    const void* d_ssm_dt,
+    const void* d_ssm_norm,
+    void* d_ssm_state,
+    void* d_conv_state,
+    const float* h_xs_norm,
+    float* h_outs,
+    int dim,
+    int nb,
+    int n_heads,
+    int k_dim,
+    int v_dim,
+    int q_len,
+    int k_len,
+    int v_len,
+    int conv_k,
+    int order,
+    float rms_eps
+) {
+    if (nb <= 0 || nb > 16 || k_dim > 256 || v_dim > 256) return -1;
+    int conv_ch = q_len + k_len + v_len;
+    int inner_dim = n_heads * v_dim;
+    int beta_len = n_heads * order;
+
+    size_t xs_bytes = (size_t)nb * (size_t)dim * sizeof(float);
+    size_t outs_bytes = (size_t)nb * (size_t)dim * sizeof(float);
+    ensure_stream_and_pinned(xs_bytes, outs_bytes);
+
+    size_t need_floats =
+        (size_t)nb * (size_t)dim * 2 +
+        (size_t)nb * (size_t)q_len +
+        (size_t)nb * (size_t)k_len +
+        (size_t)nb * (size_t)v_len +
+        (size_t)conv_ch +
+        (size_t)nb * (size_t)n_heads +
+        (size_t)nb * (size_t)beta_len +
+        (size_t)nb * (size_t)inner_dim * 3 +
+        (size_t)nb * (size_t)dim;
+    if (need_floats * sizeof(float) > g_gdp_scratch_cap) {
+        if (g_gdp_scratch) { cudaStreamSynchronize(g_stream); cudaFree(g_gdp_scratch); }
+        size_t alloc = need_floats * sizeof(float);
+        if (cudaMalloc((void**)&g_gdp_scratch, alloc) != cudaSuccess) {
+            g_gdp_scratch = nullptr;
+            g_gdp_scratch_cap = 0;
+            return -1;
+        }
+        g_gdp_scratch_cap = alloc;
+    }
+
+    float* d_xs = g_gdp_scratch;
+    float* d_xs_il = d_xs + (size_t)nb * (size_t)dim;
+    float* d_q = d_xs_il + (size_t)nb * (size_t)dim;
+    float* d_k = d_q + (size_t)nb * (size_t)q_len;
+    float* d_v = d_k + (size_t)nb * (size_t)k_len;
+    float* d_qkv_conv = d_v + (size_t)nb * (size_t)v_len;
+    float* d_alpha = d_qkv_conv + (size_t)conv_ch;
+    float* d_beta = d_alpha + (size_t)nb * (size_t)n_heads;
+    float* d_gate = d_beta + (size_t)nb * (size_t)beta_len;
+    float* d_y_norm = d_gate + (size_t)nb * (size_t)inner_dim;
+    float* d_y_il = d_y_norm + (size_t)nb * (size_t)inner_dim;
+    float* d_outs = d_y_il + (size_t)nb * (size_t)inner_dim;
+
+    memcpy(g_h_x, h_xs_norm, xs_bytes);
+    if (cudaMemcpyAsync(d_xs, g_h_x, xs_bytes, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -1;
+
+    // dispatch_matmul_t<NB> expects [cols/4, NB, 4] layout when cols % 4 == 0.
+    float* d_xs_mat = d_xs;
+    if ((dim & 3) == 0 && nb > 1) {
+        int c4 = dim >> 2;
+        k_interleave_x4<<<(c4 + 255) / 256, 256, 0, g_stream>>>(d_xs, d_xs_il, dim, nb);
+        d_xs_mat = d_xs_il;
+    }
+
+    if (airtier_cuda_matvec_multi_x_dev_no_host(d_q_w, ty_q, d_xs_mat, d_q, q_len, dim, nb) != 0) return -1;
+    if (airtier_cuda_matvec_multi_x_dev_no_host(d_k_w, ty_k, d_xs_mat, d_k, k_len, dim, nb) != 0) return -1;
+    if (airtier_cuda_matvec_multi_x_dev_no_host(d_v_w, ty_v, d_xs_mat, d_v, v_len, dim, nb) != 0) return -1;
+    if (airtier_cuda_matvec_multi_x_dev_no_host(d_a_w, ty_a, d_xs_mat, d_alpha, n_heads, dim, nb) != 0) return -1;
+    if (airtier_cuda_matvec_multi_x_dev_no_host(d_b_w, ty_b, d_xs_mat, d_beta, beta_len, dim, nb) != 0) return -1;
+    if (airtier_cuda_matvec_multi_x_dev_no_host(d_g_w, ty_g, d_xs_mat, d_gate, inner_dim, dim, nb) != 0) return -1;
+
+    int block = 32;
+    while (block < v_dim && block < 256) block <<= 1;
+    for (int b = 0; b < nb; ++b) {
+        k_gdp_conv1d_silu_split<<<(conv_ch + 255) / 256, 256, 0, g_stream>>>(
+            d_q + (size_t)b * (size_t)q_len,
+            d_k + (size_t)b * (size_t)k_len,
+            d_v + (size_t)b * (size_t)v_len,
+            (const float*)d_conv_w,
+            (float*)d_conv_state,
+            d_qkv_conv,
+            q_len, k_len, v_len, conv_k);
+
+        k_gdp_state_and_norm<<<n_heads, block, 0, g_stream>>>(
+            d_qkv_conv,
+            d_alpha + (size_t)b * (size_t)n_heads,
+            d_beta + (size_t)b * (size_t)beta_len,
+            d_gate + (size_t)b * (size_t)inner_dim,
+            (const float*)d_ssm_a, (const float*)d_ssm_dt, (const float*)d_ssm_norm,
+            (float*)d_ssm_state,
+            d_y_norm + (size_t)b * (size_t)inner_dim,
+            n_heads, k_dim, v_dim, q_len, k_len, order, rms_eps);
+    }
+
+    float* d_y_mat = d_y_norm;
+    if ((inner_dim & 3) == 0 && nb > 1) {
+        int c4 = inner_dim >> 2;
+        k_interleave_x4<<<(c4 + 255) / 256, 256, 0, g_stream>>>(d_y_norm, d_y_il, inner_dim, nb);
+        d_y_mat = d_y_il;
+    }
+
+    if (airtier_cuda_matvec_multi_x_dev_no_host(d_out_w, ty_out, d_y_mat, d_outs, dim, inner_dim, nb) != 0) return -1;
+
+    if (cudaMemcpyAsync(g_h_out, d_outs, outs_bytes, cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) return -1;
+    if (cudaStreamSynchronize(g_stream) != cudaSuccess) return -2;
+    memcpy(h_outs, g_h_out, outs_bytes);
     return 0;
 }
 
