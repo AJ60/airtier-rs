@@ -391,8 +391,10 @@ pub struct Qwen4ExpEngine<'a, B: ComputeBackend> {
     // Recurrent GDN state per layer (empty for full-attn layers).
     ssm_states: Vec<Vec<f32>>,
     conv_states: Vec<Vec<f32>>,
-    // Raw indexer keys per full-attn layer for QSA pooling when seq_len > indexer_top_k.
-    idx_raw_k: Vec<Vec<Vec<f32>>>,
+    // Flat raw & incrementally cached pooled indexer keys per full-attn layer
+    // (eliminates 1.28M per-token heap allocs and O(seq_len) re-pooling at 128K!).
+    idx_raw_k: Vec<Vec<f32>>,
+    idx_pooled_k: Vec<Vec<f32>>,
     // Incremental RAM mirror of active short-context KV window (< indexer_top_k) to avoid
     // O(pos^2) repeated dequantization from compressed PagedKvCache on every decode step.
     k_hist_ram: Vec<Vec<f32>>,
@@ -488,6 +490,7 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         let mut ssm_states = Vec::with_capacity(n_layers);
         let mut conv_states = Vec::with_capacity(n_layers);
         let idx_raw_k = vec![Vec::new(); n_layers];
+        let idx_pooled_k = vec![Vec::new(); n_layers];
 
         let head_k = qcfg.ssm_state_size;
         let head_v = qcfg.ssm_state_size;
@@ -644,6 +647,7 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             ssm_states,
             conv_states,
             idx_raw_k,
+            idx_pooled_k,
             k_hist_ram: (0..n_kv_layers).map(|_| Vec::new()).collect(),
             v_hist_ram: (0..n_kv_layers).map(|_| Vec::new()).collect(),
             ple_conv_state,
@@ -1130,7 +1134,8 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             .write_kv(block_table, kv_layer, pos, &k, &v)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
 
-        // Track raw indexer keys for QSA pooling when seq_len > indexer_top_k.
+        // Track flat raw indexer keys & incrementally cache completed pooled keys
+        // (avoids 1.28M allocs and O(seq_len) re-pooling/RMSNorm/RoPE at 128K!).
         let idx_dim = self.qcfg.indexer_key_len;
         let kpool = self.qcfg.compress_ratios.get(layer).copied().unwrap_or(0);
         if kpool > 1 {
@@ -1139,7 +1144,26 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                 self.backend
                     .matvec(ik.data, ik.ty, idx_dim, dim, cur, &mut k_raw)
                     .map_err(|e| EngineError::Backend(e.to_string()))?;
-                self.idx_raw_k[layer].push(k_raw);
+                self.idx_raw_k[layer].extend_from_slice(&k_raw);
+                let n_raw = self.idx_raw_k[layer].len() / idx_dim;
+                if n_raw % kpool == 0 {
+                    let p = (n_raw / kpool) - 1;
+                    let mut pk = vec![0.0f32; idx_dim];
+                    for m in 0..kpool {
+                        let base = (p * kpool + m) * idx_dim;
+                        for i in 0..idx_dim {
+                            pk[i] += self.idx_raw_k[layer][base + i];
+                        }
+                    }
+                    let inv_k = 1.0 / kpool as f32;
+                    let ss: f32 = pk.iter().map(|&x| { let v = x * inv_k; v * v }).sum();
+                    let inv = 1.0 / (ss / idx_dim as f32 + eps).sqrt();
+                    for i in 0..idx_dim {
+                        pk[i] = pk[i] * inv_k * inv * lc.idx_k_norm[i];
+                    }
+                    rope_neox_inplace(&mut pk[..rope_dim.min(idx_dim)], rope_dim.min(idx_dim), p * kpool, rope_theta);
+                    self.idx_pooled_k[layer].extend_from_slice(&pk);
+                }
             }
         }
 
@@ -1162,15 +1186,14 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                 }
                 rope_neox_inplace(&mut iq[s..s + rope_dim.min(idx_dim)], rope_dim.min(idx_dim), pos, rope_theta);
             }
-            let scale_idx = 1.0 / (idx_dim as f32).sqrt();
-            let mut pool_scores: Vec<(f32, usize)> = Vec::with_capacity(n_pool);
-            let mut pk = vec![0.0f32; idx_dim];
-            for p in 0..n_pool {
-                pk.fill(0.0);
+            // Backfill any pooled blocks created by the fused GPU path before switching to CPU.
+            let have_pooled = self.idx_pooled_k[layer].len() / idx_dim;
+            for p in have_pooled..n_pool {
+                let mut pk = vec![0.0f32; idx_dim];
                 for m in 0..kpool {
-                    let rk = &self.idx_raw_k[layer][p * kpool + m];
+                    let base = (p * kpool + m) * idx_dim;
                     for i in 0..idx_dim {
-                        pk[i] += rk[i];
+                        pk[i] += self.idx_raw_k[layer][base + i];
                     }
                 }
                 let inv_k = 1.0 / kpool as f32;
@@ -1180,16 +1203,24 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                     pk[i] = pk[i] * inv_k * inv * lc.idx_k_norm[i];
                 }
                 rope_neox_inplace(&mut pk[..rope_dim.min(idx_dim)], rope_dim.min(idx_dim), p * kpool, rope_theta);
-                let mut sc = 0.0f32;
-                for h in 0..n_idx_h {
-                    let qh = &iq[h * idx_dim..(h + 1) * idx_dim];
-                    let dot: f32 = qh.iter().zip(pk.iter()).map(|(a, b)| a * b).sum();
-                    if dot > 0.0 {
-                        sc += dot * scale_idx;
-                    }
-                }
-                pool_scores.push((sc, p));
+                self.idx_pooled_k[layer].extend_from_slice(&pk);
             }
+            let scale_idx = 1.0 / (idx_dim as f32).sqrt();
+            let pooled = &self.idx_pooled_k[layer];
+            let mut pool_scores: Vec<(f32, usize)> = (0..n_pool)
+                .map(|p| {
+                    let pk = &pooled[p * idx_dim..(p + 1) * idx_dim];
+                    let mut sc = 0.0f32;
+                    for h in 0..n_idx_h {
+                        let qh = &iq[h * idx_dim..(h + 1) * idx_dim];
+                        let dot: f32 = qh.iter().zip(pk.iter()).map(|(a, b)| a * b).sum();
+                        if dot > 0.0 {
+                            sc += dot * scale_idx;
+                        }
+                    }
+                    (sc, p)
+                })
+                .collect();
             let n_top = (self.qcfg.indexer_top_k / kpool).min(n_pool);
             pool_scores.sort_by(|a, b| b.0.total_cmp(&a.0));
             pool_scores.truncate(n_top);
@@ -1865,7 +1896,7 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             v_hist.extend_from_slice(v_out);
             if compute_idxk {
                 // Keep raw keys for later QSA pooling once seq_len > indexer_top_k.
-                self.idx_raw_k[layer].push(idxk_out[..idx_dim].to_vec());
+                self.idx_raw_k[layer].extend_from_slice(&idxk_out[..idx_dim]);
             }
         }
         if let Err(e) = self.kv_cache.write_kv(block_table, kv_layer, pos, k_out, v_out) {
@@ -2226,8 +2257,16 @@ impl<'a, B: ComputeBackend> ForwardEngine for Qwen4ExpEngine<'a, B> {
                     v.truncate(keep);
                 }
             }
-            for (dst, &len) in self.idx_raw_k.iter_mut().zip(ex.idx_raw_k_lens.iter()) {
+            for (l, (dst, &len)) in self.idx_raw_k.iter_mut().zip(ex.idx_raw_k_lens.iter()).enumerate() {
                 dst.truncate(len);
+                let idx_dim = self.qcfg.indexer_key_len;
+                let kpool = self.qcfg.compress_ratios.get(l).copied().unwrap_or(0);
+                if kpool > 1 && idx_dim > 0 {
+                    let max_pooled = (len / idx_dim) / kpool * idx_dim;
+                    self.idx_pooled_k[l].truncate(max_pooled);
+                } else {
+                    self.idx_pooled_k[l].clear();
+                }
             }
         }
     }
