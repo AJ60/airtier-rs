@@ -100,6 +100,107 @@ pub(crate) fn mqa_attention_impl(
         return Ok(());
     }
     let scale = 1.0f32 / (MQA_HEAD_DIM as f32).sqrt();
+    let bs = kv_cache.block_size().max(1);
+    // Optional Quest page-sparse attention at long context (>2048 toks): selects sink pages
+    // plus top-k middle pages using pre-FWHT min/max bounds (no-op when AIRTIER_KV_QUEST!=1).
+    let selected_positions: Option<Vec<usize>> = if seq_len > 2048 && block_table.len() > 132 {
+        let mut q_mean = [0.0f32; MQA_HEAD_DIM];
+        let inv_h = 1.0f32 / MQA_HEADS as f32;
+        for h in 0..MQA_HEADS {
+            let qh = &q[h * MQA_HEAD_DIM..(h + 1) * MQA_HEAD_DIM];
+            for i in 0..MQA_HEAD_DIM {
+                q_mean[i] += qh[i] * inv_h;
+            }
+        }
+        let mut sel_blocks = Vec::new();
+        kv_cache.select_top_k_pages(block_table, kv_layer, &q_mean, 2, 4, 128, &mut sel_blocks);
+        if sel_blocks.len() < block_table.len() {
+            let mut pos_list = Vec::with_capacity(sel_blocks.len() * bs);
+            for bi in sel_blocks {
+                let p0 = bi * bs;
+                let p1 = (p0 + bs).min(seq_len);
+                pos_list.extend(p0..p1);
+            }
+            Some(pos_list)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(positions) = selected_positions {
+        let n_sel = positions.len();
+        let avx2 = attn_has_avx2_fma();
+        let mut scores = vec![0.0f32; MQA_HEADS * n_sel];
+        let mut k_buf = vec![0.0f32; MQA_HEAD_DIM];
+        for (i, &t) in positions.iter().enumerate() {
+            kv_cache.read_k(block_table, kv_layer, t, &mut k_buf)?;
+            for h in 0..MQA_HEADS {
+                let qh = &q[h * MQA_HEAD_DIM..(h + 1) * MQA_HEAD_DIM];
+                let dot = if avx2 {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        unsafe { dot256_avx2(qh, &k_buf) }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        dot256_scalar(qh, &k_buf)
+                    }
+                } else {
+                    dot256_scalar(qh, &k_buf)
+                };
+                scores[h * n_sel + i] = dot * scale;
+            }
+        }
+        for h in 0..MQA_HEADS {
+            let row = &mut scores[h * n_sel..(h + 1) * n_sel];
+            let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for v in row.iter_mut() {
+                *v = (*v - m).exp();
+                sum += *v;
+            }
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            for v in row.iter_mut() {
+                *v *= inv;
+            }
+        }
+        let mut v_buf = vec![0.0f32; MQA_HEAD_DIM];
+        for (i, &t) in positions.iter().enumerate() {
+            let mut any = false;
+            for h in 0..MQA_HEADS {
+                if scores[h * n_sel + i] > 1e-7 {
+                    any = true;
+                    break;
+                }
+            }
+            if !any {
+                continue;
+            }
+            kv_cache.read_v(block_table, kv_layer, t, &mut v_buf)?;
+            for h in 0..MQA_HEADS {
+                let w = scores[h * n_sel + i];
+                if w > 1e-7 {
+                    let oh = &mut attn_out[h * MQA_HEAD_DIM..(h + 1) * MQA_HEAD_DIM];
+                    if avx2 {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            unsafe { axpy256_avx2(oh, w, &v_buf) }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            axpy256_scalar(oh, w, &v_buf);
+                        }
+                    } else {
+                        axpy256_scalar(oh, w, &v_buf);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let threads = rayon::current_num_threads().max(1);
     let chunk = ((seq_len + threads * 2 - 1) / (threads * 2)).max(256);
     let n_chunks = (seq_len + chunk - 1) / chunk;
