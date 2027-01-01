@@ -2217,9 +2217,36 @@ impl<'a, B: ComputeBackend> ForwardEngine for Qwen4ExpEngine<'a, B> {
     }
 }
 
+/// Group `(token_idx, expert_id, weight)` routing decisions by `expert_id` so multi-token
+/// prefill batches evaluate each touched cold expert **once** instead of re-faulting per token.
+pub fn group_routes_by_expert(routes: &[(usize, usize, f32)]) -> Vec<(usize, Vec<(usize, f32)>)> {
+    let mut map: std::collections::BTreeMap<usize, Vec<(usize, f32)>> =
+        std::collections::BTreeMap::new();
+    for &(tok_idx, eid, w) in routes {
+        map.entry(eid).or_default().push((tok_idx, w));
+    }
+    map.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_routes_batches_cold_experts_once() {
+        let routes = [
+            (0, 12, 0.4),
+            (1, 5, 0.6),
+            (2, 12, 0.3),
+            (3, 5, 0.5),
+            (3, 99, 0.2),
+        ];
+        let grouped = group_routes_by_expert(&routes);
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped[0], (5, vec![(1, 0.6), (3, 0.5)]));
+        assert_eq!(grouped[1], (12, vec![(0, 0.4), (2, 0.3)]));
+        assert_eq!(grouped[2], (99, vec![(3, 0.2)]));
+    }
 
     fn sample_cfg() -> Qwen4ExpConfig {
         let recurrent_layers: Vec<bool> = (0..40).map(|i| (i + 1) % 4 != 0).collect();

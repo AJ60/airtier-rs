@@ -117,6 +117,137 @@ impl KvSlab {
         }
     }
 
+    fn encode_bytes(&self, out: &mut Vec<u8>) {
+        let push_f16_slice = |out: &mut Vec<u8>, s: &[f16]| {
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            for &v in s {
+                out.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+        };
+        let push_u8_slice = |out: &mut Vec<u8>, s: &[u8]| {
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s);
+        };
+        match self {
+            Self::F16(vals) => {
+                out.push(0);
+                push_f16_slice(out, vals);
+            }
+            Self::Q8_0 { scales, quants } => {
+                out.push(1);
+                push_f16_slice(out, scales);
+                out.extend_from_slice(&(quants.len() as u32).to_le_bytes());
+                for &q in quants {
+                    out.push(q as u8);
+                }
+            }
+            Self::Q4_0 { scales, packed } => {
+                out.push(2);
+                push_f16_slice(out, scales);
+                push_u8_slice(out, packed);
+            }
+            Self::Kivi4V { mins, scales, packed } => {
+                out.push(3);
+                push_f16_slice(out, mins);
+                push_f16_slice(out, scales);
+                push_u8_slice(out, packed);
+            }
+            Self::Kivi4K {
+                block_size,
+                tail_f16,
+                mins,
+                scales,
+                packed,
+                quantized,
+            } => {
+                out.push(4);
+                out.extend_from_slice(&(*block_size as u32).to_le_bytes());
+                push_f16_slice(out, tail_f16);
+                push_f16_slice(out, mins);
+                push_f16_slice(out, scales);
+                push_u8_slice(out, packed);
+                out.extend_from_slice(&(quantized.len() as u32).to_le_bytes());
+                for &q in quantized {
+                    out.push(q as u8);
+                }
+            }
+            Self::TurboQuant3 { scales, packed } => {
+                out.push(5);
+                push_f16_slice(out, scales);
+                push_u8_slice(out, packed);
+            }
+        }
+    }
+
+    fn decode_bytes(data: &[u8], off: &mut usize) -> Option<Self> {
+        let take_u8 = |off: &mut usize| -> Option<u8> {
+            let b = *data.get(*off)?;
+            *off += 1;
+            Some(b)
+        };
+        let take_u32 = |off: &mut usize| -> Option<u32> {
+            let s = data.get(*off..*off + 4)?;
+            *off += 4;
+            Some(u32::from_le_bytes(s.try_into().ok()?))
+        };
+        let take_f16s = |off: &mut usize| -> Option<Vec<f16>> {
+            let n = take_u32(off)? as usize;
+            let bytes = data.get(*off..*off + n * 2)?;
+            *off += n * 2;
+            Some(
+                bytes
+                    .chunks_exact(2)
+                    .map(|c| f16::from_bits(u16::from_le_bytes([c[0], c[1]])))
+                    .collect(),
+            )
+        };
+        let take_u8s = |off: &mut usize| -> Option<Vec<u8>> {
+            let n = take_u32(off)? as usize;
+            let bytes = data.get(*off..*off + n)?;
+            *off += n;
+            Some(bytes.to_vec())
+        };
+        let tag = take_u8(off)?;
+        match tag {
+            0 => Some(Self::F16(take_f16s(off)?)),
+            1 => {
+                let scales = take_f16s(off)?;
+                let quants = take_u8s(off)?.into_iter().map(|b| b as i8).collect();
+                Some(Self::Q8_0 { scales, quants })
+            }
+            2 => Some(Self::Q4_0 {
+                scales: take_f16s(off)?,
+                packed: take_u8s(off)?,
+            }),
+            3 => Some(Self::Kivi4V {
+                mins: take_f16s(off)?,
+                scales: take_f16s(off)?,
+                packed: take_u8s(off)?,
+            }),
+            4 => {
+                let block_size = take_u32(off)? as usize;
+                let tail_f16 = take_f16s(off)?;
+                let mins = take_f16s(off)?;
+                let scales = take_f16s(off)?;
+                let packed = take_u8s(off)?;
+                let quantized = take_u8s(off)?.into_iter().map(|b| b != 0).collect();
+                Some(Self::Kivi4K {
+                    block_size,
+                    tail_f16,
+                    mins,
+                    scales,
+                    packed,
+                    quantized,
+                })
+            }
+            5 => Some(Self::TurboQuant3 {
+                scales: take_f16s(off)?,
+                packed: take_u8s(off)?,
+            }),
+            _ => None,
+        }
+    }
+
     #[inline]
     fn write_slot(&mut self, layer: usize, slot_idx: usize, kv_dim: usize, src: &[f32]) {
         let num_blocks = (kv_dim + 31) / 32;
@@ -384,6 +515,7 @@ pub struct PagedKvCache {
     /// Monotonic counter backing `evict_seq` LRU stamps.
     evict_counter: u64,
     use_quest: bool,
+    nvme_store: Option<nvme_store::NvmeKvStore>,
     pub prefix_hits: usize,
     pub prefix_misses: usize,
 }
@@ -409,9 +541,16 @@ impl PagedKvCache {
             prefix_table: HashMap::new(),
             evict_counter: 1,
             use_quest: false,
+            nvme_store: None,
             prefix_hits: 0,
             prefix_misses: 0,
         }
+    }
+
+    /// Attach an optional `LMCache`-style NVMe store for cross-session prefix persistence.
+    pub fn with_nvme_store(mut self, store: nvme_store::NvmeKvStore) -> Self {
+        self.nvme_store = Some(store);
+        self
     }
 
     /// Enable opt-in `Quest` pre-FWHT min/max page bounds for non-QSA sparse attention.
@@ -460,11 +599,49 @@ impl PagedKvCache {
         let mut prev_hash = 0u64;
         for chunk in tokens.chunks_exact(self.block_size) {
             let h = hash_block(prev_hash, chunk);
-            let block_id = match self.prefix_table.get(&h) {
-                Some(&id) => id,
+            let block_id = match self.prefix_table.get(&h).copied() {
+                Some(id) => id,
                 None => {
-                    self.prefix_misses += 1;
-                    break;
+                    // Transparently reload persisted prefix block from NVMe if configured.
+                    let payload = self
+                        .nvme_store
+                        .as_ref()
+                        .and_then(|s| s.get(h).ok().flatten());
+                    let Some(bytes) = payload else {
+                        self.prefix_misses += 1;
+                        break;
+                    };
+                    let mut off = 0usize;
+                    let (Some(keys), Some(values)) = (
+                        KvSlab::decode_bytes(&bytes, &mut off),
+                        KvSlab::decode_bytes(&bytes, &mut off),
+                    ) else {
+                        self.prefix_misses += 1;
+                        break;
+                    };
+                    let Some(plen_bytes) = bytes.get(off..off + 4) else {
+                        self.prefix_misses += 1;
+                        break;
+                    };
+                    off += 4;
+                    let plen = u32::from_le_bytes(plen_bytes.try_into().unwrap()) as usize;
+                    let Some(p_bytes) = bytes.get(off..off + plen) else {
+                        self.prefix_misses += 1;
+                        break;
+                    };
+                    let Ok(id) = self.allocate_block() else {
+                        self.prefix_misses += 1;
+                        break;
+                    };
+                    let block = &mut self.pool[id];
+                    block.keys = keys;
+                    block.values = values;
+                    block.present = p_bytes.iter().map(|&b| b != 0).collect();
+                    block.prefix_hash = Some(h);
+                    block.cached = true;
+                    block.lease_count = 0; // incremented below
+                    self.prefix_table.insert(h, id);
+                    id
                 }
             };
             let seq = self.evict_counter;
@@ -594,6 +771,16 @@ impl PagedKvCache {
         }
         let (_, id) = victim?;
         if let Some(h) = self.pool[id].prefix_hash.take() {
+            if let Some(store) = &self.nvme_store {
+                let mut payload = Vec::new();
+                self.pool[id].keys.encode_bytes(&mut payload);
+                self.pool[id].values.encode_bytes(&mut payload);
+                payload.extend_from_slice(&(self.pool[id].present.len() as u32).to_le_bytes());
+                for &p in &self.pool[id].present {
+                    payload.push(p as u8);
+                }
+                let _ = store.put(h, &payload);
+            }
             // Only drop the mapping if it still points at this block; another block may have
             // claimed the hash since (see commit_prefix_block ownership rules).
             if self.prefix_table.get(&h) == Some(&id) {
@@ -1237,5 +1424,49 @@ mod tests {
         assert!(sel.contains(&13), "needle page 13 missed: {sel:?}");
         assert!(sel.contains(&(n_pages - 1)) && sel.contains(&(n_pages - 2)), "recent sinks missing");
         assert_eq!(sel.len(), 5);
+    }
+
+    #[test]
+    fn nvme_store_evicts_and_restores_prefix_block() {
+        let tmp = std::env::temp_dir().join(format!("airtier_paged_nvme_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = nvme_store::NvmeKvStore::open(&tmp, 0xCAFE_BABE, 8).unwrap();
+        let mut cache = PagedKvCache::new(1, 64, 32, 16, KvPrecision::Q8_0) // max 2 blocks in RAM
+            .with_nvme_store(store);
+
+        let p0: Vec<u32> = (0..16).collect();
+        let p1: Vec<u32> = (100..116).collect();
+        let p2: Vec<u32> = (200..216).collect();
+        let mut bt = Vec::new();
+        for i in 0..16 {
+            let k: Vec<f32> = (0..64).map(|j| (i * 3 + j) as f32 * 0.01).collect();
+            let v: Vec<f32> = (0..64).map(|j| (i * 5 + j) as f32 * -0.01).collect();
+            cache.write_kv(&mut bt, 0, i, &k, &v).unwrap();
+        }
+        cache.commit_prefix_block(bt[0], 0, &p0);
+        cache.release_block(bt[0]);
+
+        // Fill block 1 and commit.
+        let mut bt1 = Vec::new();
+        cache.write_kv(&mut bt1, 0, 0, &vec![0.1; 64], &vec![0.2; 64]).unwrap();
+        cache.commit_prefix_block(bt1[0], 0, &p1);
+        cache.release_block(bt1[0]);
+
+        // Allocating block 2 evicts p0 from RAM -> automatically saved to NVMe.
+        let b2 = cache.allocate_block().unwrap();
+        cache.commit_prefix_block(b2, 0, &p2);
+        cache.release_block(b2);
+        assert!(!cache.prefix_table.contains_key(&hash_block(0, &p0)));
+
+        // Matching p0 reloads it transparently from NVMe!
+        let (matched, matched_toks) = cache.match_prefix(&p0);
+        assert_eq!(matched_toks, 16);
+        assert_eq!(matched.len(), 1);
+        let mut k_out = vec![0.0f32; 64];
+        cache.read_k(&matched, 0, 5, &mut k_out).unwrap();
+        let expected_5_10 = (5 * 3 + 10) as f32 * 0.01;
+        assert!((k_out[10] - expected_5_10).abs() < 0.02, "got {} vs {expected_5_10}", k_out[10]);
+        cache.release_block(matched[0]);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
