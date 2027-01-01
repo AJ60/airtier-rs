@@ -1631,6 +1631,7 @@ enum SpecMode {
 /// Select measured optimal Rayon thread counts when `RAYON_NUM_THREADS` is unset:
 /// - `qwen4exp` (DRAM-bound IQ4_XS/Q4_K): `n_logical - 2` clamped to `[12, 14]` (measured 14T best on 5800H).
 /// - `nemochonk` (compute-bound IQ2_XXS): all logical threads (measured 16T best on 5800H).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn configure_auto_threads(arch: &str) {
     if std::env::var_os("RAYON_NUM_THREADS").is_some() {
         return;

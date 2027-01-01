@@ -326,6 +326,7 @@ struct KvBlock {
     keys: KvSlab,
     values: KvSlab,
     present: Vec<bool>,
+    quest: Option<quest::QuestPageBounds>,
     prefix_hash: Option<u64>,
     lease_count: usize,
     cached: bool,
@@ -333,11 +334,18 @@ struct KvBlock {
 }
 
 impl KvBlock {
-    fn new(n_layers: usize, block_size: usize, kv_dim: usize, precision: KvPrecision) -> Self {
+    fn new(
+        n_layers: usize,
+        block_size: usize,
+        kv_dim: usize,
+        precision: KvPrecision,
+        use_quest: bool,
+    ) -> Self {
         Self {
             keys: KvSlab::new_key(n_layers, block_size, kv_dim, precision),
             values: KvSlab::new(n_layers, block_size, kv_dim, precision),
             present: vec![false; n_layers * block_size],
+            quest: use_quest.then(|| quest::QuestPageBounds::new(n_layers, kv_dim)),
             prefix_hash: None,
             lease_count: 1,
             cached: false,
@@ -349,6 +357,9 @@ impl KvBlock {
         self.keys.reset();
         self.values.reset();
         self.present.fill(false);
+        if let Some(q) = &mut self.quest {
+            q.reset();
+        }
         self.prefix_hash = None;
         self.lease_count = 1;
         self.cached = false;
@@ -372,6 +383,7 @@ pub struct PagedKvCache {
     prefix_table: HashMap<u64, usize>,
     /// Monotonic counter backing `evict_seq` LRU stamps.
     evict_counter: u64,
+    use_quest: bool,
     pub prefix_hits: usize,
     pub prefix_misses: usize,
 }
@@ -396,9 +408,16 @@ impl PagedKvCache {
             free_list: Vec::new(),
             prefix_table: HashMap::new(),
             evict_counter: 1,
+            use_quest: false,
             prefix_hits: 0,
             prefix_misses: 0,
         }
+    }
+
+    /// Enable opt-in `Quest` pre-FWHT min/max page bounds for non-QSA sparse attention.
+    pub fn with_quest(mut self, enabled: bool) -> Self {
+        self.use_quest = enabled;
+        self
     }
 
     pub fn block_size(&self) -> usize {
@@ -524,6 +543,7 @@ impl PagedKvCache {
                 self.block_size,
                 self.kv_dim,
                 self.precision,
+                self.use_quest,
             ));
             return Ok(id);
         }
@@ -642,15 +662,16 @@ impl PagedKvCache {
         let phys = block_table[block_idx];
         if self.pool[phys].cached || self.pool[phys].lease_count > 1 {
             let new_id = self.allocate_block()?;
-            let (keys, values, present) = {
+            let (keys, values, present, quest) = {
                 let src = &self.pool[phys];
-                (src.keys.clone(), src.values.clone(), src.present.clone())
+                (src.keys.clone(), src.values.clone(), src.present.clone(), src.quest.clone())
             };
             {
                 let dst = &mut self.pool[new_id];
                 dst.keys = keys;
                 dst.values = values;
                 dst.present = present;
+                dst.quest = quest;
                 dst.prefix_hash = None;
                 dst.cached = false;
                 dst.lease_count = 1;
@@ -666,8 +687,52 @@ impl PagedKvCache {
         let block = &mut self.pool[phys];
         block.keys.write_slot(layer, slot_idx, self.kv_dim, k);
         block.values.write_slot(layer, slot_idx, self.kv_dim, v);
+        if let Some(qb) = &mut block.quest {
+            // Observe pre-FWHT unrotated key so Quest bounding boxes stay maximally selective
+            // even when paired with TurboQuant3.
+            qb.observe(layer, k);
+        }
         block.present[slot_idx] = true;
         Ok(())
+    }
+
+    /// Select sink + top-k middle logical block indices for `block_table` using Quest bounds.
+    /// Returns all logical block indices when Quest is disabled.
+    pub fn select_top_k_pages(
+        &self,
+        block_table: &[usize],
+        layer: usize,
+        q: &[f32],
+        sink_start: usize,
+        sink_recent: usize,
+        top_k_middle: usize,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        let n = block_table.len();
+        if !self.use_quest || n <= sink_start + sink_recent + top_k_middle {
+            out.extend(0..n);
+            return;
+        }
+        let mid_start = sink_start.min(n);
+        let mid_end = n.saturating_sub(sink_recent).max(mid_start);
+        out.extend(0..mid_start);
+        let mut scored: Vec<(f32, usize)> = (mid_start..mid_end)
+            .map(|bi| {
+                let score = self.pool[block_table[bi]]
+                    .quest
+                    .as_ref()
+                    .map_or(f32::INFINITY, |qb| qb.upper_bound_score(layer, q));
+                (score, bi)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for &(_, bi) in scored.iter().take(top_k_middle) {
+            out.push(bi);
+        }
+        out.extend(mid_end..n);
+        out.sort_unstable();
+        out.dedup();
     }
 
     /// Decode a cached K vector into `dst`.
@@ -1146,5 +1211,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn paged_kv_quest_with_turboquant3_finds_needle() {
+        let dim = 64usize;
+        let bs = 4usize;
+        let n_pages = 20usize;
+        let mut cache = PagedKvCache::new(1, dim, n_pages * bs, bs, KvPrecision::TurboQuant3)
+            .with_quest(true);
+        let mut bt = Vec::new();
+        for pos in 0..n_pages * bs {
+            let mut k = vec![0.05f32; dim];
+            if pos == 13 * bs + 2 {
+                k[19] = 15.0; // Needle in logical page 13.
+            }
+            let v = vec![0.1f32; dim];
+            cache.write_kv(&mut bt, 0, pos, &k, &v).unwrap();
+        }
+        let mut q = vec![0.0f32; dim];
+        q[19] = 1.0;
+        let mut sel = Vec::new();
+        cache.select_top_k_pages(&bt, 0, &q, 1, 2, 2, &mut sel);
+        assert!(sel.contains(&0), "start sink missing");
+        assert!(sel.contains(&13), "needle page 13 missed: {sel:?}");
+        assert!(sel.contains(&(n_pages - 1)) && sel.contains(&(n_pages - 2)), "recent sinks missing");
+        assert_eq!(sel.len(), 5);
     }
 }
