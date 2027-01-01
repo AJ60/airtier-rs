@@ -120,6 +120,24 @@ unsafe extern "C" {
         has_inj: i32,
         eps: f32,
     ) -> i32;
+    fn airtier_cuda_qwen4_moe_pinned_launch(
+        d_sg: *const c_void, ty_sg: i32,
+        d_su: *const c_void, ty_su: i32,
+        d_sd: *const c_void, ty_sd: i32,
+        sh_ffn: i32,
+        d_g_ptrs: *const *const c_void,
+        d_u_ptrs: *const *const c_void,
+        d_d_ptrs: *const *const c_void,
+        ty_g: i32, ty_u: i32, ty_d: i32,
+        n_gpu: i32, dim: i32, exp_ffn: i32,
+        d_x_buf: *mut c_void, d_work_buf: *mut c_void,
+        h_cur: *const f32,
+        copy_sh: i32, copy_gpu: i32,
+    ) -> i32;
+    fn airtier_cuda_qwen4_moe_pinned_sync(
+        n_gpu: i32, dim: i32,
+        h_sh_out: *mut f32, h_gpu_outs: *mut f32,
+    ) -> i32;
     fn airtier_cuda_qwen4_moe_pinned_dev(
         d_sg: *const c_void, ty_sg: i32,
         d_su: *const c_void, ty_su: i32,
@@ -139,6 +157,32 @@ unsafe extern "C" {
         h_gpu_outs: *mut f32,
     ) -> i32;
     fn airtier_cuda_qwen4_get_res(d_res: *const c_void, h_res_out: *mut f32, hc_dim: i32) -> i32;
+    fn airtier_cuda_graph_exec_destroy(exec: *mut c_void) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn airtier_cuda_qwen4_recurrent_layer_graph_dev(
+        hc_a_norm: *const c_void, hc_a_down: *const c_void, ty_a_down: i32,
+        hc_a_up: *const c_void, ty_a_up: i32,
+        g_qkvz_w: *const c_void, ty_qkvz: i32,
+        g_ba_w: *const c_void, ty_ba: i32,
+        g_out_w: *const c_void, ty_out: i32,
+        g_conv_w: *const c_void,
+        g_ssm_a: *const c_void,
+        g_ssm_dt: *const c_void,
+        g_ssm_norm: *const c_void,
+        d_ssm_state: *mut c_void,
+        d_conv_state: *mut c_void,
+        hc_f_norm: *const c_void, hc_f_down: *const c_void, ty_f_down: i32,
+        hc_f_up: *const c_void, ty_f_up: i32,
+        gate_w: *const c_void, ty_gate: i32, n_exp: i32,
+        d_work_buf: *mut c_void,
+        h_res_in: *const f32, h_res_out: *mut f32,
+        h_cur_out: *mut f32, h_inj_out: *mut f32,
+        h_logits_out: *mut f32,
+        dim: i32, n_hc: i32, lr: i32, n_k: i32, n_v: i32,
+        head_k: i32, conv_k: i32, eps: f32,
+        h_prev_sub: *const f32, h_prev_inj: *const f32, d_res_buf: *mut c_void,
+        io_graph_exec: *mut *mut c_void,
+    ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn airtier_cuda_qwen4_recurrent_layer_dev(
         hc_a_norm: *const c_void, hc_a_down: *const c_void, ty_a_down: i32,
@@ -385,6 +429,9 @@ struct CudaCache {
     d_up: Option<(DevPtr, usize)>,
     d_act: Option<(DevPtr, usize)>,
     d_qwen4_res: Option<(DevPtr, usize)>,
+    /// Per-layer captured CUDA Graphs for Qwen4 recurrent core, keyed by
+    /// `(d_res_buf, d_work_buf, hc_a_norm)` so reallocated buffers never replay stale ptrs.
+    qwen4_rec_graphs: HashMap<(usize, usize, usize), DevPtr>,
 }
 
 impl CudaCache {
@@ -618,6 +665,9 @@ impl CudaCache {
 
 impl Drop for CudaCache {
     fn drop(&mut self) {
+        for (_, exec) in self.qwen4_rec_graphs.drain() {
+            unsafe { airtier_cuda_graph_exec_destroy(exec.0) };
+        }
         for (_, (ptr, _)) in self.weights.drain() {
             unsafe { airtier_cuda_free(ptr.0) };
         }
@@ -686,6 +736,7 @@ impl CudaBackend {
                 d_up: None,
                 d_act: None,
                 d_qwen4_res: None,
+                qwen4_rec_graphs: HashMap::new(),
             }),
             device_count: count,
             layer_cache: Mutex::new(HashMap::new()),
@@ -1506,6 +1557,32 @@ impl ComputeBackend for CudaBackend {
         )
     }
 
+    fn try_qwen4_moe_pinned_launch(
+        &self,
+        shared: Option<(&[u8], GgmlType, &[u8], GgmlType, &[u8], GgmlType, usize)>,
+        experts: &[(&[u8], &[u8], &[u8])],
+        ty_g: GgmlType,
+        ty_u: GgmlType,
+        ty_d: GgmlType,
+        dim: usize,
+        exp_ffn: usize,
+        cur: &[f32],
+    ) -> bool {
+        CudaBackend::try_qwen4_moe_pinned_launch(
+            self, shared, experts, ty_g, ty_u, ty_d, dim, exp_ffn, cur,
+        )
+    }
+
+    fn try_qwen4_moe_pinned_sync(
+        &self,
+        n_gpu: usize,
+        dim: usize,
+        sh_out: Option<&mut [f32]>,
+        gpu_outs: &mut [f32],
+    ) -> bool {
+        CudaBackend::try_qwen4_moe_pinned_sync(self, n_gpu, dim, sh_out, gpu_outs)
+    }
+
     fn try_qwen4_moe_pinned(
         &self,
         shared: Option<(&[u8], GgmlType, &[u8], GgmlType, &[u8], GgmlType, usize, &mut [f32])>,
@@ -1790,6 +1867,84 @@ impl CudaBackend {
         }
     }
 
+    /// Launch shared expert + pre-pinned routed experts asynchronously on the CUDA stream.
+    /// Pair with `try_qwen4_moe_pinned_sync` after overlapping pure-CPU work.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_qwen4_moe_pinned_launch(
+        &self,
+        shared: Option<(&[u8], GgmlType, &[u8], GgmlType, &[u8], GgmlType, usize)>,
+        experts: &[(&[u8], &[u8], &[u8])],
+        ty_g: GgmlType,
+        ty_u: GgmlType,
+        ty_d: GgmlType,
+        dim: usize,
+        exp_ffn: usize,
+        cur: &[f32],
+    ) -> bool {
+        if self.trunk_cpu.load(Ordering::Relaxed) || experts.len() > 16 {
+            return false;
+        }
+        let Some(ty_gc) = ggml_to_cuda_ty(ty_g) else { return false; };
+        let Some(ty_uc) = ggml_to_cuda_ty(ty_u) else { return false; };
+        let Some(ty_dc) = ggml_to_cuda_ty(ty_d) else { return false; };
+        let Ok(_stream_guard) = GLOBAL_STREAM_LOCK.lock() else { return false; };
+        let Ok(mut cache) = self.cache.lock() else { return false; };
+
+        let (d_sg, ty_sg, d_su, ty_su, d_sd, ty_sd, sh_ffn, copy_sh) = match shared {
+            Some((sg, sgt, su, sut, sd, sdt, sf)) => {
+                let Some(sgc) = ggml_to_cuda_ty(sgt) else { return false; };
+                let Some(suc) = ggml_to_cuda_ty(sut) else { return false; };
+                let Some(sdc) = ggml_to_cuda_ty(sdt) else { return false; };
+                let Some(p_sg) = cache.get_or_upload(sg) else { return false; };
+                let Some(p_su) = cache.get_or_upload(su) else { return false; };
+                let Some(p_sd) = cache.get_or_upload(sd) else { return false; };
+                (p_sg as *const c_void, sgc, p_su as *const c_void, suc, p_sd as *const c_void, sdc, sf, 1i32)
+            }
+            None => (std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0i32),
+        };
+
+        let mut g_ptrs = [std::ptr::null::<c_void>(); 16];
+        let mut u_ptrs = [std::ptr::null::<c_void>(); 16];
+        let mut d_ptrs = [std::ptr::null::<c_void>(); 16];
+        for (i, &(gb, ub, db)) in experts.iter().enumerate() {
+            let Some((pg, _)) = cache.weights.get(&(gb.as_ptr() as usize)) else { return false; };
+            let Some((pu, _)) = cache.weights.get(&(ub.as_ptr() as usize)) else { return false; };
+            let Some((pd, _)) = cache.weights.get(&(db.as_ptr() as usize)) else { return false; };
+            g_ptrs[i] = pg.0 as *const c_void;
+            u_ptrs[i] = pu.0 as *const c_void;
+            d_ptrs[i] = pd.0 as *const c_void;
+        }
+        let max_ffn = sh_ffn.max(exp_ffn);
+        let x_bytes = dim * 4;
+        let work_bytes = (2 * max_ffn + if sh_ffn > 0 { dim } else { 0 } + experts.len() * (dim + exp_ffn)) * 4;
+        let Some((d_x, d_work)) = cache.ensure_scratch(x_bytes, work_bytes) else { return false; };
+        let copy_gpu = if experts.is_empty() { 0i32 } else { 1i32 };
+        let rc = unsafe {
+            airtier_cuda_qwen4_moe_pinned_launch(
+                d_sg, ty_sg, d_su, ty_su, d_sd, ty_sd, sh_ffn as i32,
+                g_ptrs.as_ptr(), u_ptrs.as_ptr(), d_ptrs.as_ptr(),
+                ty_gc, ty_uc, ty_dc,
+                experts.len() as i32, dim as i32, exp_ffn as i32,
+                d_x, d_work, cur.as_ptr(), copy_sh, copy_gpu,
+            )
+        };
+        rc == 0
+    }
+
+    pub fn try_qwen4_moe_pinned_sync(
+        &self,
+        n_gpu: usize,
+        dim: usize,
+        sh_out: Option<&mut [f32]>,
+        gpu_outs: &mut [f32],
+    ) -> bool {
+        let Ok(_stream_guard) = GLOBAL_STREAM_LOCK.lock() else { return false; };
+        let h_sh_ptr = sh_out.map_or(std::ptr::null_mut(), |s| s.as_mut_ptr());
+        let h_gpu_ptr = if n_gpu == 0 { std::ptr::null_mut() } else { gpu_outs.as_mut_ptr() };
+        let rc = unsafe { airtier_cuda_qwen4_moe_pinned_sync(n_gpu as i32, dim as i32, h_sh_ptr, h_gpu_ptr) };
+        rc == 0
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn try_qwen4_moe_pinned(
         &self,
@@ -2038,52 +2193,49 @@ impl CudaBackend {
             Some((s, i)) => (s.as_ptr(), i.as_ptr()),
             None => (std::ptr::null(), std::ptr::null()),
         };
-        let rc = unsafe {
-            airtier_cuda_qwen4_recurrent_layer_dev(
-                d_hc_a_norm,
-                d_hc_a_down,
-                ty_a_down,
-                d_hc_a_up,
-                ty_a_up,
-                d_qkvz_w,
-                ty_qkvz,
-                d_ba_w,
-                ty_ba,
-                d_out_w,
-                ty_out,
-                d_conv_w,
-                d_ssm_a,
-                d_ssm_dt,
-                d_ssm_norm,
-                d_ssm_state,
-                d_conv_state,
-                d_hc_f_norm,
-                d_hc_f_down,
-                ty_f_down,
-                d_hc_f_up,
-                ty_f_up,
-                d_gate_w,
-                ty_gate,
-                call.n_exp as i32,
-                d_work,
-                res_in_ptr,
-                res_out_ptr,
-                cur_out.as_mut_ptr(),
-                inj_out.as_mut_ptr(),
-                logits_out.as_mut_ptr(),
-                dim as i32,
-                n_hc as i32,
-                lr as i32,
-                n_k as i32,
-                n_v as i32,
-                head_k as i32,
-                conv_k as i32,
-                eps,
-                ps_ptr,
-                pi_ptr,
-                d_res_buf,
-            )
+        let use_graph = {
+            static G: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *G.get_or_init(|| std::env::var("AIRTIER_Q4_GRAPH").as_deref() != Ok("0"))
         };
+        let gkey = (d_res_buf as usize, d_work as usize, d_hc_a_norm as usize);
+        let mut graph_ptr: *mut c_void = if use_graph {
+            cache.qwen4_rec_graphs.get(&gkey).map_or(std::ptr::null_mut(), |p| p.0)
+        } else {
+            std::ptr::null_mut()
+        };
+        let rc = unsafe {
+            if use_graph {
+                airtier_cuda_qwen4_recurrent_layer_graph_dev(
+                    d_hc_a_norm, d_hc_a_down, ty_a_down, d_hc_a_up, ty_a_up,
+                    d_qkvz_w, ty_qkvz, d_ba_w, ty_ba, d_out_w, ty_out,
+                    d_conv_w, d_ssm_a, d_ssm_dt, d_ssm_norm, d_ssm_state, d_conv_state,
+                    d_hc_f_norm, d_hc_f_down, ty_f_down, d_hc_f_up, ty_f_up,
+                    d_gate_w, ty_gate, call.n_exp as i32,
+                    d_work, res_in_ptr, res_out_ptr,
+                    cur_out.as_mut_ptr(), inj_out.as_mut_ptr(), logits_out.as_mut_ptr(),
+                    dim as i32, n_hc as i32, lr as i32, n_k as i32, n_v as i32,
+                    head_k as i32, conv_k as i32, eps,
+                    ps_ptr, pi_ptr, d_res_buf,
+                    &mut graph_ptr,
+                )
+            } else {
+                airtier_cuda_qwen4_recurrent_layer_dev(
+                    d_hc_a_norm, d_hc_a_down, ty_a_down, d_hc_a_up, ty_a_up,
+                    d_qkvz_w, ty_qkvz, d_ba_w, ty_ba, d_out_w, ty_out,
+                    d_conv_w, d_ssm_a, d_ssm_dt, d_ssm_norm, d_ssm_state, d_conv_state,
+                    d_hc_f_norm, d_hc_f_down, ty_f_down, d_hc_f_up, ty_f_up,
+                    d_gate_w, ty_gate, call.n_exp as i32,
+                    d_work, res_in_ptr, res_out_ptr,
+                    cur_out.as_mut_ptr(), inj_out.as_mut_ptr(), logits_out.as_mut_ptr(),
+                    dim as i32, n_hc as i32, lr as i32, n_k as i32, n_v as i32,
+                    head_k as i32, conv_k as i32, eps,
+                    ps_ptr, pi_ptr, d_res_buf,
+                )
+            }
+        };
+        if use_graph && !graph_ptr.is_null() {
+            cache.qwen4_rec_graphs.entry(gkey).or_insert(DevPtr(graph_ptr));
+        }
         if rc == 0 {
             cache.gdp_mark_dirty(&*call.ssm_state);
             cache.gdp_mark_dirty(&*call.conv_state);

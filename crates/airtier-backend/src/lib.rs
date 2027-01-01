@@ -821,6 +821,33 @@ pub trait ComputeBackend: Send + Sync {
         None
     }
 
+    /// Launch shared + pre-pinned routed experts asynchronously (pair with `_sync`).
+    #[allow(clippy::too_many_arguments)]
+    fn try_qwen4_moe_pinned_launch(
+        &self,
+        _shared: Option<(&[u8], GgmlType, &[u8], GgmlType, &[u8], GgmlType, usize)>,
+        _experts: &[(&[u8], &[u8], &[u8])],
+        _ty_g: GgmlType,
+        _ty_u: GgmlType,
+        _ty_d: GgmlType,
+        _dim: usize,
+        _exp_ffn: usize,
+        _cur: &[f32],
+    ) -> bool {
+        false
+    }
+
+    /// Synchronize and copy out results from `try_qwen4_moe_pinned_launch`.
+    fn try_qwen4_moe_pinned_sync(
+        &self,
+        _n_gpu: usize,
+        _dim: usize,
+        _sh_out: Option<&mut [f32]>,
+        _gpu_outs: &mut [f32],
+    ) -> bool {
+        false
+    }
+
     /// Batched single-sync CUDA launcher for `qwen4exp` shared + VRAM-pinned SwiGLU experts.
     #[allow(clippy::too_many_arguments)]
     fn try_qwen4_moe_pinned(

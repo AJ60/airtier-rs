@@ -4245,7 +4245,7 @@ __global__ void k_qwen4_q4_k_dn_batch(
     }
 }
 
-int airtier_cuda_qwen4_moe_pinned_dev(
+int airtier_cuda_qwen4_moe_pinned_launch(
     const void* d_sg, int ty_sg,
     const void* d_su, int ty_su,
     const void* d_sd, int ty_sd,
@@ -4260,8 +4260,8 @@ int airtier_cuda_qwen4_moe_pinned_dev(
     void* d_x_buf,
     void* d_work_buf,
     const float* h_cur,
-    float* h_sh_out,
-    float* h_gpu_outs
+    int copy_sh,
+    int copy_gpu
 ) {
     if (n_gpu > 16) return -1;
     float* d_x = (float*)d_x_buf;
@@ -4273,8 +4273,6 @@ int airtier_cuda_qwen4_moe_pinned_dev(
     float* d_gpu_outs = d_sh_out + (sh_ffn > 0 ? dim : 0);
     float* d_inter = d_gpu_outs + (size_t)n_gpu * dim;
 
-    bool copy_sh = sh_ffn > 0 && h_sh_out != nullptr;
-    bool copy_gpu = n_gpu > 0 && h_gpu_outs != nullptr;
     size_t in_bytes = (size_t)dim * sizeof(float);
     size_t out_floats = (copy_sh ? (size_t)dim : 0) + (copy_gpu ? (size_t)n_gpu * dim : 0);
     ensure_stream_and_pinned(in_bytes, out_floats * sizeof(float));
@@ -4323,9 +4321,23 @@ int airtier_cuda_qwen4_moe_pinned_dev(
             return -4;
         }
     }
+    // Kick WDDM on Windows so the command buffer flushes to the GPU immediately
+    // instead of waiting until cudaStreamSynchronize() after CPU MoE completes.
+    (void)cudaStreamQuery(g_stream);
+    return 0;
+}
+
+int airtier_cuda_qwen4_moe_pinned_sync(
+    int n_gpu,
+    int dim,
+    float* h_sh_out,
+    float* h_gpu_outs
+) {
     if (cudaStreamSynchronize(g_stream) != cudaSuccess) {
         return -5;
     }
+    bool copy_sh = h_sh_out != nullptr;
+    bool copy_gpu = n_gpu > 0 && h_gpu_outs != nullptr;
     if (copy_sh) {
         memcpy(h_sh_out, g_h_out, (size_t)dim * sizeof(float));
     }
@@ -4333,6 +4345,37 @@ int airtier_cuda_qwen4_moe_pinned_dev(
         memcpy(h_gpu_outs, g_h_out + (copy_sh ? (size_t)dim : 0), (size_t)n_gpu * dim * sizeof(float));
     }
     return 0;
+}
+
+int airtier_cuda_qwen4_moe_pinned_dev(
+    const void* d_sg, int ty_sg,
+    const void* d_su, int ty_su,
+    const void* d_sd, int ty_sd,
+    int sh_ffn,
+    const void* const* d_g_ptrs,
+    const void* const* d_u_ptrs,
+    const void* const* d_d_ptrs,
+    int ty_g, int ty_u, int ty_d,
+    int n_gpu,
+    int dim,
+    int exp_ffn,
+    void* d_x_buf,
+    void* d_work_buf,
+    const float* h_cur,
+    float* h_sh_out,
+    float* h_gpu_outs
+) {
+    int copy_sh = (sh_ffn > 0 && h_sh_out != nullptr) ? 1 : 0;
+    int copy_gpu = (n_gpu > 0 && h_gpu_outs != nullptr) ? 1 : 0;
+    int rc = airtier_cuda_qwen4_moe_pinned_launch(
+        d_sg, ty_sg, d_su, ty_su, d_sd, ty_sd, sh_ffn,
+        d_g_ptrs, d_u_ptrs, d_d_ptrs, ty_g, ty_u, ty_d,
+        n_gpu, dim, exp_ffn, d_x_buf, d_work_buf, h_cur, copy_sh, copy_gpu
+    );
+    if (rc != 0) return rc;
+    return airtier_cuda_qwen4_moe_pinned_sync(
+        n_gpu, dim, copy_sh ? h_sh_out : nullptr, copy_gpu ? h_gpu_outs : nullptr
+    );
 }
 
 // ============================================================================
@@ -4581,11 +4624,12 @@ int airtier_cuda_qwen4_get_res(const void* d_res, float* h_res_out, int hc_dim) 
     return 0;
 }
 
-// Fused single-sync recurrent layer:
-//   HC-attn mix -> GDN step -> device hc_combine -> HC-ffn mix.
-// Keeps `res_hc` on device between stages; if h_res_in==nullptr reuses persistent `g_qwen4_res`
-// (applying optional h_prev_sub/h_prev_inj combine first), and if h_res_out==nullptr skips D2H!
-int airtier_cuda_qwen4_recurrent_layer_dev(
+int airtier_cuda_graph_exec_destroy(void* exec) {
+    if (exec == nullptr) return 0;
+    return cudaGraphExecDestroy((cudaGraphExec_t)exec) == cudaSuccess ? 0 : -1;
+}
+
+static int qwen4_recurrent_core_launch(
     const void* hc_a_norm, const void* hc_a_down, int ty_a_down, const void* hc_a_up, int ty_a_up,
     const void* g_qkvz_w, int ty_qkvz,
     const void* g_ba_w, int ty_ba,
@@ -4594,13 +4638,11 @@ int airtier_cuda_qwen4_recurrent_layer_dev(
     void* d_ssm_state, void* d_conv_state,
     const void* hc_f_norm, const void* hc_f_down, int ty_f_down, const void* hc_f_up, int ty_f_up,
     const void* gate_w, int ty_gate, int n_exp,
-    void* d_work_buf,
-    const float* h_res_in, float* h_res_out, float* h_cur_out, float* h_inj_out,
-    float* h_logits_out,
-    int dim, int n_hc, int lr, int n_k, int n_v, int head_k, int conv_k, float eps,
-    const float* h_prev_sub, const float* h_prev_inj, void* d_res_buf
+    float* d_res, float* d_xn, float* d_gate, float* d_lo, float* d_mixed,
+    float* d_inj_a, float* d_inj_f, float* d_qkvz, float* d_ba,
+    float* d_qkv_conv, float* d_y_norm, float* d_sub, float* d_logits,
+    int dim, int n_hc, int lr, int n_k, int n_v, int head_k, int conv_k, float eps
 ) {
-    if (head_k != 128) return -1;
     int hc_dim = dim * n_hc;
     int rows_d = lr + n_hc;
     float inv_hc = 1.0f / (float)n_hc;
@@ -4608,29 +4650,6 @@ int airtier_cuda_qwen4_recurrent_layer_dev(
     int value_dim = head_k * n_v;
     int conv_ch = key_dim * 2 + value_dim;
     int qkvz_rows = conv_ch + value_dim;
-
-    float* d_xn = ((float*)d_work_buf) + hc_dim;
-    float* d_gate = d_xn + hc_dim;
-    float* d_lo = d_gate + hc_dim;
-    float* d_mixed = d_lo + rows_d;
-    float* d_inj_a = d_mixed + dim;
-    float* d_inj_f = d_inj_a + n_hc;
-    float* d_qkvz = d_inj_f + n_hc;
-    float* d_ba = d_qkvz + qkvz_rows;
-    float* d_qkv_conv = d_ba + 2 * n_v;
-    float* d_y_norm = d_qkv_conv + conv_ch;
-    float* d_sub = d_y_norm + value_dim;
-    float* d_logits = d_sub + dim;
-
-    bool copy_res_out = (h_res_out != nullptr);
-    size_t in_bytes = (h_res_in != nullptr) ? (size_t)hc_dim * sizeof(float)
-                    : (h_prev_sub != nullptr ? (size_t)(dim + n_hc) * sizeof(float) : 0);
-    size_t out_bytes = ((copy_res_out ? (size_t)hc_dim : 0) + dim + n_hc + n_exp) * sizeof(float);
-    ensure_stream_and_pinned(in_bytes, out_bytes);
-    float* d_res = (float*)d_res_buf;
-    if (qwen4_load_res_in(d_res, h_res_in, h_prev_sub, h_prev_inj, d_sub, d_inj_a, dim, n_hc) != 0) {
-        return -1;
-    }
 
     // Stage 1: HC-attn mix -> d_mixed (cur), d_inj_a.
     k_qwen4_grouped_rmsnorm<<<n_hc, 256, 0, g_stream>>>(d_res, (const float*)hc_a_norm, d_xn, dim, eps);
@@ -4673,6 +4692,108 @@ int airtier_cuda_qwen4_recurrent_layer_dev(
 
     // Stage 5: MoE router logits from d_mixed (cur_moe).
     if (airtier_cuda_matvec_dev_no_host(gate_w, ty_gate, d_mixed, d_logits, n_exp, dim) != 0) return -2;
+    return 0;
+}
+
+// Fused single-sync recurrent layer:
+//   HC-attn mix -> GDN step -> device hc_combine -> HC-ffn mix.
+// Keeps `res_hc` on device between stages; if h_res_in==nullptr reuses persistent `d_res_buf`
+// (applying optional h_prev_sub/h_prev_inj combine first), and if h_res_out==nullptr skips D2H!
+// When `io_graph_exec != nullptr`, captures the pure-device core once into a CUDA Graph.
+int airtier_cuda_qwen4_recurrent_layer_graph_dev(
+    const void* hc_a_norm, const void* hc_a_down, int ty_a_down, const void* hc_a_up, int ty_a_up,
+    const void* g_qkvz_w, int ty_qkvz,
+    const void* g_ba_w, int ty_ba,
+    const void* g_out_w, int ty_out,
+    const void* g_conv_w, const void* g_ssm_a, const void* g_ssm_dt, const void* g_ssm_norm,
+    void* d_ssm_state, void* d_conv_state,
+    const void* hc_f_norm, const void* hc_f_down, int ty_f_down, const void* hc_f_up, int ty_f_up,
+    const void* gate_w, int ty_gate, int n_exp,
+    void* d_work_buf,
+    const float* h_res_in, float* h_res_out, float* h_cur_out, float* h_inj_out,
+    float* h_logits_out,
+    int dim, int n_hc, int lr, int n_k, int n_v, int head_k, int conv_k, float eps,
+    const float* h_prev_sub, const float* h_prev_inj, void* d_res_buf,
+    void** io_graph_exec
+) {
+    if (head_k != 128) return -1;
+    int hc_dim = dim * n_hc;
+    int rows_d = lr + n_hc;
+    int key_dim = head_k * n_k;
+    int value_dim = head_k * n_v;
+    int conv_ch = key_dim * 2 + value_dim;
+    int qkvz_rows = conv_ch + value_dim;
+
+    float* d_xn = ((float*)d_work_buf) + hc_dim;
+    float* d_gate = d_xn + hc_dim;
+    float* d_lo = d_gate + hc_dim;
+    float* d_mixed = d_lo + rows_d;
+    float* d_inj_a = d_mixed + dim;
+    float* d_inj_f = d_inj_a + n_hc;
+    float* d_qkvz = d_inj_f + n_hc;
+    float* d_ba = d_qkvz + qkvz_rows;
+    float* d_qkv_conv = d_ba + 2 * n_v;
+    float* d_y_norm = d_qkv_conv + conv_ch;
+    float* d_sub = d_y_norm + value_dim;
+    float* d_logits = d_sub + dim;
+
+    bool copy_res_out = (h_res_out != nullptr);
+    size_t in_bytes = (h_res_in != nullptr) ? (size_t)hc_dim * sizeof(float)
+                    : (h_prev_sub != nullptr ? (size_t)(dim + n_hc) * sizeof(float) : 0);
+    size_t out_bytes = ((copy_res_out ? (size_t)hc_dim : 0) + dim + n_hc + n_exp) * sizeof(float);
+    ensure_stream_and_pinned(in_bytes, out_bytes);
+    float* d_res = (float*)d_res_buf;
+    if (qwen4_load_res_in(d_res, h_res_in, h_prev_sub, h_prev_inj, d_sub, d_inj_a, dim, n_hc) != 0) {
+        return -1;
+    }
+
+    bool graph_done = false;
+    if (io_graph_exec != nullptr && *io_graph_exec != nullptr) {
+        if (cudaGraphLaunch((cudaGraphExec_t)(*io_graph_exec), g_stream) == cudaSuccess) {
+            graph_done = true;
+        }
+    } else if (io_graph_exec != nullptr) {
+        if (cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            int lrc = qwen4_recurrent_core_launch(
+                hc_a_norm, hc_a_down, ty_a_down, hc_a_up, ty_a_up,
+                g_qkvz_w, ty_qkvz, g_ba_w, ty_ba, g_out_w, ty_out,
+                g_conv_w, g_ssm_a, g_ssm_dt, g_ssm_norm, d_ssm_state, d_conv_state,
+                hc_f_norm, hc_f_down, ty_f_down, hc_f_up, ty_f_up,
+                gate_w, ty_gate, n_exp,
+                d_res, d_xn, d_gate, d_lo, d_mixed, d_inj_a, d_inj_f,
+                d_qkvz, d_ba, d_qkv_conv, d_y_norm, d_sub, d_logits,
+                dim, n_hc, lr, n_k, n_v, head_k, conv_k, eps
+            );
+            cudaGraph_t graph = nullptr;
+            if (cudaStreamEndCapture(g_stream, &graph) == cudaSuccess && lrc == 0 && graph != nullptr) {
+                cudaGraphExec_t exec = nullptr;
+                if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
+                    *io_graph_exec = (void*)exec;
+                    if (cudaGraphLaunch(exec, g_stream) == cudaSuccess) {
+                        graph_done = true;
+                    }
+                }
+                cudaGraphDestroy(graph);
+            } else {
+                if (graph != nullptr) cudaGraphDestroy(graph);
+                if (lrc != 0) return lrc;
+            }
+        }
+    }
+
+    if (!graph_done) {
+        int lrc = qwen4_recurrent_core_launch(
+            hc_a_norm, hc_a_down, ty_a_down, hc_a_up, ty_a_up,
+            g_qkvz_w, ty_qkvz, g_ba_w, ty_ba, g_out_w, ty_out,
+            g_conv_w, g_ssm_a, g_ssm_dt, g_ssm_norm, d_ssm_state, d_conv_state,
+            hc_f_norm, hc_f_down, ty_f_down, hc_f_up, ty_f_up,
+            gate_w, ty_gate, n_exp,
+            d_res, d_xn, d_gate, d_lo, d_mixed, d_inj_a, d_inj_f,
+            d_qkvz, d_ba, d_qkv_conv, d_y_norm, d_sub, d_logits,
+            dim, n_hc, lr, n_k, n_v, head_k, conv_k, eps
+        );
+        if (lrc != 0) return lrc;
+    }
 
     size_t roff = 0;
     if (copy_res_out) {
@@ -4692,6 +4813,33 @@ int airtier_cuda_qwen4_recurrent_layer_dev(
     memcpy(h_inj_out, g_h_out + roff + dim, (size_t)n_hc * sizeof(float));
     memcpy(h_logits_out, g_h_out + roff + dim + n_hc, (size_t)n_exp * sizeof(float));
     return 0;
+}
+
+int airtier_cuda_qwen4_recurrent_layer_dev(
+    const void* hc_a_norm, const void* hc_a_down, int ty_a_down, const void* hc_a_up, int ty_a_up,
+    const void* g_qkvz_w, int ty_qkvz,
+    const void* g_ba_w, int ty_ba,
+    const void* g_out_w, int ty_out,
+    const void* g_conv_w, const void* g_ssm_a, const void* g_ssm_dt, const void* g_ssm_norm,
+    void* d_ssm_state, void* d_conv_state,
+    const void* hc_f_norm, const void* hc_f_down, int ty_f_down, const void* hc_f_up, int ty_f_up,
+    const void* gate_w, int ty_gate, int n_exp,
+    void* d_work_buf,
+    const float* h_res_in, float* h_res_out, float* h_cur_out, float* h_inj_out,
+    float* h_logits_out,
+    int dim, int n_hc, int lr, int n_k, int n_v, int head_k, int conv_k, float eps,
+    const float* h_prev_sub, const float* h_prev_inj, void* d_res_buf
+) {
+    return airtier_cuda_qwen4_recurrent_layer_graph_dev(
+        hc_a_norm, hc_a_down, ty_a_down, hc_a_up, ty_a_up,
+        g_qkvz_w, ty_qkvz, g_ba_w, ty_ba, g_out_w, ty_out,
+        g_conv_w, g_ssm_a, g_ssm_dt, g_ssm_norm, d_ssm_state, d_conv_state,
+        hc_f_norm, hc_f_down, ty_f_down, hc_f_up, ty_f_up,
+        gate_w, ty_gate, n_exp, d_work_buf,
+        h_res_in, h_res_out, h_cur_out, h_inj_out, h_logits_out,
+        dim, n_hc, lr, n_k, n_v, head_k, conv_k, eps,
+        h_prev_sub, h_prev_inj, d_res_buf, nullptr
+    );
 }
 
 // ============================================================================

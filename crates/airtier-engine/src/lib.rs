@@ -1274,6 +1274,7 @@ pub struct NemochonkEngine<'a, B: ComputeBackend> {
     exp_vram_total: u64,
     exp_vram_pinned: usize,
     exp_vram_swaps: u64,
+    exp_swaps_this_tok: usize,
     /// Enable pinning once the trunk & `output.weight` have finished uploading at pos == 0.
     trunk_warmed: bool,
     /// Set when a persistent expert-heat cache was loaded and awaits post-trunk pre-pinning.
@@ -1620,6 +1621,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             exp_vram_total: 0,
             exp_vram_pinned: 0,
             exp_vram_swaps: 0,
+            exp_swaps_this_tok: 0,
             trunk_warmed: false,
             warm_pending: false,
             batch_snaps: Vec::new(),
@@ -2338,6 +2340,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         pos: usize,
     ) -> Result<Vec<f32>, EngineError> {
         let prof = profile_nemo();
+        self.exp_swaps_this_tok = 0;
         let t_total = std::time::Instant::now();
         let t_tele = t_total;
         let (mut ms_gdp, mut ms_mqa, mut ms_dense, mut ms_moe) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -2608,6 +2611,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let mut sub_outs: Vec<Vec<f32>> = (0..nb).map(|_| vec![0.0f32; dim]).collect();
 
         let prof = profile_nemo();
+        self.exp_swaps_this_tok = 0;
         let t_tot = std::time::Instant::now();
         let (mut ms_gdp, mut ms_mqa, mut ms_dn, mut ms_moe) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
 
@@ -3728,7 +3732,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             return false;
         }
         let margin = swap_margin();
-        if margin == 0 {
+        if margin == 0 || self.exp_swaps_this_tok >= max_swaps_per_tok() {
             return false;
         }
         let cand_hits = self.expert_hits[layer][eid];
@@ -3777,6 +3781,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             if self.backend.cache_weight_if_fits(dn_s) {
                 self.mark_expert_pinned(layer, eid);
                 self.exp_vram_swaps += 1;
+                self.exp_swaps_this_tok += 1;
                 return true;
             }
             self.backend.free_weight(up_s);
@@ -3830,6 +3835,17 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
 fn debug_nemo() -> bool {
     static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DEBUG.get_or_init(|| std::env::var_os("AIRTIER_DEBUG_NEMO").is_some())
+}
+
+#[inline]
+fn max_swaps_per_tok() -> usize {
+    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("AIRTIER_MAX_SWAPS_PER_TOK")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(1)
+    })
 }
 
 #[inline]
