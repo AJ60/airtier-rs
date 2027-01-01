@@ -493,6 +493,17 @@ fn main() -> Result<()> {
             if system.is_some() && !chat {
                 anyhow::bail!("--system requires --chat");
             }
+            // Safe upper bound on KV capacity (prompt UTF-8 byte len >= BPE token count).
+            // PagedKvCache allocates physical blocks lazily so short prompts pay zero extra RAM.
+            let sys_len = system.as_deref().map_or(0, |s| s.len() + 64);
+            let kv_cap = (max_tokens + 2048)
+                .max(prompt.len() + sys_len + max_tokens + 256)
+                .max(
+                    std::env::var("AIRTIER_MAX_CTX")
+                        .ok()
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(0),
+                );
             if backend == "cuda" || backend == "auto" {
                 #[cfg(feature = "cuda")]
                 {
@@ -522,7 +533,7 @@ fn main() -> Result<()> {
                         if is_nemochonk {
                             configure_auto_threads("nemochonk");
                             let mut engine =
-                                NemochonkEngine::new(&gguf, cuda, max_tokens + 2048, kv_precision, Some(path.clone()), 1_500_000_000)?;
+                                NemochonkEngine::new(&gguf, cuda, kv_cap, kv_precision, Some(path.clone()), 1_500_000_000)?;
                             let cache_path = NemochonkEngine::<CpuBackend>::default_expert_cache_path(&path);
                             if let Ok(loaded) = engine.load_expert_heat_cache(&cache_path) {
                                 if loaded > 0 {
@@ -537,7 +548,7 @@ fn main() -> Result<()> {
                                 None
                             };
                             if let Some(ref mg) = mtp_gguf {
-                                engine.attach_mtp(mg, max_tokens + 2048, kv_precision)?;
+                                engine.attach_mtp(mg, kv_cap, kv_precision)?;
                             }
                             let tokenizer =
                                 GgufTokenizer::from_gguf(&gguf, engine.config());
@@ -572,7 +583,7 @@ fn main() -> Result<()> {
                             let mut engine = Qwen4ExpEngine::new(
                                 &gguf,
                                 cuda,
-                                max_tokens + 2048,
+                                kv_cap,
                                 kv_precision,
                             )?;
                             log_cuda_init(engine.backend(), &path);
@@ -605,7 +616,7 @@ fn main() -> Result<()> {
                             let mut engine = Qwen35Engine::new(
                                 &gguf,
                                 cuda,
-                                max_tokens + 2048,
+                                kv_cap,
                                 kv_precision,
                             )?;
                             log_cuda_init(&engine.backend, &path);
@@ -633,7 +644,7 @@ fn main() -> Result<()> {
                             let mut engine = TransformerEngine::new(
                                 &gguf,
                                 cuda,
-                                max_tokens + 2048,
+                                kv_cap,
                                 kv_precision,
                             )?;
                             log_cuda_init(&engine.backend, &path);
@@ -677,7 +688,7 @@ fn main() -> Result<()> {
                 let mut engine = NemochonkEngine::new(
                     &gguf,
                     CpuBackend::new(),
-                    max_tokens + 2048,
+                    kv_cap,
                     kv_precision,
                     Some(path.clone()),
                     1_500_000_000,
@@ -690,7 +701,7 @@ fn main() -> Result<()> {
                     None
                 };
                 if let Some(ref mg) = mtp_gguf {
-                    engine.attach_mtp(mg, max_tokens + 2048, kv_precision)?;
+                    engine.attach_mtp(mg, kv_cap, kv_precision)?;
                 }
                 let tokenizer = GgufTokenizer::from_gguf(&gguf, engine.config());
                 let prompt = if chat {
@@ -719,7 +730,7 @@ fn main() -> Result<()> {
                 let mut engine = Qwen4ExpEngine::new(
                     &gguf,
                     CpuBackend::new(),
-                    max_tokens + 2048,
+                    kv_cap,
                     kv_precision,
                 )?;
                 let tokenizer = GgufTokenizer::from_gguf(&gguf, engine.config());
@@ -749,7 +760,7 @@ fn main() -> Result<()> {
                 let mut engine = Qwen35Engine::new(
                     &gguf,
                     CpuBackend::new(),
-                    max_tokens + 2048,
+                    kv_cap,
                     kv_precision,
                 )?;
                 let tokenizer = GgufTokenizer::from_gguf(&gguf, engine.config());
@@ -774,7 +785,7 @@ fn main() -> Result<()> {
                 let mut engine = TransformerEngine::new(
                     &gguf,
                     CpuBackend::new(),
-                    max_tokens + 2048,
+                    kv_cap,
                     kv_precision,
                 )?;
                 let tokenizer = GgufTokenizer::from_gguf(&gguf, &engine.config);
