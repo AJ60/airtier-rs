@@ -1440,7 +1440,12 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         let mut gpu_slots = [0usize; 16];
         let mut n_cpu = 0usize;
         let mut n_gpu = 0usize;
+        // Always reserve VRAM for `lm_head` before pinning experts (otherwise prefill batch
+        // pinning steals `lm_head`'s ~400 MiB and drops decode `lm` from 4.4ms GPU to 80ms CPU).
         let can_pin = self.tokens_seen >= 1 && std::env::var("AIRTIER_Q4_PIN").as_deref() != Ok("0");
+        if can_pin {
+            let _ = self.backend.cache_weight_if_fits(self.lm_head.data);
+        }
         let exp_bytes = gs + us + ds;
         // CudaBackend::new_auto already keeps a 256 MiB OS/driver headroom; retain a small
         // scratch margin here so ~130 extra hot experts fit in VRAM instead of idling.
@@ -1771,6 +1776,315 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         }
         if let Some(tp) = t_post {
             self.prof_moe_post_ns += tp.elapsed().as_nanos();
+        }
+        Ok(())
+    }
+
+    /// Batched MoE across `nb` tokens at `layer`: evaluates every touched routed expert **once**
+    /// across all tokens that select it (`group_routes_by_expert`), dramatically cutting RAM
+    /// bandwidth on prefill and `ngram` verify batches.
+    fn run_moe_batch(
+        &mut self,
+        layer: usize,
+        curs: &[Vec<f32>],
+        router_logits: &mut [Vec<f32>],
+        logits_ready: &[bool],
+        outs: &mut [Vec<f32>],
+    ) -> Result<(), EngineError> {
+        let nb = curs.len();
+        if nb == 0 {
+            return Ok(());
+        }
+        let dim = self.qcfg.dim;
+        let n_exp = self.qcfg.expert_count;
+        let top_k = self.qcfg.expert_used_count.min(16);
+        let exp_ffn = self.qcfg.expert_ffn_dim;
+        let sh_ffn = self.qcfg.shared_ffn_dim;
+        let w_scale = self.qcfg.expert_weights_scale;
+        let lc = &self.layer_cache[layer];
+
+        let mut routes: Vec<(usize, usize, f32)> = Vec::with_capacity(nb * top_k);
+        for t in 0..nb {
+            if !logits_ready[t] {
+                let rb = lc.gate_inp;
+                self.backend
+                    .matvec(rb.data, rb.ty, n_exp, dim, &curs[t], &mut router_logits[t])
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+            }
+            self.backend.softmax(&mut router_logits[t]);
+            let mut top = [(0usize, f32::NEG_INFINITY); 16];
+            for (i, &v) in router_logits[t].iter().enumerate() {
+                if v > top[top_k - 1].1 {
+                    top[top_k - 1] = (i, v);
+                    let mut j = top_k - 1;
+                    while j > 0 && top[j].1 > top[j - 1].1 {
+                        top.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
+            }
+            let w_sum: f32 = top[..top_k].iter().map(|&(_, w)| w).sum::<f32>().max(1e-6);
+            for &(eid, w) in &top[..top_k] {
+                routes.push((t, eid, (w / w_sum) * w_scale));
+            }
+        }
+
+        let grouped = group_routes_by_expert(&routes);
+        let gb = lc.gate_exps.data;
+        let gt = lc.gate_exps.ty;
+        let ub = lc.up_exps.data;
+        let ut = lc.up_exps.ty;
+        let db = lc.down_exps.data;
+        let dt = lc.down_exps.ty;
+        let gs = gb.len() / n_exp;
+        let us = ub.len() / n_exp;
+        let ds = db.len() / n_exp;
+        let sh_gate = lc.sh_gate;
+        let sh_up = lc.sh_up;
+        let sh_down = lc.sh_down;
+        let sh_gate_inp = lc.sh_gate_inp;
+
+        // Update heat and pin hot experts into spare VRAM (same budget/reserve rules as `run_moe`).
+        // Always reserve VRAM for `lm_head` before pinning experts (otherwise prefill batch
+        // pinning steals `lm_head`'s ~400 MiB and drops decode `lm` from 4.4ms GPU to 80ms CPU).
+        let can_pin = self.tokens_seen >= 1 && std::env::var("AIRTIER_Q4_PIN").as_deref() != Ok("0");
+        if can_pin {
+            let _ = self.backend.cache_weight_if_fits(self.lm_head.data);
+        }
+        let exp_bytes = gs + us + ds;
+        const VRAM_RESERVE: usize = 32 * 1024 * 1024;
+        let expert_limit: usize = std::env::var("AIRTIER_EXPERT_LIMIT")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(usize::MAX);
+        for (eid, tw) in &grouped {
+            let eid = *eid;
+            if eid >= n_exp {
+                continue;
+            }
+            let h = self.exp_heat[layer][eid].saturating_add(tw.len() as u32);
+            self.exp_heat[layer][eid] = h;
+            if !self.exp_pinned[layer][eid]
+                && can_pin
+                && h >= 2
+                && self.exp_pinned_count < expert_limit
+                && self.backend.remaining_vram_bytes() >= exp_bytes + VRAM_RESERVE
+            {
+                let g_ok = self.backend.cache_weight_if_fits(&gb[eid * gs..(eid + 1) * gs]);
+                let u_ok = g_ok && self.backend.cache_weight_if_fits(&ub[eid * us..(eid + 1) * us]);
+                let d_ok = u_ok && self.backend.cache_weight_if_fits(&db[eid * ds..(eid + 1) * ds]);
+                if d_ok {
+                    self.exp_pinned[layer][eid] = true;
+                    self.exp_pinned_list[layer].push(eid);
+                    self.exp_pinned_count += 1;
+                } else {
+                    if g_ok {
+                        self.backend.free_weight(&gb[eid * gs..(eid + 1) * gs]);
+                    }
+                    if u_ok {
+                        self.backend.free_weight(&ub[eid * us..(eid + 1) * us]);
+                    }
+                }
+            }
+        }
+
+        // Partition unique experts into VRAM-pinned (GPU) vs cold (CPU grouped).
+        let mut cold_experts: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
+        let mut per_tok_gpu: Vec<Vec<(usize, f32)>> = vec![Vec::new(); nb];
+        for (eid, tw) in grouped {
+            if eid < n_exp && self.exp_pinned[layer][eid] {
+                for &(t, w) in &tw {
+                    per_tok_gpu[t].push((eid, w));
+                }
+            } else {
+                cold_experts.push((eid, tw));
+            }
+        }
+
+        // Pre-quantize each token's activation once to Q8_K.
+        let mut q8k_curs: Vec<iq_quants::Q8KRow> = (0..nb)
+            .map(|_| iq_quants::Q8KRow::with_capacity_cols(dim))
+            .collect();
+        for t in 0..nb {
+            iq_quants::quantize_row_q8_k_into(&curs[t], &mut q8k_curs[t]);
+        }
+
+        for out in outs.iter_mut() {
+            out.fill(0.0);
+        }
+
+        let shared_meta = match (sh_gate, sh_up, sh_down) {
+            (Some(sg), Some(su), Some(sd)) => {
+                Some((sg.data, sg.ty, su.data, su.ty, sd.data, sd.ty, sh_ffn))
+            }
+            _ => None,
+        };
+        let has_shared = shared_meta.is_some();
+
+        // Kick off token 0's shared + VRAM-pinned experts asynchronously BEFORE CPU cold_experts
+        // so GPU compute overlaps with the parallel CPU cold-expert sweep.
+        let mut gpu_slices0 = [(&[][..], &[][..], &[][..]); 16];
+        let n_gpu0 = per_tok_gpu[0].len().min(16);
+        for (i, &(eid, _)) in per_tok_gpu[0].iter().take(n_gpu0).enumerate() {
+            gpu_slices0[i] = (
+                &gb[eid * gs..(eid + 1) * gs],
+                &ub[eid * us..(eid + 1) * us],
+                &db[eid * ds..(eid + 1) * ds],
+            );
+        }
+        let gpu_launched0 = self.backend.try_qwen4_moe_pinned_launch(
+            shared_meta,
+            &gpu_slices0[..n_gpu0],
+            gt,
+            ut,
+            dt,
+            dim,
+            exp_ffn,
+            &curs[0],
+        );
+
+        // Evaluate each touched COLD routed expert once in parallel across all routed tokens.
+        let partials: Vec<Vec<(usize, f32, Vec<f32>)>> = cold_experts
+            .par_iter()
+            .map(|(eid, tok_weights)| {
+                let g_slice = &gb[*eid * gs..(*eid + 1) * gs];
+                let u_slice = &ub[*eid * us..(*eid + 1) * us];
+                let d_slice = &db[*eid * ds..(*eid + 1) * ds];
+                let mut g = vec![0.0f32; exp_ffn];
+                let mut u = vec![0.0f32; exp_ffn];
+                let mut qrow = iq_quants::Q8KRow::with_capacity_cols(exp_ffn);
+                let mut res = Vec::with_capacity(tok_weights.len());
+                for &(t, w) in tok_weights {
+                    let _ = airtier_backend::matvec_q8k_serial(
+                        g_slice, gt, exp_ffn, dim, &curs[t], &q8k_curs[t], &mut g,
+                    );
+                    let _ = airtier_backend::matvec_q8k_serial(
+                        u_slice, ut, exp_ffn, dim, &curs[t], &q8k_curs[t], &mut u,
+                    );
+                    for i in 0..exp_ffn {
+                        g[i] = silu(g[i]) * u[i];
+                    }
+                    iq_quants::quantize_row_q8_k_into(&g, &mut qrow);
+                    let mut eo = vec![0.0f32; dim];
+                    let _ = airtier_backend::matvec_q8k_serial(
+                        d_slice, dt, dim, exp_ffn, &g, &qrow, &mut eo,
+                    );
+                    res.push((t, w, eo));
+                }
+                res
+            })
+            .collect();
+
+        // Sync token 0 GPU result and run tokens 1..nb on GPU (shared + pinned experts).
+        let sh_out = &mut self.sc_sh_out[..dim];
+        for t in 0..nb {
+            let n_gpu_t = per_tok_gpu[t].len().min(16);
+            let mut gpu_slices = [(&[][..], &[][..], &[][..]); 16];
+            for (i, &(eid, _)) in per_tok_gpu[t].iter().take(n_gpu_t).enumerate() {
+                gpu_slices[i] = (
+                    &gb[eid * gs..(eid + 1) * gs],
+                    &ub[eid * us..(eid + 1) * us],
+                    &db[eid * ds..(eid + 1) * ds],
+                );
+            }
+            let launched = if t == 0 {
+                gpu_launched0
+            } else {
+                self.backend.try_qwen4_moe_pinned_launch(
+                    shared_meta,
+                    &gpu_slices[..n_gpu_t],
+                    gt,
+                    ut,
+                    dt,
+                    dim,
+                    exp_ffn,
+                    &curs[t],
+                )
+            };
+            let gpu_flat = &mut self.sc_gpu_flat[..n_gpu_t * dim];
+            let synced = launched
+                && self.backend.try_qwen4_moe_pinned_sync(
+                    n_gpu_t,
+                    dim,
+                    if has_shared { Some(sh_out) } else { None },
+                    gpu_flat,
+                );
+            if synced {
+                if has_shared {
+                    let mut g_s = 1.0f32;
+                    if let Some(sgi) = sh_gate_inp {
+                        let mut sgv = [0.0f32; 1];
+                        let _ = self.cpu.matvec(sgi.data, sgi.ty, 1, dim, &curs[t], &mut sgv);
+                        g_s = sigmoid(sgv[0]);
+                    }
+                    let out = &mut outs[t];
+                    for i in 0..dim {
+                        out[i] += g_s * sh_out[i];
+                    }
+                }
+                let out = &mut outs[t];
+                for (j, &(_, w)) in per_tok_gpu[t].iter().take(n_gpu_t).enumerate() {
+                    let eo = &gpu_flat[j * dim..(j + 1) * dim];
+                    for i in 0..dim {
+                        out[i] += w * eo[i];
+                    }
+                }
+            } else {
+                // CPU fallback for shared + pinned experts of token t.
+                if let (Some(sg), Some(su), Some(sd)) = (sh_gate, sh_up, sh_down) {
+                    let mut g = vec![0.0f32; sh_ffn];
+                    let mut u = vec![0.0f32; sh_ffn];
+                    let mut ops: [(&[u8], GgmlType, usize, &mut [f32]); 2] = [
+                        (sg.data, sg.ty, sh_ffn, &mut g),
+                        (su.data, su.ty, sh_ffn, &mut u),
+                    ];
+                    let _ = self.backend.matvec_batch_same_x(&curs[t], &mut ops);
+                    for i in 0..sh_ffn {
+                        g[i] = silu(g[i]) * u[i];
+                    }
+                    sh_out.fill(0.0);
+                    let _ = self.backend.matvec(sd.data, sd.ty, dim, sh_ffn, &g, sh_out);
+                    let mut g_s = 1.0f32;
+                    if let Some(sgi) = sh_gate_inp {
+                        let mut sgv = [0.0f32; 1];
+                        let _ = self.cpu.matvec(sgi.data, sgi.ty, 1, dim, &curs[t], &mut sgv);
+                        g_s = sigmoid(sgv[0]);
+                    }
+                    let out = &mut outs[t];
+                    for i in 0..dim {
+                        out[i] += g_s * sh_out[i];
+                    }
+                }
+                for (j, &(g_slice, u_slice, d_slice)) in gpu_slices[..n_gpu_t].iter().enumerate() {
+                    let w = per_tok_gpu[t][j].1;
+                    let mut g = vec![0.0f32; exp_ffn];
+                    let mut u = vec![0.0f32; exp_ffn];
+                    let mut eo = vec![0.0f32; dim];
+                    let _ = airtier_backend::matvec_q8k_serial(
+                        g_slice, gt, exp_ffn, dim, &curs[t], &q8k_curs[t], &mut g,
+                    );
+                    let _ = airtier_backend::matvec_q8k_serial(
+                        u_slice, ut, exp_ffn, dim, &curs[t], &q8k_curs[t], &mut u,
+                    );
+                    for i in 0..exp_ffn {
+                        g[i] = silu(g[i]) * u[i];
+                    }
+                    let _ = airtier_backend::matvec_serial(d_slice, dt, dim, exp_ffn, &g, &mut eo);
+                    let out = &mut outs[t];
+                    for i in 0..dim {
+                        out[i] += w * eo[i];
+                    }
+                }
+            }
+        }
+
+        for exp_res in partials {
+            for (t, w, eo) in exp_res {
+                let out = &mut outs[t];
+                for i in 0..dim {
+                    out[i] += w * eo[i];
+                }
+            }
         }
         Ok(())
     }
@@ -2252,6 +2566,230 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         self.tokens_seen += 1;
         Ok(logits)
     }
+
+    /// Batched forward for Qwen4Exp prefill and `ngram` verify rounds: groups MoE routing across
+    /// all tokens in each chunk so every touched expert matrix is read from RAM once.
+    pub fn forward_tokens_batch(
+        &mut self,
+        block_table: &mut Vec<usize>,
+        token_ids: &[u32],
+        start_pos: usize,
+        save_states: bool,
+        last_logits_only: bool,
+    ) -> Result<(Vec<Vec<f32>>, Vec<EngineSnapshot>), EngineError> {
+        if token_ids.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if save_states || token_ids.len() == 1 {
+            let mut out_logits = Vec::with_capacity(token_ids.len());
+            let mut out_snaps = if save_states {
+                Vec::with_capacity(token_ids.len())
+            } else {
+                Vec::new()
+            };
+            for (i, &tok) in token_ids.iter().enumerate() {
+                let l = self.forward_token(block_table, tok, start_pos + i)?;
+                if !last_logits_only || i + 1 == token_ids.len() {
+                    out_logits.push(l);
+                }
+                if save_states {
+                    if let Some(s) = ForwardEngine::snapshot_state(self) {
+                        out_snaps.push(s);
+                    }
+                }
+            }
+            return Ok((out_logits, out_snaps));
+        }
+
+        let batch_max: usize = std::env::var("AIRTIER_BATCH_MAX")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .filter(|&v| v >= 1)
+            .unwrap_or(if last_logits_only { 16 } else { 8 });
+        let mut out_logits = Vec::with_capacity(if last_logits_only { 1 } else { token_ids.len() });
+        let dim = self.qcfg.dim;
+        let hc = self.qcfg.n_hc;
+        let hc_dim = dim * hc;
+        let n_layers = self.qcfg.n_layers;
+        let n_exp = self.qcfg.expert_count;
+        let kv_dim = self.qcfg.n_kv_heads * self.qcfg.head_dim;
+
+        let mut offset = 0usize;
+        while offset < token_ids.len() {
+            let chunk_end = (offset + batch_max).min(token_ids.len());
+            let chunk = &token_ids[offset..chunk_end];
+            let is_last_chunk = chunk_end == token_ids.len();
+            let nb = chunk.len();
+            let chunk_pos = start_pos + offset;
+
+            if nb == 1 {
+                let l = self.forward_token(block_table, chunk[0], chunk_pos)?;
+                if !last_logits_only || is_last_chunk {
+                    out_logits.push(l);
+                }
+                offset = chunk_end;
+                continue;
+            }
+
+            let mut res_hcs: Vec<Vec<f32>> = vec![vec![0.0f32; hc_dim]; nb];
+            let mut ple_embs: Vec<Vec<f32>> = Vec::with_capacity(nb);
+            let mut emb = vec![0.0f32; dim];
+            for t in 0..nb {
+                let tok = chunk[t];
+                self.load_token_embd(tok, &mut emb)?;
+                let ple = if !self.qcfg.ple_layers.is_empty() {
+                    self.gather_ple_embd(tok)?
+                } else {
+                    Vec::new()
+                };
+                self.token_history.push(tok);
+                for c in 0..hc {
+                    res_hcs[t][c * dim..(c + 1) * dim].copy_from_slice(&emb);
+                }
+                ple_embs.push(ple);
+            }
+
+            let mut cur_bufs: Vec<Vec<f32>> = vec![vec![0.0f32; dim]; nb];
+            let mut inj_bufs: Vec<Vec<f32>> = vec![vec![0.0f32; hc]; nb];
+            let mut sub_outs: Vec<Vec<f32>> = vec![vec![0.0f32; dim]; nb];
+            let mut router_logits: Vec<Vec<f32>> = vec![vec![0.0f32; n_exp]; nb];
+            let mut logits_ready: Vec<bool> = vec![false; nb];
+            let mut res_out_buf = vec![0.0f32; hc_dim];
+            let mut k_out = vec![0.0f32; kv_dim];
+            let mut v_out = vec![0.0f32; kv_dim];
+            let mut idxk_out = vec![0.0f32; self.qcfg.indexer_key_len];
+
+            for l in 0..n_layers {
+                for t in 0..nb {
+                    let pos = chunk_pos + t;
+                    if self.qcfg.is_ple(l) && !ple_embs[t].is_empty() {
+                        self.run_ple(l, &ple_embs[t], &mut res_hcs[t])?;
+                    }
+                    if self.qcfg.recurrent_layers[l] {
+                        if let Some(res) = self.try_fused_recurrent(
+                            l,
+                            Some(&res_hcs[t]),
+                            None,
+                            Some(&mut res_out_buf),
+                            &mut cur_bufs[t],
+                            &mut inj_bufs[t],
+                        ) {
+                            res?;
+                            res_hcs[t].copy_from_slice(&res_out_buf);
+                            router_logits[t].copy_from_slice(&self.sc_r_logits);
+                            logits_ready[t] = true;
+                            continue;
+                        }
+                    } else {
+                        let kv_layer = self.attn_layer_map[l].unwrap_or(0);
+                        if let Some(res) = self.try_fused_full_attn(
+                            l,
+                            kv_layer,
+                            block_table,
+                            pos,
+                            Some(&res_hcs[t]),
+                            None,
+                            Some(&mut res_out_buf),
+                            &mut k_out,
+                            &mut v_out,
+                            &mut idxk_out,
+                            &mut cur_bufs[t],
+                            &mut inj_bufs[t],
+                        ) {
+                            res?;
+                            res_hcs[t].copy_from_slice(&res_out_buf);
+                            router_logits[t].copy_from_slice(&self.sc_r_logits);
+                            logits_ready[t] = true;
+                            continue;
+                        }
+                    }
+                    // CPU fallback for this token at layer l.
+                    logits_ready[t] = false;
+                    let (hc_di, hc_d, hc_u, hc_inj, hc_norm) = {
+                        let lc = &self.layer_cache[l];
+                        (
+                            lc.hc_attn_di,
+                            lc.hc_attn_d,
+                            lc.hc_attn_u,
+                            lc.hc_attn_inj,
+                            std::mem::take(&mut self.layer_cache[l].hc_attn_norm),
+                        )
+                    };
+                    let res = self.hc_mix_cached(&res_hcs[t], &hc_norm, hc_di, hc_d, hc_u, hc_inj, Some(&mut inj_bufs[t]));
+                    self.layer_cache[l].hc_attn_norm = hc_norm;
+                    res?;
+                    cur_bufs[t].copy_from_slice(&self.sc_hc_mixed);
+                    sub_outs[t].fill(0.0);
+                    if self.qcfg.recurrent_layers[l] {
+                        self.run_gdn(l, &cur_bufs[t], &mut sub_outs[t])?;
+                    } else {
+                        let kv_layer = self.attn_layer_map[l].unwrap_or(0);
+                        self.run_qsa_attn(l, kv_layer, block_table, pos, &cur_bufs[t], &mut sub_outs[t])?;
+                    }
+                    hc_combine(&mut res_hcs[t], &sub_outs[t], &inj_bufs[t], dim, hc);
+                    let (hc_di, hc_d, hc_u, hc_inj, hc_norm) = {
+                        let lc = &self.layer_cache[l];
+                        (
+                            lc.hc_ffn_di,
+                            lc.hc_ffn_d,
+                            lc.hc_ffn_u,
+                            lc.hc_ffn_inj,
+                            std::mem::take(&mut self.layer_cache[l].hc_ffn_norm),
+                        )
+                    };
+                    let res = self.hc_mix_cached(&res_hcs[t], &hc_norm, hc_di, hc_d, hc_u, hc_inj, Some(&mut inj_bufs[t]));
+                    self.layer_cache[l].hc_ffn_norm = hc_norm;
+                    res?;
+                    cur_bufs[t].copy_from_slice(&self.sc_hc_mixed);
+                }
+
+                self.run_moe_batch(l, &cur_bufs, &mut router_logits, &logits_ready, &mut sub_outs)?;
+                for t in 0..nb {
+                    hc_combine(&mut res_hcs[t], &sub_outs[t], &inj_bufs[t], dim, hc);
+                }
+            }
+
+            // Compute final logits only for needed tokens (skips all intermediate prefill tokens).
+            if !last_logits_only || is_last_chunk {
+                let first_t = if last_logits_only { nb - 1 } else { 0 };
+                for t in first_t..nb {
+                    let mut logits = vec![0.0f32; self.config.vocab_size];
+                    let h_norm = std::mem::take(&mut self.hc_head_norm);
+                    let fused = self.backend.try_qwen4_final_logits_devres(
+                        Some(&res_hcs[t]),
+                        None,
+                        &h_norm,
+                        (self.hc_head_down.data, self.hc_head_down.ty),
+                        (self.hc_head_up.data, self.hc_head_up.ty),
+                        (self.lm_head.data, self.lm_head.ty),
+                        dim,
+                        hc,
+                        self.qcfg.hc_low_rank,
+                        self.config.vocab_size,
+                        self.qcfg.rms_norm_eps,
+                        &mut logits,
+                    );
+                    self.hc_head_norm = h_norm;
+                    if let Some(res) = fused {
+                        res.map_err(|e| EngineError::Backend(e.to_string()))?;
+                    } else {
+                        let h_norm = std::mem::take(&mut self.hc_head_norm);
+                        let res = self.hc_mix_cached(&res_hcs[t], &h_norm, None, Some(self.hc_head_down), self.hc_head_up, None, None);
+                        self.hc_head_norm = h_norm;
+                        res?;
+                        self.backend
+                            .matvec(self.lm_head.data, self.lm_head.ty, self.config.vocab_size, dim, &self.sc_hc_mixed, &mut logits)
+                            .map_err(|e| EngineError::Backend(e.to_string()))?;
+                    }
+                    out_logits.push(logits);
+                }
+            }
+
+            self.tokens_seen += nb;
+            offset = chunk_end;
+        }
+        Ok((out_logits, Vec::new()))
+    }
 }
 
 impl<'a, B: ComputeBackend> ForwardEngine for Qwen4ExpEngine<'a, B> {
@@ -2265,6 +2803,23 @@ impl<'a, B: ComputeBackend> ForwardEngine for Qwen4ExpEngine<'a, B> {
         pos: usize,
     ) -> Result<Vec<f32>, EngineError> {
         Qwen4ExpEngine::forward_token(self, block_table, token_id, pos)
+    }
+    fn forward_tokens_batch(
+        &mut self,
+        block_table: &mut Vec<usize>,
+        token_ids: &[u32],
+        start_pos: usize,
+        save_states: bool,
+        last_logits_only: bool,
+    ) -> Result<(Vec<Vec<f32>>, Vec<EngineSnapshot>), EngineError> {
+        Qwen4ExpEngine::forward_tokens_batch(
+            self,
+            block_table,
+            token_ids,
+            start_pos,
+            save_states,
+            last_logits_only,
+        )
     }
     fn kv_allocated_blocks(&self) -> usize {
         self.kv_cache.allocated_blocks()
