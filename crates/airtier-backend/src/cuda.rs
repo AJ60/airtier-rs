@@ -22,8 +22,14 @@ fn ggml_to_cuda_ty(ty: GgmlType) -> Option<i32> {
         GgmlType::IQ2S => Some(9),
         GgmlType::MXFP4 => Some(10),
         GgmlType::IQ4XS => Some(11),
+        GgmlType::BF16 => Some(12),
         _ => None,
     }
+}
+
+#[inline]
+fn f32_as_bytes(s: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
 }
 
 /// Serializes access to the process-wide CUDA stream (`g_stream`) and pinned staging buffers
@@ -131,6 +137,79 @@ unsafe extern "C" {
         h_cur: *const f32,
         h_sh_out: *mut f32,
         h_gpu_outs: *mut f32,
+    ) -> i32;
+    fn airtier_cuda_qwen4_get_res(d_res: *const c_void, h_res_out: *mut f32, hc_dim: i32) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn airtier_cuda_qwen4_recurrent_layer_dev(
+        hc_a_norm: *const c_void, hc_a_down: *const c_void, ty_a_down: i32,
+        hc_a_up: *const c_void, ty_a_up: i32,
+        g_qkvz_w: *const c_void, ty_qkvz: i32,
+        g_ba_w: *const c_void, ty_ba: i32,
+        g_out_w: *const c_void, ty_out: i32,
+        g_conv_w: *const c_void,
+        g_ssm_a: *const c_void,
+        g_ssm_dt: *const c_void,
+        g_ssm_norm: *const c_void,
+        d_ssm_state: *mut c_void,
+        d_conv_state: *mut c_void,
+        hc_f_norm: *const c_void, hc_f_down: *const c_void, ty_f_down: i32,
+        hc_f_up: *const c_void, ty_f_up: i32,
+        gate_w: *const c_void, ty_gate: i32, n_exp: i32,
+        d_work_buf: *mut c_void,
+        h_res_in: *const f32, h_res_out: *mut f32,
+        h_cur_out: *mut f32, h_inj_out: *mut f32,
+        h_logits_out: *mut f32,
+        dim: i32, n_hc: i32, lr: i32, n_k: i32, n_v: i32,
+        head_k: i32, conv_k: i32, eps: f32,
+        h_prev_sub: *const f32, h_prev_inj: *const f32, d_res_buf: *mut c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn airtier_cuda_qwen4_full_attn_layer_dev(
+        hc_a_norm: *const c_void, hc_a_down: *const c_void, ty_a_down: i32,
+        hc_a_up: *const c_void, ty_a_up: i32,
+        q_w: *const c_void, ty_q: i32,
+        k_w: *const c_void, ty_k: i32,
+        v_w: *const c_void, ty_v: i32,
+        o_w: *const c_void, ty_o: i32,
+        idxk_w: *const c_void, ty_idxk: i32, compute_idxk: i32,
+        q_norm_w: *const c_void, k_norm_w: *const c_void,
+        hc_f_norm: *const c_void, hc_f_down: *const c_void, ty_f_down: i32,
+        hc_f_up: *const c_void, ty_f_up: i32,
+        gate_w: *const c_void, ty_gate: i32, n_exp: i32,
+        d_work_buf: *mut c_void, work_floats: i32,
+        h_res_in: *const f32, h_khist: *const f32, h_vhist: *const f32, n_prev: i32,
+        h_res_out: *mut f32, h_cur_out: *mut f32, h_inj_out: *mut f32,
+        h_logits_out: *mut f32,
+        h_k_out: *mut f32, h_v_out: *mut f32, h_idxk_out: *mut f32,
+        dim: i32, n_hc: i32, lr: i32, n_heads: i32, n_kv_heads: i32, head_dim: i32,
+        rope_dim: i32, pos: i32, rope_theta: f32, eps: f32,
+        kv_hist_cap: i32, idx_dim: i32,
+        h_prev_sub: *const f32, h_prev_inj: *const f32, d_res_buf: *mut c_void,
+    ) -> i32;
+    fn airtier_cuda_qwen4_final_logits_dev(
+        hc_norm: *const c_void, hc_down: *const c_void, ty_down: i32,
+        hc_up: *const c_void, ty_up: i32,
+        lm_head: *const c_void, ty_lm: i32,
+        d_work_buf: *mut c_void, work_floats: i32,
+        h_res_hc: *const f32, h_logits: *mut f32,
+        dim: i32, n_hc: i32, lr: i32, vocab: i32, eps: f32,
+        h_prev_sub: *const f32, h_prev_inj: *const f32, d_res_buf: *mut c_void,
+    ) -> i32;
+    fn airtier_cuda_qwen4_gdn_step_dev(
+        d_qkvz_w: *const c_void, ty_qkvz: i32,
+        d_ba_w: *const c_void, ty_ba: i32,
+        d_out_w: *const c_void, ty_out: i32,
+        d_conv_w: *const c_void,
+        d_ssm_a: *const c_void,
+        d_ssm_dt: *const c_void,
+        d_ssm_norm: *const c_void,
+        d_ssm_state: *mut c_void,
+        d_conv_state: *mut c_void,
+        d_x_buf: *mut c_void,
+        d_work_buf: *mut c_void,
+        h_cur: *const f32,
+        h_out: *mut f32,
+        dim: i32, n_k: i32, n_v: i32, head_k: i32, conv_k: i32, eps: f32,
     ) -> i32;
     fn airtier_cuda_gdp_step_dev(
         d_q_w: *const c_void, ty_q: i32,
@@ -305,6 +384,7 @@ struct CudaCache {
     d_gate: Option<(DevPtr, usize)>,
     d_up: Option<(DevPtr, usize)>,
     d_act: Option<(DevPtr, usize)>,
+    d_qwen4_res: Option<(DevPtr, usize)>,
 }
 
 impl CudaCache {
@@ -494,6 +574,21 @@ impl CudaCache {
         }
     }
 
+    fn ensure_qwen4_res(&mut self, bytes: usize) -> Option<*mut c_void> {
+        let ok = self.d_qwen4_res.as_ref().is_some_and(|(_, cap)| *cap >= bytes);
+        if !ok {
+            if let Some((old, _)) = self.d_qwen4_res.take() {
+                unsafe { airtier_cuda_free(old.0) };
+            }
+            let ptr = unsafe { airtier_cuda_alloc(bytes) };
+            if ptr.is_null() {
+                return None;
+            }
+            self.d_qwen4_res = Some((DevPtr(ptr), bytes));
+        }
+        self.d_qwen4_res.map(|(p, _)| p.0)
+    }
+
     fn ensure_scratch(&mut self, x_bytes: usize, out_bytes: usize) -> Option<(*mut c_void, *mut c_void)> {
         let dx_ok = self.d_x.as_ref().is_some_and(|(_, cap)| *cap >= x_bytes);
         if !dx_ok {
@@ -535,7 +630,7 @@ impl Drop for CudaCache {
         for buf in [
             self.d_x.take(), self.d_x_norm.take(), self.d_q.take(), self.d_k.take(), self.d_v.take(),
             self.d_attn_out.take(), self.d_proj_out.take(), self.d_gate.take(),
-            self.d_up.take(), self.d_act.take(),
+            self.d_up.take(), self.d_act.take(), self.d_qwen4_res.take(),
         ] {
             if let Some((ptr, _)) = buf {
                 unsafe { airtier_cuda_free(ptr.0) };
@@ -590,6 +685,7 @@ impl CudaBackend {
                 d_gate: None,
                 d_up: None,
                 d_act: None,
+                d_qwen4_res: None,
             }),
             device_count: count,
             layer_cache: Mutex::new(HashMap::new()),
@@ -791,6 +887,7 @@ impl ComputeBackend for CudaBackend {
                 | GgmlType::MXFP4
                 | GgmlType::IQ4XS
                 | GgmlType::Q2_0
+                | GgmlType::BF16
         ) && (!matches!(weight_type, GgmlType::Q8_0 | GgmlType::MXFP4) || cols % 32 == 0)
             && (weight_type != GgmlType::Q2_0 || cols % 64 == 0)
             && (!matches!(
@@ -804,7 +901,7 @@ impl ComputeBackend for CudaBackend {
                     if let Some(d_w) = cache.get_or_upload(weight) {
                         if let Some((d_x, d_out)) = cache.ensure_scratch(cols * 4, rows * 4) {
                             let rc = match weight_type {
-                                GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S | GgmlType::MXFP4 | GgmlType::IQ4XS | GgmlType::Q2_0 => {
+                                GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ1S | GgmlType::IQ2S | GgmlType::MXFP4 | GgmlType::IQ4XS | GgmlType::Q2_0 | GgmlType::BF16 => {
                                     let Some(ty_code) = ggml_to_cuda_ty(weight_type) else {
                                         return self.fallback.matvec(weight, weight_type, rows, cols, x, out);
                                     };
@@ -930,6 +1027,7 @@ impl ComputeBackend for CudaBackend {
                     | GgmlType::MXFP4
                     | GgmlType::IQ4XS
                     | GgmlType::Q2_0
+                    | GgmlType::BF16
             ) && (!matches!(*ty, GgmlType::Q8_0 | GgmlType::MXFP4) || cols % 32 == 0)
                 && (*ty != GgmlType::Q2_0 || cols % 64 == 0)
                 && (!matches!(
@@ -1425,6 +1523,145 @@ impl ComputeBackend for CudaBackend {
         )
     }
 
+    fn try_qwen4_gdn_step(
+        &self,
+        qkvz_w: (&[u8], GgmlType),
+        ba_w: (&[u8], GgmlType),
+        out_w: (&[u8], GgmlType),
+        conv_w: &[f32],
+        ssm_a: &[f32],
+        ssm_dt: &[f32],
+        ssm_norm: &[f32],
+        ssm_state: &mut [f32],
+        conv_state: &mut [f32],
+        cur: &[f32],
+        out: &mut [f32],
+        dim: usize,
+        n_k: usize,
+        n_v: usize,
+        head_k: usize,
+        conv_k: usize,
+        eps: f32,
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_qwen4_gdn_step(
+            self, qkvz_w, ba_w, out_w, conv_w, ssm_a, ssm_dt, ssm_norm,
+            ssm_state, conv_state, cur, out, dim, n_k, n_v, head_k, conv_k, eps,
+        )
+    }
+
+    fn try_qwen4_recurrent_layer(
+        &self,
+        call: &mut crate::Qwen4RecurrentLayer<'_>,
+        res_hc: &mut [f32],
+        cur_out: &mut [f32],
+        inj_out: &mut [f32],
+        logits_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_qwen4_recurrent_layer(self, call, res_hc, cur_out, inj_out, logits_out)
+    }
+
+    fn try_qwen4_recurrent_layer_devres(
+        &self,
+        call: &mut crate::Qwen4RecurrentLayer<'_>,
+        res_in: Option<&[f32]>,
+        prev_combine: Option<(&[f32], &[f32])>,
+        res_out: Option<&mut [f32]>,
+        cur_out: &mut [f32],
+        inj_out: &mut [f32],
+        logits_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_qwen4_recurrent_layer_devres(
+            self, call, res_in, prev_combine, res_out, cur_out, inj_out, logits_out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_qwen4_full_attn_layer(
+        &self,
+        call: &mut crate::Qwen4FullAttnLayer<'_>,
+        res_hc: &mut [f32],
+        k_hist: &[f32],
+        v_hist: &[f32],
+        cur_out: &mut [f32],
+        inj_out: &mut [f32],
+        logits_out: &mut [f32],
+        k_out: &mut [f32],
+        v_out: &mut [f32],
+        idxk_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_qwen4_full_attn_layer(
+            self, call, res_hc, k_hist, v_hist, cur_out, inj_out, logits_out,
+            k_out, v_out, idxk_out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_qwen4_full_attn_layer_devres(
+        &self,
+        call: &mut crate::Qwen4FullAttnLayer<'_>,
+        res_in: Option<&[f32]>,
+        prev_combine: Option<(&[f32], &[f32])>,
+        res_out: Option<&mut [f32]>,
+        k_hist: &[f32],
+        v_hist: &[f32],
+        cur_out: &mut [f32],
+        inj_out: &mut [f32],
+        logits_out: &mut [f32],
+        k_out: &mut [f32],
+        v_out: &mut [f32],
+        idxk_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_qwen4_full_attn_layer_devres(
+            self, call, res_in, prev_combine, res_out, k_hist, v_hist, cur_out, inj_out, logits_out,
+            k_out, v_out, idxk_out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_qwen4_final_logits(
+        &self,
+        res_hc: &[f32],
+        hc_norm: &[f32],
+        hc_down: (&[u8], GgmlType),
+        hc_up: (&[u8], GgmlType),
+        lm_head: (&[u8], GgmlType),
+        dim: usize,
+        n_hc: usize,
+        lr: usize,
+        vocab: usize,
+        eps: f32,
+        logits: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_qwen4_final_logits(
+            self, res_hc, hc_norm, hc_down, hc_up, lm_head, dim, n_hc, lr, vocab, eps, logits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_qwen4_final_logits_devres(
+        &self,
+        res_in: Option<&[f32]>,
+        prev_combine: Option<(&[f32], &[f32])>,
+        hc_norm: &[f32],
+        hc_down: (&[u8], GgmlType),
+        hc_up: (&[u8], GgmlType),
+        lm_head: (&[u8], GgmlType),
+        dim: usize,
+        n_hc: usize,
+        lr: usize,
+        vocab: usize,
+        eps: f32,
+        logits: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_qwen4_final_logits_devres(
+            self, res_in, prev_combine, hc_norm, hc_down, hc_up, lm_head, dim, n_hc, lr, vocab, eps, logits,
+        )
+    }
+
+    fn qwen4_download_devres(&self, res_hc: &mut [f32]) -> bool {
+        CudaBackend::qwen4_download_devres(self, res_hc)
+    }
+
     fn sync_gdp_state_from_host(&self, ssm_state: &[f32], conv_state: &[f32]) -> bool {
         let mut cache = match self.cache.lock() {
             Ok(c) => c,
@@ -1602,7 +1839,7 @@ impl CudaBackend {
         }
         let max_ffn = sh_ffn.max(exp_ffn);
         let x_bytes = dim * 4;
-        let work_bytes = (2 * max_ffn + if sh_ffn > 0 { dim } else { 0 } + experts.len() * dim) * 4;
+        let work_bytes = (2 * max_ffn + if sh_ffn > 0 { dim } else { 0 } + experts.len() * (dim + exp_ffn)) * 4;
         let (d_x, d_work) = cache.ensure_scratch(x_bytes, work_bytes)?;
         let h_gpu_ptr = if experts.is_empty() { std::ptr::null_mut() } else { gpu_outs.as_mut_ptr() };
         let rc = unsafe {
@@ -1619,6 +1856,595 @@ impl CudaBackend {
         } else {
             None
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_qwen4_gdn_step(
+        &self,
+        qkvz_w: (&[u8], GgmlType),
+        ba_w: (&[u8], GgmlType),
+        out_w: (&[u8], GgmlType),
+        conv_w: &[f32],
+        ssm_a: &[f32],
+        ssm_dt: &[f32],
+        ssm_norm: &[f32],
+        ssm_state: &mut [f32],
+        conv_state: &mut [f32],
+        cur: &[f32],
+        out: &mut [f32],
+        dim: usize,
+        n_k: usize,
+        n_v: usize,
+        head_k: usize,
+        conv_k: usize,
+        eps: f32,
+    ) -> Option<Result<(), BackendError>> {
+        if self.trunk_cpu.load(Ordering::Relaxed) || head_k != 128 {
+            return None;
+        }
+        let ty_qkvz = ggml_to_cuda_ty(qkvz_w.1)?;
+        let ty_ba = ggml_to_cuda_ty(ba_w.1)?;
+        let ty_out = ggml_to_cuda_ty(out_w.1)?;
+        let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
+        let mut cache = self.cache.lock().ok()?;
+
+        let d_qkvz_w = cache.get_or_upload(qkvz_w.0)?;
+        let d_ba_w = cache.get_or_upload(ba_w.0)?;
+        let d_out_w = cache.get_or_upload(out_w.0)?;
+        let conv_w_b = unsafe { std::slice::from_raw_parts(conv_w.as_ptr() as *const u8, conv_w.len() * 4) };
+        let ssm_a_b = unsafe { std::slice::from_raw_parts(ssm_a.as_ptr() as *const u8, ssm_a.len() * 4) };
+        let ssm_dt_b = unsafe { std::slice::from_raw_parts(ssm_dt.as_ptr() as *const u8, ssm_dt.len() * 4) };
+        let ssm_norm_b = unsafe { std::slice::from_raw_parts(ssm_norm.as_ptr() as *const u8, ssm_norm.len() * 4) };
+        let d_conv_w = cache.get_or_upload_gdp(conv_w_b)?;
+        let d_ssm_a = cache.get_or_upload_gdp(ssm_a_b)?;
+        let d_ssm_dt = cache.get_or_upload_gdp(ssm_dt_b)?;
+        let d_ssm_norm = cache.get_or_upload_gdp(ssm_norm_b)?;
+        let d_ssm_state = cache.gdp_state_device(ssm_state)?;
+        let d_conv_state = cache.gdp_state_device(conv_state)?;
+
+        let key_dim = head_k * n_k;
+        let value_dim = head_k * n_v;
+        let conv_ch = key_dim * 2 + value_dim;
+        let x_bytes = dim * 4;
+        let work_bytes = ((conv_ch + value_dim) + 2 * n_v + conv_ch + value_dim + dim) * 4;
+        let (d_x, d_work) = cache.ensure_scratch(x_bytes, work_bytes)?;
+        let rc = unsafe {
+            airtier_cuda_qwen4_gdn_step_dev(
+                d_qkvz_w, ty_qkvz,
+                d_ba_w, ty_ba,
+                d_out_w, ty_out,
+                d_conv_w, d_ssm_a, d_ssm_dt, d_ssm_norm,
+                d_ssm_state, d_conv_state,
+                d_x, d_work, cur.as_ptr(), out.as_mut_ptr(),
+                dim as i32, n_k as i32, n_v as i32, head_k as i32, conv_k as i32, eps,
+            )
+        };
+        if rc == 0 {
+            cache.gdp_mark_dirty(ssm_state);
+            cache.gdp_mark_dirty(conv_state);
+            Some(Ok(()))
+        } else {
+            None
+        }
+    }
+
+    /// Fused single-sync recurrent layer:
+    /// HC-attn mix -> GDN step -> device hc_combine -> HC-ffn mix.
+    pub fn try_qwen4_recurrent_layer(
+        &self,
+        call: &mut crate::Qwen4RecurrentLayer<'_>,
+        res_hc: &mut [f32],
+        cur_out: &mut [f32],
+        inj_out: &mut [f32],
+        logits_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        let res_copy = res_hc.to_vec();
+        self.try_qwen4_recurrent_layer_devres(
+            call,
+            Some(&res_copy),
+            None,
+            Some(res_hc),
+            cur_out,
+            inj_out,
+            logits_out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_qwen4_recurrent_layer_devres(
+        &self,
+        call: &mut crate::Qwen4RecurrentLayer<'_>,
+        res_in: Option<&[f32]>,
+        prev_combine: Option<(&[f32], &[f32])>,
+        res_out: Option<&mut [f32]>,
+        cur_out: &mut [f32],
+        inj_out: &mut [f32],
+        logits_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        if self.trunk_cpu.load(Ordering::Relaxed) || call.head_k != 128 {
+            return None;
+        }
+        let ty_a_down = ggml_to_cuda_ty(call.hc_attn_down.1)?;
+        let ty_a_up = ggml_to_cuda_ty(call.hc_attn_up.1)?;
+        let ty_qkvz = ggml_to_cuda_ty(call.qkvz_w.1)?;
+        let ty_ba = ggml_to_cuda_ty(call.ba_w.1)?;
+        let ty_out = ggml_to_cuda_ty(call.out_w.1)?;
+        let ty_f_down = ggml_to_cuda_ty(call.hc_ffn_down.1)?;
+        let ty_f_up = ggml_to_cuda_ty(call.hc_ffn_up.1)?;
+        let ty_gate = ggml_to_cuda_ty(call.gate_inp.1)?;
+        let dim = call.dim;
+        let n_hc = call.n_hc;
+        let lr = call.lr;
+        let n_k = call.n_k;
+        let n_v = call.n_v;
+        let head_k = call.head_k;
+        let conv_k = call.conv_k;
+        let eps = call.eps;
+        let hc_dim = dim * n_hc;
+        if res_in.is_some_and(|r| r.len() != hc_dim)
+            || cur_out.len() != dim
+            || inj_out.len() != n_hc
+            || logits_out.len() != call.n_exp
+        {
+            return Some(Err(BackendError::ShapeMismatch {
+                expected: hc_dim,
+                got: res_in.map_or(0, |r| r.len()),
+            }));
+        }
+        if call.hc_attn_norm.len() != hc_dim || call.hc_ffn_norm.len() != hc_dim {
+            return Some(Err(BackendError::ShapeMismatch {
+                expected: hc_dim,
+                got: call.hc_attn_norm.len(),
+            }));
+        }
+        let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
+        let mut cache = self.cache.lock().ok()?;
+        let d_hc_a_norm = cache.get_or_upload(f32_as_bytes(call.hc_attn_norm))?;
+        let d_hc_a_down = cache.get_or_upload(call.hc_attn_down.0)?;
+        let d_hc_a_up = cache.get_or_upload(call.hc_attn_up.0)?;
+        let d_qkvz_w = cache.get_or_upload(call.qkvz_w.0)?;
+        let d_ba_w = cache.get_or_upload(call.ba_w.0)?;
+        let d_out_w = cache.get_or_upload(call.out_w.0)?;
+        let d_conv_w = cache.get_or_upload_gdp(f32_as_bytes(call.conv_w))?;
+        let d_ssm_a = cache.get_or_upload_gdp(f32_as_bytes(call.ssm_a))?;
+        let d_ssm_dt = cache.get_or_upload_gdp(f32_as_bytes(call.ssm_dt))?;
+        let d_ssm_norm = cache.get_or_upload_gdp(f32_as_bytes(call.ssm_norm))?;
+        let d_hc_f_norm = cache.get_or_upload(f32_as_bytes(call.hc_ffn_norm))?;
+        let d_hc_f_down = cache.get_or_upload(call.hc_ffn_down.0)?;
+        let d_hc_f_up = cache.get_or_upload(call.hc_ffn_up.0)?;
+        let d_gate_w = cache.get_or_upload(call.gate_inp.0)?;
+        let d_ssm_state = cache.gdp_state_device(call.ssm_state)?;
+        let d_conv_state = cache.gdp_state_device(call.conv_state)?;
+        let key_dim = head_k * n_k;
+        let value_dim = head_k * n_v;
+        let conv_ch = 2 * key_dim + value_dim;
+        let qkvz_rows = conv_ch + value_dim;
+        let rows_d = lr + n_hc;
+        let work_floats = 3 * hc_dim
+            + rows_d
+            + dim
+            + 2 * n_hc
+            + qkvz_rows
+            + 2 * n_v
+            + conv_ch
+            + value_dim
+            + dim
+            + call.n_exp;
+        let (_d_x, d_work) = cache.ensure_scratch(dim * 4, work_floats * 4)?;
+        let d_res_buf = cache.ensure_qwen4_res(hc_dim * 4)?;
+        let res_in_ptr = res_in.map_or(std::ptr::null(), |s| s.as_ptr());
+        let res_out_ptr = res_out.map_or(std::ptr::null_mut(), |s| s.as_mut_ptr());
+        let (ps_ptr, pi_ptr) = match prev_combine {
+            Some((s, i)) => (s.as_ptr(), i.as_ptr()),
+            None => (std::ptr::null(), std::ptr::null()),
+        };
+        let rc = unsafe {
+            airtier_cuda_qwen4_recurrent_layer_dev(
+                d_hc_a_norm,
+                d_hc_a_down,
+                ty_a_down,
+                d_hc_a_up,
+                ty_a_up,
+                d_qkvz_w,
+                ty_qkvz,
+                d_ba_w,
+                ty_ba,
+                d_out_w,
+                ty_out,
+                d_conv_w,
+                d_ssm_a,
+                d_ssm_dt,
+                d_ssm_norm,
+                d_ssm_state,
+                d_conv_state,
+                d_hc_f_norm,
+                d_hc_f_down,
+                ty_f_down,
+                d_hc_f_up,
+                ty_f_up,
+                d_gate_w,
+                ty_gate,
+                call.n_exp as i32,
+                d_work,
+                res_in_ptr,
+                res_out_ptr,
+                cur_out.as_mut_ptr(),
+                inj_out.as_mut_ptr(),
+                logits_out.as_mut_ptr(),
+                dim as i32,
+                n_hc as i32,
+                lr as i32,
+                n_k as i32,
+                n_v as i32,
+                head_k as i32,
+                conv_k as i32,
+                eps,
+                ps_ptr,
+                pi_ptr,
+                d_res_buf,
+            )
+        };
+        if rc == 0 {
+            cache.gdp_mark_dirty(&*call.ssm_state);
+            cache.gdp_mark_dirty(&*call.conv_state);
+            Some(Ok(()))
+        } else {
+            eprintln!(
+                "[airtier:CUDA] airtier_cuda_qwen4_recurrent_layer_dev failed (rc={rc}), falling back"
+            );
+            None
+        }
+    }
+
+    /// Fused single-sync full-attention layer:
+    /// HC-attn mix -> QKV (+indexer key) -> norm/RoPE -> GPU decode attention ->
+    /// O proj -> device hc_combine -> HC-ffn mix -> MoE router logits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_qwen4_full_attn_layer(
+        &self,
+        call: &mut crate::Qwen4FullAttnLayer<'_>,
+        res_hc: &mut [f32],
+        k_hist: &[f32],
+        v_hist: &[f32],
+        cur_out: &mut [f32],
+        inj_out: &mut [f32],
+        logits_out: &mut [f32],
+        k_out: &mut [f32],
+        v_out: &mut [f32],
+        idxk_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        let res_copy = res_hc.to_vec();
+        self.try_qwen4_full_attn_layer_devres(
+            call,
+            Some(&res_copy),
+            None,
+            Some(res_hc),
+            k_hist,
+            v_hist,
+            cur_out,
+            inj_out,
+            logits_out,
+            k_out,
+            v_out,
+            idxk_out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_qwen4_full_attn_layer_devres(
+        &self,
+        call: &mut crate::Qwen4FullAttnLayer<'_>,
+        res_in: Option<&[f32]>,
+        prev_combine: Option<(&[f32], &[f32])>,
+        res_out: Option<&mut [f32]>,
+        k_hist: &[f32],
+        v_hist: &[f32],
+        cur_out: &mut [f32],
+        inj_out: &mut [f32],
+        logits_out: &mut [f32],
+        k_out: &mut [f32],
+        v_out: &mut [f32],
+        idxk_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        if self.trunk_cpu.load(Ordering::Relaxed) {
+            return None;
+        }
+        let dim = call.dim;
+        let n_hc = call.n_hc;
+        let lr = call.lr;
+        let n_heads = call.n_heads;
+        let n_kv_heads = call.n_kv_heads;
+        let head_dim = call.head_dim;
+        let hc_dim = dim * n_hc;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+        let n_prev = call.pos;
+        if head_dim > 512
+            || call.rope_dim > head_dim
+            || n_prev >= call.kv_hist_cap
+            || n_prev > i32::MAX as usize
+        {
+            return None;
+        }
+        if res_in.is_some_and(|r| r.len() != hc_dim)
+            || cur_out.len() != dim
+            || inj_out.len() != n_hc
+            || logits_out.len() != call.n_exp
+            || k_out.len() != kv_dim
+            || v_out.len() != kv_dim
+            || call.hc_attn_norm.len() != hc_dim
+            || call.hc_ffn_norm.len() != hc_dim
+            || call.attn_q_norm.len() < head_dim
+            || call.attn_k_norm.len() < head_dim
+            || k_hist.len() != n_prev * kv_dim
+            || v_hist.len() != n_prev * kv_dim
+        {
+            return Some(Err(BackendError::ShapeMismatch {
+                expected: hc_dim,
+                got: res_in.map_or(0, |r| r.len()),
+            }));
+        }
+        let compute_idxk = call.idx_k_proj.is_some() && call.idx_dim > 0;
+        if compute_idxk && idxk_out.len() != call.idx_dim {
+            return Some(Err(BackendError::ShapeMismatch {
+                expected: call.idx_dim,
+                got: idxk_out.len(),
+            }));
+        }
+        let ty_a_down = ggml_to_cuda_ty(call.hc_attn_down.1)?;
+        let ty_a_up = ggml_to_cuda_ty(call.hc_attn_up.1)?;
+        let ty_f_down = ggml_to_cuda_ty(call.hc_ffn_down.1)?;
+        let ty_f_up = ggml_to_cuda_ty(call.hc_ffn_up.1)?;
+        let ty_q = ggml_to_cuda_ty(call.attn_q.1)?;
+        let ty_k = ggml_to_cuda_ty(call.attn_k.1)?;
+        let ty_v = ggml_to_cuda_ty(call.attn_v.1)?;
+        let ty_o = ggml_to_cuda_ty(call.attn_o.1)?;
+        let ty_gate = ggml_to_cuda_ty(call.gate_inp.1)?;
+        let ty_idxk = if compute_idxk {
+            ggml_to_cuda_ty(call.idx_k_proj.unwrap().1)?
+        } else {
+            0
+        };
+        let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
+        let mut cache = self.cache.lock().ok()?;
+        let d_hc_a_norm = cache.get_or_upload(f32_as_bytes(call.hc_attn_norm))?;
+        let d_hc_a_down = cache.get_or_upload(call.hc_attn_down.0)?;
+        let d_hc_a_up = cache.get_or_upload(call.hc_attn_up.0)?;
+        let d_hc_f_norm = cache.get_or_upload(f32_as_bytes(call.hc_ffn_norm))?;
+        let d_hc_f_down = cache.get_or_upload(call.hc_ffn_down.0)?;
+        let d_hc_f_up = cache.get_or_upload(call.hc_ffn_up.0)?;
+        let d_q_norm = cache.get_or_upload(
+            &f32_as_bytes(call.attn_q_norm)[..head_dim * 4],
+        )?;
+        let d_k_norm = cache.get_or_upload(
+            &f32_as_bytes(call.attn_k_norm)[..head_dim * 4],
+        )?;
+        let d_q_w = cache.get_or_upload(call.attn_q.0)?;
+        let d_k_w = cache.get_or_upload(call.attn_k.0)?;
+        let d_v_w = cache.get_or_upload(call.attn_v.0)?;
+        let d_o_w = cache.get_or_upload(call.attn_o.0)?;
+        let d_idxk_w = if let Some((w, _)) = call.idx_k_proj {
+            if compute_idxk {
+                cache.get_or_upload(w)?
+            } else {
+                std::ptr::null_mut()
+            }
+        } else {
+            std::ptr::null_mut()
+        };
+        let d_gate_w = cache.get_or_upload(call.gate_inp.0)?;
+        let rows_d = lr + n_hc;
+        let idx_dim = call.idx_dim;
+        let work_floats = 3 * hc_dim
+            + rows_d
+            + dim
+            + 2 * n_hc
+            + 4 * q_dim
+            + 2 * kv_dim
+            + idx_dim
+            + dim
+            + call.n_exp
+            + 2 * call.kv_hist_cap * kv_dim;
+        let (_d_x, d_work) = cache.ensure_scratch(dim * 4, work_floats * 4)?;
+        let d_res_buf = cache.ensure_qwen4_res(hc_dim * 4)?;
+        let res_in_ptr = res_in.map_or(std::ptr::null(), |s| s.as_ptr());
+        let res_out_ptr = res_out.map_or(std::ptr::null_mut(), |s| s.as_mut_ptr());
+        let (ps_ptr, pi_ptr) = match prev_combine {
+            Some((s, i)) => (s.as_ptr(), i.as_ptr()),
+            None => (std::ptr::null(), std::ptr::null()),
+        };
+        let idxk_ptr = if compute_idxk {
+            idxk_out.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        };
+        let rc = unsafe {
+            airtier_cuda_qwen4_full_attn_layer_dev(
+                d_hc_a_norm,
+                d_hc_a_down,
+                ty_a_down,
+                d_hc_a_up,
+                ty_a_up,
+                d_q_w,
+                ty_q,
+                d_k_w,
+                ty_k,
+                d_v_w,
+                ty_v,
+                d_o_w,
+                ty_o,
+                d_idxk_w,
+                ty_idxk,
+                if compute_idxk { 1 } else { 0 },
+                d_q_norm,
+                d_k_norm,
+                d_hc_f_norm,
+                d_hc_f_down,
+                ty_f_down,
+                d_hc_f_up,
+                ty_f_up,
+                d_gate_w,
+                ty_gate,
+                call.n_exp as i32,
+                d_work,
+                work_floats as i32,
+                res_in_ptr,
+                k_hist.as_ptr(),
+                v_hist.as_ptr(),
+                n_prev as i32,
+                res_out_ptr,
+                cur_out.as_mut_ptr(),
+                inj_out.as_mut_ptr(),
+                logits_out.as_mut_ptr(),
+                k_out.as_mut_ptr(),
+                v_out.as_mut_ptr(),
+                idxk_ptr,
+                dim as i32,
+                n_hc as i32,
+                lr as i32,
+                n_heads as i32,
+                n_kv_heads as i32,
+                head_dim as i32,
+                call.rope_dim as i32,
+                call.pos as i32,
+                call.rope_theta,
+                call.eps,
+                call.kv_hist_cap as i32,
+                idx_dim as i32,
+                ps_ptr,
+                pi_ptr,
+                d_res_buf,
+            )
+        };
+        if rc == 0 {
+            Some(Ok(()))
+        } else {
+            eprintln!(
+                "[airtier:CUDA] airtier_cuda_qwen4_full_attn_layer_dev failed (rc={rc}), falling back"
+            );
+            None
+        }
+    }
+
+    /// Fused final HC head mix + LM head matvec (single host sync).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_qwen4_final_logits(
+        &self,
+        res_hc: &[f32],
+        hc_norm: &[f32],
+        hc_down: (&[u8], GgmlType),
+        hc_up: (&[u8], GgmlType),
+        lm_head: (&[u8], GgmlType),
+        dim: usize,
+        n_hc: usize,
+        lr: usize,
+        vocab: usize,
+        eps: f32,
+        logits: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        self.try_qwen4_final_logits_devres(
+            Some(res_hc), None, hc_norm, hc_down, hc_up, lm_head, dim, n_hc, lr, vocab, eps, logits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_qwen4_final_logits_devres(
+        &self,
+        res_in: Option<&[f32]>,
+        prev_combine: Option<(&[f32], &[f32])>,
+        hc_norm: &[f32],
+        hc_down: (&[u8], GgmlType),
+        hc_up: (&[u8], GgmlType),
+        lm_head: (&[u8], GgmlType),
+        dim: usize,
+        n_hc: usize,
+        lr: usize,
+        vocab: usize,
+        eps: f32,
+        logits: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        if self.trunk_cpu.load(Ordering::Relaxed) {
+            return None;
+        }
+        let hc_dim = dim * n_hc;
+        if hc_norm.len() != hc_dim || logits.len() != vocab {
+            return Some(Err(BackendError::ShapeMismatch {
+                expected: hc_dim,
+                got: hc_norm.len(),
+            }));
+        }
+        if let Some(r) = res_in {
+            if r.len() != hc_dim {
+                return Some(Err(BackendError::ShapeMismatch {
+                    expected: hc_dim,
+                    got: r.len(),
+                }));
+            }
+        }
+        let ty_down = ggml_to_cuda_ty(hc_down.1)?;
+        let ty_up = ggml_to_cuda_ty(hc_up.1)?;
+        let ty_lm = ggml_to_cuda_ty(lm_head.1)?;
+        let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
+        let mut cache = self.cache.lock().ok()?;
+        let d_norm = cache.get_or_upload(f32_as_bytes(hc_norm))?;
+        let d_down = cache.get_or_upload(hc_down.0)?;
+        let d_up = cache.get_or_upload(hc_up.0)?;
+        let d_lm = cache.get_or_upload(lm_head.0)?;
+        let work_floats = 3 * hc_dim + lr + dim + vocab;
+        let (_d_x, d_work) = cache.ensure_scratch(dim * 4, work_floats * 4)?;
+        let d_res_buf = cache.ensure_qwen4_res(hc_dim * 4)?;
+        let res_in_ptr = res_in.map_or(std::ptr::null(), |s| s.as_ptr());
+        let (ps_ptr, pi_ptr) = match prev_combine {
+            Some((s, i)) => (s.as_ptr(), i.as_ptr()),
+            None => (std::ptr::null(), std::ptr::null()),
+        };
+        let rc = unsafe {
+            airtier_cuda_qwen4_final_logits_dev(
+                d_norm,
+                d_down,
+                ty_down,
+                d_up,
+                ty_up,
+                d_lm,
+                ty_lm,
+                d_work,
+                work_floats as i32,
+                res_in_ptr,
+                logits.as_mut_ptr(),
+                dim as i32,
+                n_hc as i32,
+                lr as i32,
+                vocab as i32,
+                eps,
+                ps_ptr,
+                pi_ptr,
+                d_res_buf,
+            )
+        };
+        if rc == 0 {
+            Some(Ok(()))
+        } else {
+            eprintln!(
+                "[airtier:CUDA] airtier_cuda_qwen4_final_logits_dev failed (rc={rc}), falling back"
+            );
+            None
+        }
+    }
+
+    pub fn qwen4_download_devres(&self, res_hc: &mut [f32]) -> bool {
+        let Ok(_stream_guard) = GLOBAL_STREAM_LOCK.lock() else {
+            return false;
+        };
+        let Ok(cache) = self.cache.lock() else {
+            return false;
+        };
+        let Some((d_res, cap)) = cache.d_qwen4_res else {
+            return false;
+        };
+        if cap < res_hc.len() * 4 {
+            return false;
+        }
+        unsafe { airtier_cuda_qwen4_get_res(d_res.0, res_hc.as_mut_ptr(), res_hc.len() as i32) == 0 }
     }
 
     /// Returns true if `weight` is already resident in VRAM (never uploads or evicts).

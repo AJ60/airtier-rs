@@ -162,6 +162,42 @@ fn tiny_matvec_parity() {
     eprintln!("OK: tiny matvec parity rows={rows} cols={cols} worst_abs_err={worst:.2e}");
 }
 
+/// BF16 matvec CPU-vs-CUDA parity, including odd cols (forces the scalar fallback path)
+/// and even cols (vectorized uint32-pair path).
+#[test]
+fn bf16_matvec_parity() {
+    let cpu = CpuBackend::new();
+    let cuda = match CudaBackend::new(512 * 1024 * 1024) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("SKIP: CUDA backend unavailable ({e}); no parity check performed");
+            return;
+        }
+    };
+    for (rows, cols) in [(64usize, 2048usize), (17usize, 1023usize), (5usize, 63usize)] {
+        let mut rng = Rng::new(0x0BF16_C0FFEE);
+        let weight_f32: Vec<f32> = (0..rows * cols).map(|_| rng.next_f32()).collect();
+        let weight_bytes: Vec<u8> = weight_f32
+            .iter()
+            .flat_map(|f| half::bf16::from_f32(*f).to_le_bytes())
+            .collect();
+        let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+        let mut out_cpu = vec![f32::NAN; rows];
+        let mut out_cuda = vec![f32::NAN; rows];
+        cpu.matvec(&weight_bytes, GgmlType::BF16, rows, cols, &x, &mut out_cpu)
+            .expect("cpu bf16 matvec failed");
+        cuda.matvec(&weight_bytes, GgmlType::BF16, rows, cols, &x, &mut out_cuda)
+            .expect("cuda bf16 matvec failed");
+        let mut worst = 0.0f32;
+        for r in 0..rows {
+            let diff = (out_cpu[r] - out_cuda[r]).abs();
+            worst = worst.max(diff);
+        }
+        eprintln!("OK: bf16 matvec parity rows={rows} cols={cols} worst_abs_err={worst:.2e}");
+        assert!(worst < 5e-2, "bf16 matvec rows={rows} cols={cols} worst_abs_err={worst:.2e}");
+    }
+}
+
 /// Q4_K (the dominant type in real GGUF models) CPU-vs-CUDA parity on random valid blocks.
 #[test]
 fn q4_k_parity() {
@@ -588,9 +624,9 @@ fn multi_x_batch_parity() {
 }
 
 #[test]
-fn large_rows_dp4a_parity() {
+fn large_rows_k_quant_parity() {
     let Some(backend) = CudaBackend::new(256 * 1024 * 1024).ok() else {
-        eprintln!("skipping large_rows_dp4a_parity: no CUDA device");
+        eprintln!("skipping large_rows_k_quant_parity: no CUDA device");
         return;
     };
     let cpu = CpuBackend::new();
@@ -1466,4 +1502,983 @@ fn qwen4_hc_mix_parity() {
     .expect("case 2 Err");
     let max_m2 = ref_m2.iter().zip(gpu_m2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(max_m2 < 1e-4, "qwen4_hc_mix case2 (dim=2048 Q8_0) max_err={max_m2}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn qwen4_gdn_step_parity() {
+    use airtier_backend::cuda::CudaBackend;
+    use airtier_backend::{ComputeBackend, CpuBackend};
+    use airtier_format::GgmlType;
+
+    let cuda = match CudaBackend::new(64 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let cpu = CpuBackend::new();
+    let dim = 256usize;
+    let n_k = 2usize;
+    let n_v = 4usize;
+    let head_k = 128usize;
+    let key_dim = head_k * n_k;
+    let value_dim = head_k * n_v;
+    let conv_ch = key_dim * 2 + value_dim;
+    let qkvz_rows = conv_ch + value_dim;
+    let conv_k = 4usize;
+    let hist = conv_k - 1;
+    let eps = 1e-6f32;
+
+    let make_f32 = |n: usize, s: f32| -> Vec<f32> {
+        (0..n).map(|i| ((i as f32) * 0.037 + s).sin() * 0.25).collect()
+    };
+    let f32_bytes = |v: &[f32]| -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    };
+
+    let w_qkvz_f = make_f32(qkvz_rows * dim, 0.1);
+    let w_ba_f = make_f32(2 * n_v * dim, 0.3);
+    let w_out_f = make_f32(dim * value_dim, 0.5);
+    let w_qkvz = f32_bytes(&w_qkvz_f);
+    let w_ba = f32_bytes(&w_ba_f);
+    let w_out = f32_bytes(&w_out_f);
+
+    let conv_w = make_f32(conv_ch * conv_k, 0.7);
+    let ssm_a: Vec<f32> = vec![-0.5, -1.2, -0.3, -2.0];
+    let ssm_dt: Vec<f32> = vec![-1.0, 0.5, -0.2, 0.8];
+    let ssm_norm: Vec<f32> = (0..head_k).map(|i| 0.8 + (i as f32) * 0.002).collect();
+    let cur = make_f32(dim, 1.1);
+
+    let mut ssm_cpu = make_f32(n_v * head_k * head_k, 0.2);
+    let mut conv_cpu = make_f32(hist * conv_ch, 0.4);
+    let mut ssm_gpu = ssm_cpu.clone();
+    let mut conv_gpu = conv_cpu.clone();
+
+    let silu = |x: f32| x / (1.0 + (-x).exp());
+    let sig = |x: f32| 1.0 / (1.0 + (-x).exp());
+    let softplus = |x: f32| {
+        let sp = x.max(-20.0);
+        if sp > 20.0 { sp } else { (1.0 + sp.exp()).ln() }
+    };
+
+    // CPU reference (run 2 consecutive steps to test recurrent state persistence too!)
+    let mut ref_out = vec![0.0f32; dim];
+    let mut gpu_out = vec![0.0f32; dim];
+    for step in 0..2 {
+        let x_step: Vec<f32> = cur.iter().map(|v| v + step as f32 * 0.1).collect();
+        let mut qkvz = vec![0.0f32; qkvz_rows];
+        let mut ba = vec![0.0f32; 2 * n_v];
+        cpu.matvec(&w_qkvz, GgmlType::F32, qkvz_rows, dim, &x_step, &mut qkvz).unwrap();
+        cpu.matvec(&w_ba, GgmlType::F32, 2 * n_v, dim, &x_step, &mut ba).unwrap();
+        let qkv = &qkvz[..conv_ch];
+        let z = &qkvz[conv_ch..];
+        let mut qkv_conv = vec![0.0f32; conv_ch];
+        for c in 0..conv_ch {
+            let mut acc = 0.0f32;
+            for t in 0..hist {
+                acc += conv_w[c * conv_k + t] * conv_cpu[t * conv_ch + c];
+            }
+            acc += conv_w[c * conv_k + hist] * qkv[c];
+            qkv_conv[c] = silu(acc);
+        }
+        conv_cpu.copy_within(conv_ch..hist * conv_ch, 0);
+        conv_cpu[(hist - 1) * conv_ch..hist * conv_ch].copy_from_slice(qkv);
+
+        let q_all = &qkv_conv[..key_dim];
+        let k_all = &qkv_conv[key_dim..2 * key_dim];
+        let v_all = &qkv_conv[2 * key_dim..conv_ch];
+        let q_scale = 1.0 / (head_k as f32).sqrt();
+        let mut y = vec![0.0f32; value_dim];
+        for h in 0..n_v {
+            let kh = h % n_k;
+            let qh = &q_all[kh * head_k..(kh + 1) * head_k];
+            let kj = &k_all[kh * head_k..(kh + 1) * head_k];
+            let vj = &v_all[h * head_k..(h + 1) * head_k];
+            let beta = sig(ba[h]);
+            let g = (ssm_a[h] * softplus(ba[n_v + h] + ssm_dt[h])).exp();
+            let k_inv = 1.0 / kj.iter().map(|&x| x * x).sum::<f32>().sqrt().max(eps);
+            let q_inv = q_scale / qh.iter().map(|&x| x * x).sum::<f32>().sqrt().max(eps);
+            let st = &mut ssm_cpu[h * head_k * head_k..(h + 1) * head_k * head_k];
+            let mut sk = vec![0.0f32; head_k];
+            for ki in 0..head_k {
+                let kv = kj[ki] * k_inv;
+                for vi in 0..head_k {
+                    let sv = st[ki * head_k + vi] * g;
+                    st[ki * head_k + vi] = sv;
+                    sk[vi] += sv * kv;
+                }
+            }
+            for vi in 0..head_k {
+                sk[vi] = beta * (vj[vi] - sk[vi]);
+            }
+            for ki in 0..head_k {
+                let kv = kj[ki] * k_inv;
+                let qv = qh[ki] * q_inv;
+                for vi in 0..head_k {
+                    let sv = st[ki * head_k + vi] + kv * sk[vi];
+                    st[ki * head_k + vi] = sv;
+                    y[h * head_k + vi] += sv * qv;
+                }
+            }
+        }
+        let mut y_norm = vec![0.0f32; value_dim];
+        for h in 0..n_v {
+            let s = h * head_k;
+            let ss: f32 = y[s..s + head_k].iter().map(|&v| v * v).sum();
+            let inv = 1.0 / (ss / head_k as f32 + eps).sqrt();
+            for i in 0..head_k {
+                y_norm[s + i] = y[s + i] * inv * ssm_norm[i] * sig(z[s + i]);
+            }
+        }
+        cpu.matvec(&w_out, GgmlType::F32, dim, value_dim, &y_norm, &mut ref_out).unwrap();
+
+        cuda.try_qwen4_gdn_step(
+            (&w_qkvz, GgmlType::F32),
+            (&w_ba, GgmlType::F32),
+            (&w_out, GgmlType::F32),
+            &conv_w,
+            &ssm_a,
+            &ssm_dt,
+            &ssm_norm,
+            &mut ssm_gpu,
+            &mut conv_gpu,
+            &x_step,
+            &mut gpu_out,
+            dim,
+            n_k,
+            n_v,
+            head_k,
+            conv_k,
+            eps,
+        )
+        .expect("qwen4_gdn_step returned None")
+        .expect("qwen4_gdn_step failed");
+
+        let max_err = ref_out
+            .iter()
+            .zip(gpu_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "qwen4_gdn_step step={step} max_err={max_err}");
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn qwen4_test_mk(n: usize, seed: f32, scale: f32) -> Vec<f32> {
+    (0..n)
+        .map(|i| ((i as f32) * 0.037 + seed).sin() * scale)
+        .collect()
+}
+
+#[cfg(feature = "cuda")]
+fn qwen4_test_f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+#[cfg(feature = "cuda")]
+fn qwen4_test_sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[cfg(feature = "cuda")]
+fn qwen4_test_grouped_norm(x: &[f32], w: &[f32], dim: usize, n_hc: usize, eps: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; n_hc * dim];
+    for c in 0..n_hc {
+        let s = c * dim;
+        let ss: f32 = x[s..s + dim].iter().map(|v| v * v).sum();
+        let inv = 1.0 / (ss / dim as f32 + eps).sqrt();
+        for i in 0..dim {
+            out[s + i] = x[s + i] * inv * w[s + i];
+        }
+    }
+    out
+}
+
+#[cfg(feature = "cuda")]
+fn qwen4_test_rope_neox(v: &mut [f32], rope_dim: usize, pos: usize, theta: f32) {
+    let half = rope_dim / 2;
+    for i in 0..half {
+        let freq = theta.powf(-((2 * i) as f32) / rope_dim as f32);
+        let (sin, cos) = ((pos as f32) * freq).sin_cos();
+        let x0 = v[i];
+        let x1 = v[i + half];
+        v[i] = x0 * cos - x1 * sin;
+        v[i + half] = x0 * sin + x1 * cos;
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn qwen4_final_logits_parity() {
+    use airtier_backend::cuda::CudaBackend;
+    use airtier_backend::{ComputeBackend, CpuBackend};
+    use airtier_format::GgmlType;
+
+    let cuda = match CudaBackend::new(64 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let cpu = CpuBackend::new();
+    let dim = 32usize;
+    let n_hc = 2usize;
+    let hc_dim = dim * n_hc;
+    let lr = 8usize;
+    let vocab = 64usize;
+    let eps = 1e-6f32;
+
+    let res_hc = qwen4_test_mk(hc_dim, 0.2, 0.5);
+    let norm = qwen4_test_mk(hc_dim, 0.4, 0.8);
+    let down_f = qwen4_test_mk(lr * hc_dim, 0.6, 0.2);
+    let up_f = qwen4_test_mk(hc_dim * lr, 0.8, 0.2);
+    let lm_f = qwen4_test_mk(vocab * dim, 1.0, 0.2);
+    let down = qwen4_test_f32_bytes(&down_f);
+    let up = qwen4_test_f32_bytes(&up_f);
+    let lm = qwen4_test_f32_bytes(&lm_f);
+
+    let xn = qwen4_test_grouped_norm(&res_hc, &norm, dim, n_hc, eps);
+    let inv_hc = 1.0 / n_hc as f32;
+    let mut lo = vec![0.0f32; lr];
+    cpu.matvec(&down, GgmlType::F32, lr, hc_dim, &xn, &mut lo).unwrap();
+    for v in &mut lo {
+        let s = *v * inv_hc;
+        *v = s * qwen4_test_sigmoid(s);
+    }
+    let mut gate = vec![0.0f32; hc_dim];
+    cpu.matvec(&up, GgmlType::F32, hc_dim, lr, &lo, &mut gate).unwrap();
+    let mut mixed = vec![0.0f32; dim];
+    for c in 0..n_hc {
+        for i in 0..dim {
+            mixed[i] += xn[c * dim + i] * qwen4_test_sigmoid(gate[c * dim + i]);
+        }
+    }
+    for v in &mut mixed {
+        *v *= inv_hc;
+    }
+    let mut ref_logits = vec![0.0f32; vocab];
+    cpu.matvec(&lm, GgmlType::F32, vocab, dim, &mixed, &mut ref_logits).unwrap();
+
+    let mut gpu_logits = vec![0.0f32; vocab];
+    cuda.try_qwen4_final_logits(
+        &res_hc,
+        &norm,
+        (&down, GgmlType::F32),
+        (&up, GgmlType::F32),
+        (&lm, GgmlType::F32),
+        dim,
+        n_hc,
+        lr,
+        vocab,
+        eps,
+        &mut gpu_logits,
+    )
+    .expect("final_logits returned None")
+    .expect("final_logits failed");
+    let max_err = ref_logits
+        .iter()
+        .zip(gpu_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_err < 1e-3, "qwen4_final_logits max_err={max_err}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn qwen4_full_attn_layer_parity() {
+    use airtier_backend::cuda::CudaBackend;
+    use airtier_backend::{ComputeBackend, CpuBackend, Qwen4FullAttnLayer};
+    use airtier_format::GgmlType;
+
+    let cuda = match CudaBackend::new(64 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let cpu = CpuBackend::new();
+    let dim = 32usize;
+    let n_hc = 2usize;
+    let hc_dim = dim * n_hc;
+    let lr = 8usize;
+    let eps = 1e-6f32;
+    let n_heads = 2usize;
+    let n_kv_heads = 1usize;
+    let head_dim = 16usize;
+    let q_dim = n_heads * head_dim;
+    let kv_dim = n_kv_heads * head_dim;
+    let rope_dim = 8usize;
+    let rope_theta = 10_000.0f32;
+    let pos = 2usize;
+    let n_prev = pos;
+    let kv_hist_cap = 4usize;
+    let idx_dim = 8usize;
+    let n_exp = 8usize;
+
+    let hc_a_norm = qwen4_test_mk(hc_dim, 0.1, 0.8);
+    let hc_f_norm = qwen4_test_mk(hc_dim, 0.2, 0.8);
+    let q_norm = qwen4_test_mk(head_dim, 0.3, 0.8);
+    let k_norm = qwen4_test_mk(head_dim, 0.4, 0.8);
+    let rows_d = lr + n_hc;
+    let hc_a_down_f = qwen4_test_mk(rows_d * hc_dim, 0.5, 0.15);
+    let hc_a_up_f = qwen4_test_mk(hc_dim * lr, 0.6, 0.15);
+    let hc_f_down_f = qwen4_test_mk(rows_d * hc_dim, 0.7, 0.15);
+    let hc_f_up_f = qwen4_test_mk(hc_dim * lr, 0.8, 0.15);
+    let q_w_f = qwen4_test_mk(2 * q_dim * dim, 0.9, 0.15);
+    let k_w_f = qwen4_test_mk(kv_dim * dim, 1.0, 0.15);
+    let v_w_f = qwen4_test_mk(kv_dim * dim, 1.1, 0.15);
+    let o_w_f = qwen4_test_mk(dim * q_dim, 1.2, 0.15);
+    let idxk_w_f = qwen4_test_mk(idx_dim * dim, 1.3, 0.15);
+    let gate_w_f = qwen4_test_mk(n_exp * dim, 1.4, 0.15);
+    let hc_a_down = qwen4_test_f32_bytes(&hc_a_down_f);
+    let hc_a_up = qwen4_test_f32_bytes(&hc_a_up_f);
+    let hc_f_down = qwen4_test_f32_bytes(&hc_f_down_f);
+    let hc_f_up = qwen4_test_f32_bytes(&hc_f_up_f);
+    let q_w = qwen4_test_f32_bytes(&q_w_f);
+    let k_w = qwen4_test_f32_bytes(&k_w_f);
+    let v_w = qwen4_test_f32_bytes(&v_w_f);
+    let o_w = qwen4_test_f32_bytes(&o_w_f);
+    let idxk_w = qwen4_test_f32_bytes(&idxk_w_f);
+    let gate_w = qwen4_test_f32_bytes(&gate_w_f);
+
+    let res_in = qwen4_test_mk(hc_dim, 1.5, 0.5);
+    let k_hist = qwen4_test_mk(n_prev * kv_dim, 1.6, 0.5);
+    let v_hist = qwen4_test_mk(n_prev * kv_dim, 1.7, 0.5);
+
+    // CPU reference.
+    let inv_hc = 1.0 / n_hc as f32;
+    let silu = |v: f32| v * qwen4_test_sigmoid(v);
+    let hc_mix_di = |res: &[f32], norm: &[f32], down: &[u8], up: &[u8]| -> (Vec<f32>, Vec<f32>) {
+        let xn = qwen4_test_grouped_norm(res, norm, dim, n_hc, eps);
+        let mut lo = vec![0.0f32; rows_d];
+        cpu.matvec(down, GgmlType::F32, rows_d, hc_dim, &xn, &mut lo).unwrap();
+        let inj = lo[lr..lr + n_hc].iter().map(|v| v * inv_hc).collect::<Vec<_>>();
+        let mut act = vec![0.0f32; lr];
+        for i in 0..lr {
+            act[i] = silu(lo[i] * inv_hc);
+        }
+        let mut gate = vec![0.0f32; hc_dim];
+        cpu.matvec(up, GgmlType::F32, hc_dim, lr, &act, &mut gate).unwrap();
+        let mut mixed = vec![0.0f32; dim];
+        for c in 0..n_hc {
+            for i in 0..dim {
+                mixed[i] += xn[c * dim + i] * qwen4_test_sigmoid(gate[c * dim + i]);
+            }
+        }
+        for v in &mut mixed {
+            *v *= inv_hc;
+        }
+        (mixed, inj)
+    };
+    let (mixed_a, inj_a) = hc_mix_di(&res_in, &hc_a_norm, &hc_a_down, &hc_a_up);
+    let mut q_full = vec![0.0f32; 2 * q_dim];
+    let mut k = vec![0.0f32; kv_dim];
+    let mut v = vec![0.0f32; kv_dim];
+    let mut idxk = vec![0.0f32; idx_dim];
+    cpu.matvec(&q_w, GgmlType::F32, 2 * q_dim, dim, &mixed_a, &mut q_full).unwrap();
+    cpu.matvec(&k_w, GgmlType::F32, kv_dim, dim, &mixed_a, &mut k).unwrap();
+    cpu.matvec(&v_w, GgmlType::F32, kv_dim, dim, &mixed_a, &mut v).unwrap();
+    cpu.matvec(&idxk_w, GgmlType::F32, idx_dim, dim, &mixed_a, &mut idxk).unwrap();
+    let mut q = vec![0.0f32; q_dim];
+    let mut gate_q = vec![0.0f32; q_dim];
+    for h in 0..n_heads {
+        let s = h * head_dim;
+        q[s..s + head_dim].copy_from_slice(&q_full[h * 2 * head_dim..(h * 2 + 1) * head_dim]);
+        gate_q[s..s + head_dim]
+            .copy_from_slice(&q_full[(h * 2 + 1) * head_dim..(h * 2 + 2) * head_dim]);
+    }
+    for h in 0..n_heads {
+        let s = h * head_dim;
+        let ss: f32 = q[s..s + head_dim].iter().map(|x| x * x).sum();
+        let inv = 1.0 / (ss / head_dim as f32 + eps).sqrt();
+        for i in 0..head_dim {
+            q[s + i] = q[s + i] * inv * q_norm[i];
+        }
+        qwen4_test_rope_neox(&mut q[s..s + rope_dim], rope_dim, pos, rope_theta);
+    }
+    for h in 0..n_kv_heads {
+        let s = h * head_dim;
+        let ss: f32 = k[s..s + head_dim].iter().map(|x| x * x).sum();
+        let inv = 1.0 / (ss / head_dim as f32 + eps).sqrt();
+        for i in 0..head_dim {
+            k[s + i] = k[s + i] * inv * k_norm[i];
+        }
+        qwen4_test_rope_neox(&mut k[s..s + rope_dim], rope_dim, pos, rope_theta);
+    }
+    let n_cells = n_prev + 1;
+    let mut k_all = vec![0.0f32; n_cells * kv_dim];
+    let mut v_all = vec![0.0f32; n_cells * kv_dim];
+    k_all[..n_prev * kv_dim].copy_from_slice(&k_hist);
+    k_all[n_prev * kv_dim..].copy_from_slice(&k);
+    v_all[..n_prev * kv_dim].copy_from_slice(&v_hist);
+    v_all[n_prev * kv_dim..].copy_from_slice(&v);
+    let repeat = n_heads / n_kv_heads;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let mut attn_out = vec![0.0f32; q_dim];
+    for h in 0..n_heads {
+        let kvh = h / repeat;
+        let qh = &q[h * head_dim..(h + 1) * head_dim];
+        let mut scores = vec![0.0f32; n_cells];
+        for t in 0..n_cells {
+            let kh = &k_all[t * kv_dim + kvh * head_dim..t * kv_dim + (kvh + 1) * head_dim];
+            scores[t] = qh.iter().zip(kh.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
+        }
+        let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0f32;
+        for s in &mut scores {
+            *s = (*s - mx).exp();
+            sum += *s;
+        }
+        for s in &mut scores {
+            *s /= sum;
+        }
+        for i in 0..head_dim {
+            let mut acc = 0.0f32;
+            for t in 0..n_cells {
+                acc += scores[t] * v_all[t * kv_dim + kvh * head_dim + i];
+            }
+            attn_out[h * head_dim + i] =
+                acc * qwen4_test_sigmoid(gate_q[h * head_dim + i]);
+        }
+    }
+    let mut sub = vec![0.0f32; dim];
+    cpu.matvec(&o_w, GgmlType::F32, dim, q_dim, &attn_out, &mut sub).unwrap();
+    let mut res_ref = res_in.clone();
+    for c in 0..n_hc {
+        let w = 2.0 * qwen4_test_sigmoid(inj_a[c]);
+        for i in 0..dim {
+            res_ref[c * dim + i] += sub[i] * w;
+        }
+    }
+    let (mixed_f, inj_f) = hc_mix_di(&res_ref, &hc_f_norm, &hc_f_down, &hc_f_up);
+    let mut logits_ref = vec![0.0f32; n_exp];
+    cpu.matvec(&gate_w, GgmlType::F32, n_exp, dim, &mixed_f, &mut logits_ref).unwrap();
+
+    let mut res_gpu = res_in.clone();
+    let mut cur_gpu = vec![0.0f32; dim];
+    let mut inj_gpu = vec![0.0f32; n_hc];
+    let mut logits_gpu = vec![0.0f32; n_exp];
+    let mut k_gpu = vec![0.0f32; kv_dim];
+    let mut v_gpu = vec![0.0f32; kv_dim];
+    let mut idxk_gpu = vec![0.0f32; idx_dim];
+    let mut call = Qwen4FullAttnLayer {
+        hc_attn_norm: &hc_a_norm,
+        hc_attn_down: (&hc_a_down, GgmlType::F32),
+        hc_attn_up: (&hc_a_up, GgmlType::F32),
+        hc_ffn_norm: &hc_f_norm,
+        hc_ffn_down: (&hc_f_down, GgmlType::F32),
+        hc_ffn_up: (&hc_f_up, GgmlType::F32),
+        gate_inp: (&gate_w, GgmlType::F32),
+        n_exp,
+        attn_q: (&q_w, GgmlType::F32),
+        attn_k: (&k_w, GgmlType::F32),
+        attn_v: (&v_w, GgmlType::F32),
+        attn_o: (&o_w, GgmlType::F32),
+        idx_k_proj: Some((&idxk_w, GgmlType::F32)),
+        attn_q_norm: &q_norm,
+        attn_k_norm: &k_norm,
+        dim,
+        n_hc,
+        lr,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        rope_dim,
+        rope_theta,
+        pos,
+        eps,
+        kv_hist_cap,
+        idx_dim,
+    };
+    cuda.try_qwen4_full_attn_layer(
+        &mut call,
+        &mut res_gpu,
+        &k_hist,
+        &v_hist,
+        &mut cur_gpu,
+        &mut inj_gpu,
+        &mut logits_gpu,
+        &mut k_gpu,
+        &mut v_gpu,
+        &mut idxk_gpu,
+    )
+    .expect("full_attn returned None")
+    .expect("full_attn failed");
+
+    let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    };
+    let errs = [
+        ("res", max_abs(&res_gpu, &res_ref)),
+        ("cur", max_abs(&cur_gpu, &mixed_f)),
+        ("inj", max_abs(&inj_gpu, &inj_f)),
+        ("logits", max_abs(&logits_gpu, &logits_ref)),
+        ("k", max_abs(&k_gpu, &k)),
+        ("v", max_abs(&v_gpu, &v)),
+        ("idxk", max_abs(&idxk_gpu, &idxk)),
+    ];
+    eprintln!("full_attn errs: {:?}", errs);
+    assert!(errs.iter().all(|(_, e)| *e < 1e-3), "full_attn mismatches: {:?}", errs);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn qwen4_recurrent_layer_parity() {
+    use airtier_backend::cuda::CudaBackend;
+    use airtier_backend::{ComputeBackend, CpuBackend, Qwen4RecurrentLayer};
+    use airtier_format::GgmlType;
+
+    let cuda = match CudaBackend::new(64 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let cpu = CpuBackend::new();
+    let dim = 32usize;
+    let n_hc = 2usize;
+    let hc_dim = dim * n_hc;
+    let lr = 8usize;
+    let eps = 1e-6f32;
+    let n_k = 1usize;
+    let n_v = 2usize;
+    let head_k = 128usize;
+    let key_dim = head_k * n_k;
+    let value_dim = head_k * n_v;
+    let conv_ch = 2 * key_dim + value_dim;
+    let qkvz_rows = conv_ch + value_dim;
+    let conv_k = 4usize;
+    let hist = conv_k - 1;
+    let n_exp = 8usize;
+    let rows_d = lr + n_hc;
+
+    let hc_a_norm = qwen4_test_mk(hc_dim, 0.1, 0.8);
+    let hc_f_norm = qwen4_test_mk(hc_dim, 0.2, 0.8);
+    let hc_a_down_f = qwen4_test_mk(rows_d * hc_dim, 0.3, 0.12);
+    let hc_a_up_f = qwen4_test_mk(hc_dim * lr, 0.4, 0.12);
+    let hc_f_down_f = qwen4_test_mk(rows_d * hc_dim, 0.5, 0.12);
+    let hc_f_up_f = qwen4_test_mk(hc_dim * lr, 0.6, 0.12);
+    let hc_a_down = qwen4_test_f32_bytes(&hc_a_down_f);
+    let hc_a_up = qwen4_test_f32_bytes(&hc_a_up_f);
+    let hc_f_down = qwen4_test_f32_bytes(&hc_f_down_f);
+    let hc_f_up = qwen4_test_f32_bytes(&hc_f_up_f);
+    let qkvz_f = qwen4_test_mk(qkvz_rows * dim, 0.7, 0.08);
+    let ba_f = qwen4_test_mk(2 * n_v * dim, 0.8, 0.1);
+    let out_f = qwen4_test_mk(dim * value_dim, 0.9, 0.08);
+    let gate_f = qwen4_test_mk(n_exp * dim, 1.0, 0.12);
+    let qkvz_w = qwen4_test_f32_bytes(&qkvz_f);
+    let ba_w = qwen4_test_f32_bytes(&ba_f);
+    let out_w = qwen4_test_f32_bytes(&out_f);
+    let gate_w = qwen4_test_f32_bytes(&gate_f);
+    let conv_w = qwen4_test_mk(conv_ch * conv_k, 1.1, 0.15);
+    let ssm_a = vec![-0.5f32, -1.2];
+    let ssm_dt = vec![-1.0f32, 0.5];
+    let ssm_norm = (0..head_k).map(|i| 0.8 + (i as f32) * 0.001).collect::<Vec<_>>();
+
+    let res_in = qwen4_test_mk(hc_dim, 1.2, 0.5);
+    let mut ssm_cpu = qwen4_test_mk(n_v * head_k * head_k, 1.4, 0.2);
+    let mut conv_cpu = qwen4_test_mk(hist * conv_ch, 1.5, 0.4);
+    let mut ssm_gpu = ssm_cpu.clone();
+    let mut conv_gpu = conv_cpu.clone();
+
+    let inv_hc = 1.0 / n_hc as f32;
+    let sig = qwen4_test_sigmoid;
+    let silu = |x: f32| x * sig(x);
+    let softplus = |x: f32| {
+        let sp = x.max(-20.0);
+        if sp > 20.0 { sp } else { (1.0 + sp.exp()).ln() }
+    };
+    let hc_mix_di = |res: &[f32], norm: &[f32], down: &[u8], up: &[u8]| -> (Vec<f32>, Vec<f32>) {
+        let xn = qwen4_test_grouped_norm(res, norm, dim, n_hc, eps);
+        let mut lo = vec![0.0f32; rows_d];
+        cpu.matvec(down, GgmlType::F32, rows_d, hc_dim, &xn, &mut lo).unwrap();
+        let inj = lo[lr..lr + n_hc].iter().map(|v| v * inv_hc).collect::<Vec<_>>();
+        let mut act = vec![0.0f32; lr];
+        for i in 0..lr {
+            act[i] = silu(lo[i] * inv_hc);
+        }
+        let mut gate = vec![0.0f32; hc_dim];
+        cpu.matvec(up, GgmlType::F32, hc_dim, lr, &act, &mut gate).unwrap();
+        let mut mixed = vec![0.0f32; dim];
+        for c in 0..n_hc {
+            for i in 0..dim {
+                mixed[i] += xn[c * dim + i] * sig(gate[c * dim + i]);
+            }
+        }
+        for v in &mut mixed {
+            *v *= inv_hc;
+        }
+        (mixed, inj)
+    };
+
+    let mut res_ref = res_in.clone();
+    let mut res_gpu = res_in.clone();
+    let mut cur_out = vec![0.0f32; dim];
+    let mut inj_out = vec![0.0f32; n_hc];
+    let mut logits_gpu = vec![0.0f32; n_exp];
+
+    for step in 0..2 {
+        // CPU reference.
+        let (mixed_a, inj_a) = hc_mix_di(&res_ref, &hc_a_norm, &hc_a_down, &hc_a_up);
+        let mut qkvz = vec![0.0f32; qkvz_rows];
+        let mut ba = vec![0.0f32; 2 * n_v];
+        cpu.matvec(&qkvz_w, GgmlType::F32, qkvz_rows, dim, &mixed_a, &mut qkvz).unwrap();
+        cpu.matvec(&ba_w, GgmlType::F32, 2 * n_v, dim, &mixed_a, &mut ba).unwrap();
+        let qkv = &qkvz[..conv_ch];
+        let z = &qkvz[conv_ch..];
+        let mut qkv_conv = vec![0.0f32; conv_ch];
+        for c in 0..conv_ch {
+            let mut acc = 0.0f32;
+            for t in 0..hist {
+                acc += conv_w[c * conv_k + t] * conv_cpu[t * conv_ch + c];
+            }
+            acc += conv_w[c * conv_k + hist] * qkv[c];
+            qkv_conv[c] = silu(acc);
+        }
+        conv_cpu.copy_within(conv_ch..hist * conv_ch, 0);
+        conv_cpu[(hist - 1) * conv_ch..hist * conv_ch].copy_from_slice(qkv);
+        let q_all = &qkv_conv[..key_dim];
+        let k_all = &qkv_conv[key_dim..2 * key_dim];
+        let v_all = &qkv_conv[2 * key_dim..conv_ch];
+        let q_scale = 1.0 / (head_k as f32).sqrt();
+        let mut y = vec![0.0f32; value_dim];
+        for h in 0..n_v {
+            let kh = h % n_k;
+            let qh = &q_all[kh * head_k..(kh + 1) * head_k];
+            let kj = &k_all[kh * head_k..(kh + 1) * head_k];
+            let vj = &v_all[h * head_k..(h + 1) * head_k];
+            let beta = sig(ba[h]);
+            let g = (ssm_a[h] * softplus(ba[n_v + h] + ssm_dt[h])).exp();
+            let k_inv = 1.0 / kj.iter().map(|&x| x * x).sum::<f32>().sqrt().max(eps);
+            let q_inv = q_scale / qh.iter().map(|&x| x * x).sum::<f32>().sqrt().max(eps);
+            let st = &mut ssm_cpu[h * head_k * head_k..(h + 1) * head_k * head_k];
+            let mut sk = vec![0.0f32; head_k];
+            for ki in 0..head_k {
+                let kv = kj[ki] * k_inv;
+                for vi in 0..head_k {
+                    let sv = st[ki * head_k + vi] * g;
+                    st[ki * head_k + vi] = sv;
+                    sk[vi] += sv * kv;
+                }
+            }
+            for vi in 0..head_k {
+                sk[vi] = beta * (vj[vi] - sk[vi]);
+            }
+            for ki in 0..head_k {
+                let kv = kj[ki] * k_inv;
+                let qv = qh[ki] * q_inv;
+                for vi in 0..head_k {
+                    let sv = st[ki * head_k + vi] + kv * sk[vi];
+                    st[ki * head_k + vi] = sv;
+                    y[h * head_k + vi] += sv * qv;
+                }
+            }
+        }
+        let mut y_norm = vec![0.0f32; value_dim];
+        for h in 0..n_v {
+            let s = h * head_k;
+            let ss: f32 = y[s..s + head_k].iter().map(|v| v * v).sum();
+            let inv = 1.0 / (ss / head_k as f32 + eps).sqrt();
+            for i in 0..head_k {
+                y_norm[s + i] = y[s + i] * inv * ssm_norm[i] * sig(z[s + i]);
+            }
+        }
+        let mut sub = vec![0.0f32; dim];
+        cpu.matvec(&out_w, GgmlType::F32, dim, value_dim, &y_norm, &mut sub).unwrap();
+        for c in 0..n_hc {
+            let w = 2.0 * sig(inj_a[c]);
+            for i in 0..dim {
+                res_ref[c * dim + i] += sub[i] * w;
+            }
+        }
+        let (mixed_f, inj_f) = hc_mix_di(&res_ref, &hc_f_norm, &hc_f_down, &hc_f_up);
+        let mut logits_ref = vec![0.0f32; n_exp];
+        cpu.matvec(&gate_w, GgmlType::F32, n_exp, dim, &mixed_f, &mut logits_ref).unwrap();
+
+        let mut call = Qwen4RecurrentLayer {
+            hc_attn_norm: &hc_a_norm,
+            hc_attn_down: (&hc_a_down, GgmlType::F32),
+            hc_attn_up: (&hc_a_up, GgmlType::F32),
+            hc_ffn_norm: &hc_f_norm,
+            hc_ffn_down: (&hc_f_down, GgmlType::F32),
+            hc_ffn_up: (&hc_f_up, GgmlType::F32),
+            gate_inp: (&gate_w, GgmlType::F32),
+            n_exp,
+            qkvz_w: (&qkvz_w, GgmlType::F32),
+            ba_w: (&ba_w, GgmlType::F32),
+            out_w: (&out_w, GgmlType::F32),
+            conv_w: &conv_w,
+            ssm_a: &ssm_a,
+            ssm_dt: &ssm_dt,
+            ssm_norm: &ssm_norm,
+            ssm_state: &mut ssm_gpu,
+            conv_state: &mut conv_gpu,
+            dim,
+            n_hc,
+            lr,
+            n_k,
+            n_v,
+            head_k,
+            conv_k,
+            eps,
+        };
+        cuda.try_qwen4_recurrent_layer(
+            &mut call,
+            &mut res_gpu,
+            &mut cur_out,
+            &mut inj_out,
+            &mut logits_gpu,
+        )
+        .expect("recurrent_layer returned None")
+        .expect("recurrent_layer failed");
+        let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+        assert!(max_abs(&res_gpu, &res_ref) < 1e-3, "recurrent step={step} res err {}", max_abs(&res_gpu, &res_ref));
+        assert!(max_abs(&cur_out, &mixed_f) < 1e-3, "recurrent step={step} cur err {}", max_abs(&cur_out, &mixed_f));
+        assert!(max_abs(&inj_out, &inj_f) < 1e-3, "recurrent step={step} inj err {}", max_abs(&inj_out, &inj_f));
+        assert!(max_abs(&logits_gpu, &logits_ref) < 1e-3, "recurrent step={step} logits err {}", max_abs(&logits_gpu, &logits_ref));
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn qwen4_moe_pinned_batch_parity() {
+    use airtier_backend::cuda::CudaBackend;
+    use airtier_backend::{ComputeBackend, CpuBackend};
+    use airtier_format::GgmlType;
+
+    let cuda = match CudaBackend::new(64 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let cpu = CpuBackend::new();
+    let dim = 256usize;
+    let exp_ffn = 256usize;
+    let n_exp = 3usize;
+    let nb_g = dim / 256;
+    let nb_d = exp_ffn / 256;
+    let iq4_rb = nb_g * 136;
+    let q4k_rb = nb_d * 144;
+
+    let make_iq4 = |seed: usize| -> Vec<u8> {
+        let mut buf = vec![0u8; exp_ffn * iq4_rb];
+        for r in 0..exp_ffn {
+            for b in 0..nb_g {
+                let off = (r * nb_g + b) * 136;
+                buf[off..off + 2].copy_from_slice(&half::f16::from_f32(0.01 + ((r + seed) % 5) as f32 * 0.002).to_le_bytes());
+                buf[off + 2..off + 4].copy_from_slice(&((0x3A55u16).wrapping_add(seed as u16 * 17)).to_le_bytes());
+                for j in 4..136 {
+                    buf[off + j] = ((r * 31 + b * 17 + j * 13 + seed * 7) & 0xFF) as u8;
+                }
+            }
+        }
+        buf
+    };
+    let make_q4k = |seed: usize| -> Vec<u8> {
+        let mut buf = vec![0u8; dim * q4k_rb];
+        for r in 0..dim {
+            for b in 0..nb_d {
+                let off = (r * nb_d + b) * 144;
+                buf[off..off + 2].copy_from_slice(&half::f16::from_f32(0.02 + ((r + seed) % 3) as f32 * 0.005).to_le_bytes());
+                buf[off + 2..off + 4].copy_from_slice(&half::f16::from_f32(0.005).to_le_bytes());
+                for j in 4..144 {
+                    buf[off + j] = ((r * 23 + b * 41 + j * 19 + seed * 11) & 0xFF) as u8;
+                }
+            }
+        }
+        buf
+    };
+
+    let gs: Vec<Vec<u8>> = (0..n_exp).map(|e| make_iq4(1 + e * 3)).collect();
+    let us: Vec<Vec<u8>> = (0..n_exp).map(|e| make_iq4(2 + e * 3)).collect();
+    let ds: Vec<Vec<u8>> = (0..n_exp).map(|e| make_q4k(3 + e * 3)).collect();
+    let cur = qwen4_test_mk(dim, 0.3, 0.5);
+
+    // Pre-pin all experts in VRAM.
+    for e in 0..n_exp {
+        assert!(cuda.cache_weight_if_fits(&gs[e]));
+        assert!(cuda.cache_weight_if_fits(&us[e]));
+        assert!(cuda.cache_weight_if_fits(&ds[e]));
+    }
+    let exp_refs: Vec<(&[u8], &[u8], &[u8])> = (0..n_exp)
+        .map(|e| (gs[e].as_slice(), us[e].as_slice(), ds[e].as_slice()))
+        .collect();
+    let mut gpu_outs = vec![0.0f32; n_exp * dim];
+    cuda.try_qwen4_moe_pinned(
+        None,
+        &exp_refs,
+        GgmlType::IQ4XS,
+        GgmlType::IQ4XS,
+        GgmlType::Q4K,
+        dim,
+        exp_ffn,
+        &cur,
+        &mut gpu_outs,
+    )
+    .expect("try_qwen4_moe_pinned returned None")
+    .expect("try_qwen4_moe_pinned failed");
+
+    // Also test standalone IQ4_XS wpr_r4 matvec path.
+    let mut single_gpu = vec![0.0f32; exp_ffn];
+    let mut single_cpu = vec![0.0f32; exp_ffn];
+    cuda.matvec(&gs[0], GgmlType::IQ4XS, exp_ffn, dim, &cur, &mut single_gpu).unwrap();
+    cpu.matvec(&gs[0], GgmlType::IQ4XS, exp_ffn, dim, &cur, &mut single_cpu).unwrap();
+    let s_err = single_gpu.iter().zip(single_cpu.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(s_err < 1e-2, "IQ4_XS wpr_r4 single matvec err={s_err}");
+
+    let silu = |x: f32| x / (1.0 + (-x).exp());
+    for e in 0..n_exp {
+        let mut g = vec![0.0f32; exp_ffn];
+        let mut u = vec![0.0f32; exp_ffn];
+        let mut ref_o = vec![0.0f32; dim];
+        cpu.matvec(&gs[e], GgmlType::IQ4XS, exp_ffn, dim, &cur, &mut g).unwrap();
+        cpu.matvec(&us[e], GgmlType::IQ4XS, exp_ffn, dim, &cur, &mut u).unwrap();
+        for i in 0..exp_ffn {
+            g[i] = silu(g[i]) * u[i];
+        }
+        cpu.matvec(&ds[e], GgmlType::Q4K, dim, exp_ffn, &g, &mut ref_o).unwrap();
+        let got_o = &gpu_outs[e * dim..(e + 1) * dim];
+        let max_err = got_o
+            .iter()
+            .zip(ref_o.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let scale = ref_o.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+        assert!(
+            max_err < 1e-2 * scale,
+            "qwen4_moe_pinned_batch exp={e} max_err={max_err} scale={scale}"
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn q8_0_coal_parity() {
+    use airtier_backend::cuda::CudaBackend;
+    use airtier_backend::{ComputeBackend, CpuBackend};
+    use airtier_format::GgmlType;
+
+    let cuda = match CudaBackend::new(64 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let cpu = CpuBackend::new();
+    let rows = 260usize;
+    let cols = 8192usize;
+    let nb = cols / 32;
+    let mut w = vec![0u8; rows * nb * 34];
+    for r in 0..rows {
+        for b in 0..nb {
+            let off = (r * nb + b) * 34;
+            w[off..off + 2].copy_from_slice(&half::f16::from_f32(0.005 + ((r + b) % 7) as f32 * 0.001).to_le_bytes());
+            for j in 0..32 {
+                w[off + 2 + j] = (((r * 17 + b * 11 + j * 7) % 63) as i8 - 31) as u8;
+            }
+        }
+    }
+    let x = qwen4_test_mk(cols, 0.4, 0.5);
+    let mut ref_o = vec![0.0f32; rows];
+    let mut gpu_o = vec![0.0f32; rows];
+    cpu.matvec(&w, GgmlType::Q8_0, rows, cols, &x, &mut ref_o).unwrap();
+    cuda.matvec(&w, GgmlType::Q8_0, rows, cols, &x, &mut gpu_o).unwrap();
+    let max_err = ref_o.iter().zip(gpu_o.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let scale = ref_o.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+    assert!(max_err < 1e-4 * scale, "q8_0_coal rows=260 cols=8192 err={max_err} scale={scale}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn qwen4_devres_chain_parity() {
+    use airtier_backend::cuda::CudaBackend;
+    use airtier_backend::{ComputeBackend, CpuBackend};
+    use airtier_format::GgmlType;
+
+    let cuda = match CudaBackend::new(64 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let cpu = CpuBackend::new();
+    let dim = 32usize;
+    let n_hc = 2usize;
+    let hc_dim = dim * n_hc;
+    let lr = 8usize;
+    let vocab = 64usize;
+    let eps = 1e-6f32;
+
+    let res_hc = qwen4_test_mk(hc_dim, 0.2, 0.5);
+    let prev_sub = qwen4_test_mk(dim, 0.9, 0.3);
+    let prev_inj = vec![0.4f32, -0.7f32];
+    let norm = qwen4_test_mk(hc_dim, 0.4, 0.8);
+    let down = qwen4_test_f32_bytes(&qwen4_test_mk(lr * hc_dim, 0.6, 0.2));
+    let up = qwen4_test_f32_bytes(&qwen4_test_mk(hc_dim * lr, 0.8, 0.2));
+    let lm = qwen4_test_f32_bytes(&qwen4_test_mk(vocab * dim, 1.0, 0.2));
+
+    // Step 1: seed persistent device residual buffer via devres final logits (no combine yet).
+    let mut dummy = vec![0.0f32; vocab];
+    cuda.try_qwen4_final_logits_devres(
+        Some(&res_hc),
+        None,
+        &norm,
+        (&down, GgmlType::F32),
+        (&up, GgmlType::F32),
+        (&lm, GgmlType::F32),
+        dim,
+        n_hc,
+        lr,
+        vocab,
+        eps,
+        &mut dummy,
+    )
+    .expect("seed None")
+    .expect("seed Err");
+
+    // Step 2: combine prev_sub/prev_inj on device WITHOUT re-uploading res_hc!
+    let mut gpu_logits = vec![0.0f32; vocab];
+    cuda.try_qwen4_final_logits_devres(
+        None,
+        Some((&prev_sub, &prev_inj)),
+        &norm,
+        (&down, GgmlType::F32),
+        (&up, GgmlType::F32),
+        (&lm, GgmlType::F32),
+        dim,
+        n_hc,
+        lr,
+        vocab,
+        eps,
+        &mut gpu_logits,
+    )
+    .expect("devres None")
+    .expect("devres Err");
+
+    // Reference: combine on host, then run standard final logits.
+    let mut res_ref = res_hc.clone();
+    for c in 0..n_hc {
+        let w = 2.0 * qwen4_test_sigmoid(prev_inj[c]);
+        for i in 0..dim {
+            res_ref[c * dim + i] += prev_sub[i] * w;
+        }
+    }
+    let mut ref_res_dl = vec![0.0f32; hc_dim];
+    assert!(cuda.qwen4_download_devres(&mut ref_res_dl));
+    let res_err = res_ref.iter().zip(ref_res_dl.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(res_err < 1e-5, "devres downloaded res mismatch: {res_err}");
+
+    let xn = qwen4_test_grouped_norm(&res_ref, &norm, dim, n_hc, eps);
+    let inv_hc = 1.0 / n_hc as f32;
+    let mut lo = vec![0.0f32; lr];
+    cpu.matvec(&down, GgmlType::F32, lr, hc_dim, &xn, &mut lo).unwrap();
+    for v in &mut lo {
+        let s = *v * inv_hc;
+        *v = s * qwen4_test_sigmoid(s);
+    }
+    let mut gate = vec![0.0f32; hc_dim];
+    cpu.matvec(&up, GgmlType::F32, hc_dim, lr, &lo, &mut gate).unwrap();
+    let mut mixed = vec![0.0f32; dim];
+    for c in 0..n_hc {
+        for i in 0..dim {
+            mixed[i] += xn[c * dim + i] * qwen4_test_sigmoid(gate[c * dim + i]);
+        }
+    }
+    for v in &mut mixed {
+        *v *= inv_hc;
+    }
+    let mut ref_logits = vec![0.0f32; vocab];
+    cpu.matvec(&lm, GgmlType::F32, vocab, dim, &mixed, &mut ref_logits).unwrap();
+    let max_err = ref_logits.iter().zip(gpu_logits.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_err < 1e-3, "qwen4_devres_chain logits err={max_err}");
 }

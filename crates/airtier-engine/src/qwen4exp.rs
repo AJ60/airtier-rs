@@ -393,6 +393,10 @@ pub struct Qwen4ExpEngine<'a, B: ComputeBackend> {
     conv_states: Vec<Vec<f32>>,
     // Raw indexer keys per full-attn layer for QSA pooling when seq_len > indexer_top_k.
     idx_raw_k: Vec<Vec<Vec<f32>>>,
+    // Incremental RAM mirror of active short-context KV window (< indexer_top_k) to avoid
+    // O(pos^2) repeated dequantization from compressed PagedKvCache on every decode step.
+    k_hist_ram: Vec<Vec<f32>>,
+    v_hist_ram: Vec<Vec<f32>>,
     // PLE dilated causal conv history & token history.
     ple_conv_state: Vec<f32>,
     token_history: Vec<u32>,
@@ -413,6 +417,14 @@ pub struct Qwen4ExpEngine<'a, B: ComputeBackend> {
     exp_pin_total: u64,
     exp_pinned_count: usize,
     tokens_seen: usize,
+    // Per-token MoE sub-timings (ns) for AIRTIER_PROFILE_Q4 diagnostics.
+    prof_cpu_gu_ns: u128,
+    prof_cpu_quant_ns: u128,
+    prof_cpu_dn_ns: u128,
+    prof_gpu_moe_ns: u128,
+    prof_moe_pre_ns: u128,
+    prof_moe_join_ns: u128,
+    prof_moe_post_ns: u128,
 }
 
 impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
@@ -606,6 +618,7 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         let exp_ffn = qcfg.expert_ffn_dim;
         let hc_lr = qcfg.hc_low_rank;
         let n_hc = qcfg.n_hc;
+        let n_kv_layers = attn_layer_map.iter().filter(|x| x.is_some()).count();
         Ok(Self {
             config,
             qcfg,
@@ -623,6 +636,8 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             ssm_states,
             conv_states,
             idx_raw_k,
+            k_hist_ram: (0..n_kv_layers).map(|_| Vec::new()).collect(),
+            v_hist_ram: (0..n_kv_layers).map(|_| Vec::new()).collect(),
             ple_conv_state,
             token_history: Vec::new(),
             sc_r_logits: vec![0.0f32; n_exp],
@@ -642,6 +657,13 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             exp_pin_total: 0,
             exp_pinned_count: 0,
             tokens_seen: 0,
+            prof_cpu_gu_ns: 0,
+            prof_cpu_quant_ns: 0,
+            prof_cpu_dn_ns: 0,
+            prof_gpu_moe_ns: 0,
+            prof_moe_pre_ns: 0,
+            prof_moe_join_ns: 0,
+            prof_moe_post_ns: 0,
         })
     }
 
@@ -898,6 +920,28 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         let lc = &self.layer_cache[layer];
         let qkvz_t = lc.attn_qkv_gate.ok_or_else(|| EngineError::MissingTensor("attn_qkv_gate".to_string()))?;
         let ba_t = lc.ssm_beta_alpha.ok_or_else(|| EngineError::MissingTensor("ssm_beta_alpha".to_string()))?;
+        let out_t = lc.ssm_out.ok_or_else(|| EngineError::MissingTensor("ssm_out".to_string()))?;
+        if let Some(res) = self.backend.try_qwen4_gdn_step(
+            (qkvz_t.data, qkvz_t.ty),
+            (ba_t.data, ba_t.ty),
+            (out_t.data, out_t.ty),
+            &lc.ssm_conv_w,
+            &lc.ssm_a,
+            &lc.ssm_dt,
+            &lc.ssm_norm,
+            &mut self.ssm_states[layer],
+            &mut self.conv_states[layer],
+            cur,
+            out,
+            dim,
+            n_k,
+            n_v,
+            head_k,
+            conv_k,
+            eps,
+        ) {
+            return res.map_err(|e| EngineError::Backend(e.to_string()));
+        }
         let mut qkvz = vec![0.0f32; conv_ch + value_dim];
         let mut ba = vec![0.0f32; n_v * 2];
         {
@@ -1203,18 +1247,28 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             .map_err(|e| EngineError::Backend(e.to_string()))
     }
 
-    fn run_moe(&mut self, layer: usize, cur: &[f32], out: &mut [f32]) -> Result<(), EngineError> {
+    fn run_moe(
+        &mut self,
+        layer: usize,
+        cur: &[f32],
+        out: &mut [f32],
+        logits_ready: bool,
+    ) -> Result<(), EngineError> {
         let dim = self.qcfg.dim;
         let n_exp = self.qcfg.expert_count;
         let top_k = self.qcfg.expert_used_count;
         let exp_ffn = self.qcfg.expert_ffn_dim;
         let sh_ffn = self.qcfg.shared_ffn_dim;
         let lc = &self.layer_cache[layer];
+        let prof_moe = std::env::var_os("AIRTIER_PROFILE_Q4").is_some();
+        let t_moe_entry = prof_moe.then(std::time::Instant::now);
 
-        let rb = lc.gate_inp;
-        self.backend
-            .matvec(rb.data, rb.ty, n_exp, dim, cur, &mut self.sc_r_logits)
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        if !logits_ready {
+            let rb = lc.gate_inp;
+            self.backend
+                .matvec(rb.data, rb.ty, n_exp, dim, cur, &mut self.sc_r_logits)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
         self.backend.softmax(&mut self.sc_r_logits);
 
         // Partial top-k selection without allocating/sorting all 256 logits.
@@ -1275,7 +1329,9 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         let mut n_gpu = 0usize;
         let can_pin = self.tokens_seen >= 1 && std::env::var("AIRTIER_Q4_PIN").as_deref() != Ok("0");
         let exp_bytes = gs + us + ds;
-        const VRAM_RESERVE: usize = 256 * 1024 * 1024;
+        // CudaBackend::new_auto already keeps a 256 MiB OS/driver headroom; retain a small
+        // scratch margin here so ~130 extra hot experts fit in VRAM instead of idling.
+        const VRAM_RESERVE: usize = 32 * 1024 * 1024;
         for slot in 0..tk {
             let eid = top[slot].0;
             self.exp_pin_total += 1;
@@ -1312,16 +1368,26 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         let gpu_slots = &gpu_slots[..n_gpu];
 
         // Overlap shared expert + VRAM-pinned routed experts (CUDA) with CPU routed experts!
-        let ((), sh_out) = rayon::join(
-            || {
+        if let (Some(t), Some(te)) = (prof_moe.then(std::time::Instant::now), t_moe_entry) {
+            self.prof_moe_pre_ns += t.duration_since(te).as_nanos();
+        }
+        let t_join = prof_moe.then(std::time::Instant::now);
+        let ((cpu_gu_ns, cpu_q_ns, cpu_dn_ns), (sh_out, gpu_res, gpu_moe_ns)) = rayon::join(
+            || -> (u128, u128, u128) {
                 if n_cpu == 0 {
-                    return;
+                    return (0, 0, 0);
                 }
-                // Phase 1: fused gate+up+SiLU split into 2 row chunks per CPU expert (up to 16 tasks).
-                let gu_chunk = (exp_ffn / 2).max(64);
+                let t0 = prof_moe.then(std::time::Instant::now);
+                // Phase 1: fused gate+up+SiLU split to keep all CPU threads saturated
+                // even when 40-50% of experts are pinned on GPU (n_cpu = 2..5).
+                let target_chunks = if n_cpu <= 3 { 8 } else if n_cpu <= 5 { 6 } else { 4 };
+                let gu_chunk = ((exp_ffn + target_chunks - 1) / target_chunks).max(64);
                 let chunks_per_exp = (exp_ffn + gu_chunk - 1) / gu_chunk;
                 let inter_ptr = exp_inter.as_mut_ptr() as usize;
-                let q8_ptrs: Vec<usize> = q8k_exp.iter_mut().map(|q| q as *mut iq_quants::Q8KRow as usize).collect();
+                let mut q8_ptrs = [0usize; 16];
+                for (i, q) in q8k_exp.iter_mut().enumerate().take(tk) {
+                    q8_ptrs[i] = q as *mut iq_quants::Q8KRow as usize;
+                }
 
                 let n_gu_tasks = n_cpu * chunks_per_exp;
                 (0..n_gu_tasks).into_par_iter().for_each(|ti| {
@@ -1356,6 +1422,7 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                     }
                 });
 
+                let t1 = prof_moe.then(std::time::Instant::now);
                 // Quantize each CPU expert's intermediate activation to Q8_K once.
                 cpu_slots.par_iter().for_each(|&slot| {
                     let x_inter = unsafe {
@@ -1368,8 +1435,10 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                     iq_quants::quantize_row_q8_k_into(x_inter, qrow);
                 });
 
-                // Phase 2: down projection split into 2 row chunks per CPU expert.
-                let dn_chunk = (dim / 2).max(128);
+                let t2 = prof_moe.then(std::time::Instant::now);
+                // Phase 2: down projection split to keep all CPU threads saturated.
+                let dn_target = if n_cpu <= 3 { 8 } else if n_cpu <= 5 { 6 } else { 4 };
+                let dn_chunk = ((dim + dn_target - 1) / dn_target).max(128);
                 let dn_chunks_per_exp = (dim + dn_chunk - 1) / dn_chunk;
                 let outs_ptr = exp_outs.as_mut_ptr() as usize;
                 let n_dn_tasks = n_cpu * dn_chunks_per_exp;
@@ -1396,18 +1465,28 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                     let d_slice = &db[eid * ds + r0 * d_row_bytes..eid * ds + (r0 + nr) * d_row_bytes];
                     let _ = airtier_backend::matvec_q8k_serial(d_slice, dt, nr, exp_ffn, x_inter, qrow, dst);
                 });
+                let t3 = prof_moe.then(std::time::Instant::now);
+                let elapsed = |a: Option<std::time::Instant>, b: Option<std::time::Instant>| -> u128 {
+                    match (a, b) {
+                        (Some(a), Some(b)) => b.duration_since(a).as_nanos(),
+                        _ => 0,
+                    }
+                };
+                (elapsed(t0, t1), elapsed(t1, t2), elapsed(t2, t3))
             },
-            || -> (Vec<f32>, Vec<(usize, Vec<f32>)>) {
+            || -> (Vec<f32>, Vec<(usize, Vec<f32>)>, u128) {
+                let tg0 = prof_moe.then(std::time::Instant::now);
                 let mut sh = vec![0.0f32; dim];
-                let mut gpu_exp_slices: Vec<(&[u8], &[u8], &[u8])> = Vec::with_capacity(n_gpu);
-                for &slot in gpu_slots {
+                let mut gpu_exp_slices = [(&[][..], &[][..], &[][..]); 16];
+                for (i, &slot) in gpu_slots.iter().enumerate() {
                     let eid = top[slot].0;
-                    gpu_exp_slices.push((
+                    gpu_exp_slices[i] = (
                         &gb[eid * gs..(eid + 1) * gs],
                         &ub[eid * us..(eid + 1) * us],
                         &db[eid * ds..(eid + 1) * ds],
-                    ));
+                    );
                 }
+                let gpu_exp_slices = &gpu_exp_slices[..n_gpu];
                 let mut gpu_flat = vec![0.0f32; n_gpu * dim];
                 let shared_arg = match (sh_gate, sh_up, sh_down) {
                     (Some(sg), Some(su), Some(sd)) => {
@@ -1418,7 +1497,7 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                 let fused_ok = matches!(
                     self.backend.try_qwen4_moe_pinned(
                         shared_arg,
-                        &gpu_exp_slices,
+                        gpu_exp_slices,
                         gt, ut, dt,
                         dim, exp_ffn,
                         cur,
@@ -1461,7 +1540,7 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                             }
                         }
                     }
-                    for &(g_slice, u_slice, d_slice) in &gpu_exp_slices {
+                    for &(g_slice, u_slice, d_slice) in gpu_exp_slices {
                         let mut g = vec![0.0f32; exp_ffn];
                         let mut u = vec![0.0f32; exp_ffn];
                         let mut eo = vec![0.0f32; dim];
@@ -1475,11 +1554,23 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                         gpu_res.push((slot, eo));
                     }
                 }
-                (sh, gpu_res)
+                let tg1 = prof_moe.then(std::time::Instant::now);
+                let ns = match (tg0, tg1) {
+                    (Some(a), Some(b)) => b.duration_since(a).as_nanos(),
+                    _ => 0,
+                };
+                (sh, gpu_res, ns)
             },
         );
 
-        let (sh_out, gpu_res) = sh_out;
+        self.prof_cpu_gu_ns += cpu_gu_ns;
+        self.prof_cpu_quant_ns += cpu_q_ns;
+        self.prof_cpu_dn_ns += cpu_dn_ns;
+        self.prof_gpu_moe_ns += gpu_moe_ns;
+        let t_post = prof_moe.then(std::time::Instant::now);
+        if let (Some(tj), Some(tp)) = (t_join, t_post) {
+            self.prof_moe_join_ns += tp.duration_since(tj).as_nanos();
+        }
         for (slot, eo) in gpu_res {
             exp_outs[slot * dim..(slot + 1) * dim].copy_from_slice(&eo);
         }
@@ -1490,7 +1581,208 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                 out[i] += w * eo[i];
             }
         }
+        if let Some(tp) = t_post {
+            self.prof_moe_post_ns += tp.elapsed().as_nanos();
+        }
         Ok(())
+    }
+
+    /// Try the single-sync fused CUDA path for a recurrent layer:
+    /// HC-attn mix -> GDN step -> device residual combine -> HC-ffn mix.
+    #[allow(clippy::too_many_arguments)]
+    fn try_fused_recurrent(
+        &mut self,
+        layer: usize,
+        res_in: Option<&[f32]>,
+        prev_combine: Option<(&[f32], &[f32])>,
+        res_out: Option<&mut [f32]>,
+        cur_out: &mut [f32],
+        inj_out: &mut [f32],
+    ) -> Option<Result<(), EngineError>> {
+        let dim = self.qcfg.dim;
+        let hc = self.qcfg.n_hc;
+        let lr = self.qcfg.hc_low_rank;
+        let eps = self.qcfg.rms_norm_eps;
+        let head_k = self.qcfg.ssm_state_size;
+        let n_k = self.qcfg.ssm_group_count;
+        let n_v = self.qcfg.ssm_time_step_rank;
+        let conv_k = self.qcfg.ssm_conv_kernel;
+        let lc = &self.layer_cache[layer];
+        let hc_attn_down = lc.hc_attn_di.or(lc.hc_attn_d)?;
+        let hc_ffn_down = lc.hc_ffn_di.or(lc.hc_ffn_d)?;
+        let qkvz = lc.attn_qkv_gate?;
+        let ba = lc.ssm_beta_alpha?;
+        let outw = lc.ssm_out?;
+        let mut call = airtier_backend::Qwen4RecurrentLayer {
+            hc_attn_norm: &lc.hc_attn_norm,
+            hc_attn_down: (hc_attn_down.data, hc_attn_down.ty),
+            hc_attn_up: (lc.hc_attn_u.data, lc.hc_attn_u.ty),
+            hc_ffn_norm: &lc.hc_ffn_norm,
+            hc_ffn_down: (hc_ffn_down.data, hc_ffn_down.ty),
+            hc_ffn_up: (lc.hc_ffn_u.data, lc.hc_ffn_u.ty),
+            gate_inp: (lc.gate_inp.data, lc.gate_inp.ty),
+            n_exp: self.qcfg.expert_count,
+            qkvz_w: (qkvz.data, qkvz.ty),
+            ba_w: (ba.data, ba.ty),
+            out_w: (outw.data, outw.ty),
+            conv_w: &lc.ssm_conv_w,
+            ssm_a: &lc.ssm_a,
+            ssm_dt: &lc.ssm_dt,
+            ssm_norm: &lc.ssm_norm,
+            ssm_state: &mut self.ssm_states[layer],
+            conv_state: &mut self.conv_states[layer],
+            dim,
+            n_hc: hc,
+            lr,
+            n_k,
+            n_v,
+            head_k,
+            conv_k,
+            eps,
+        };
+        let res = self.backend.try_qwen4_recurrent_layer_devres(
+            &mut call,
+            res_in,
+            prev_combine,
+            res_out,
+            cur_out,
+            inj_out,
+            &mut self.sc_r_logits,
+        )?;
+        Some(res.map_err(|e| EngineError::Backend(e.to_string())))
+    }
+
+    /// Try the single-sync fused CUDA path for a full-attention layer:
+    /// HC-attn mix -> QKV/indexer projections -> norm+RoPE -> GPU decode attention
+    /// (with sigmoid output gate) -> O projection -> device residual combine ->
+    /// HC-ffn mix -> MoE router logits.
+    ///
+    /// Only used while `seq_len <= indexer_top_k` so the attention set is the
+    /// contiguous causal history (pooled indexer top-K falls back to the CPU path).
+    #[allow(clippy::too_many_arguments)]
+    fn try_fused_full_attn(
+        &mut self,
+        layer: usize,
+        kv_layer: usize,
+        block_table: &mut Vec<usize>,
+        pos: usize,
+        res_in: Option<&[f32]>,
+        prev_combine: Option<(&[f32], &[f32])>,
+        res_out: Option<&mut [f32]>,
+        k_out: &mut [f32],
+        v_out: &mut [f32],
+        idxk_out: &mut [f32],
+        cur_out: &mut [f32],
+        inj_out: &mut [f32],
+    ) -> Option<Result<(), EngineError>> {
+        let dim = self.qcfg.dim;
+        let hc = self.qcfg.n_hc;
+        let lr = self.qcfg.hc_low_rank;
+        let eps = self.qcfg.rms_norm_eps;
+        let n_h = self.qcfg.n_heads;
+        let n_kv = self.qcfg.n_kv_heads;
+        let hd = self.qcfg.head_dim;
+        let kv_dim = n_kv * hd;
+        let kpool = self.qcfg.compress_ratios.get(layer).copied().unwrap_or(0);
+        if pos >= self.qcfg.indexer_top_k || k_out.len() != kv_dim || v_out.len() != kv_dim {
+            return None;
+        }
+        let idx_dim = self.qcfg.indexer_key_len;
+        {
+            let lc = &self.layer_cache[layer];
+            // The fused kernel expects the combined down_inject projection (lr + n_hc rows).
+            let hc_attn_down = lc.hc_attn_di?;
+            let hc_ffn_down = lc.hc_ffn_di?;
+            let attn_q = lc.attn_q?;
+            let attn_k = lc.attn_k?;
+            let attn_v = lc.attn_v?;
+            let attn_o = lc.attn_o?;
+            let idx_k_proj = if kpool > 1 {
+                lc.idx_k_proj.map(|s| (s.data, s.ty))
+            } else {
+                None
+            };
+            let compute_idxk = idx_k_proj.is_some();
+            if compute_idxk && idxk_out.len() < idx_dim {
+                return None;
+            }
+            let kv_hist_cap = self.qcfg.indexer_top_k;
+            let k_hist = &mut self.k_hist_ram[kv_layer];
+            let v_hist = &mut self.v_hist_ram[kv_layer];
+            if pos == 0 {
+                k_hist.clear();
+                v_hist.clear();
+            } else if k_hist.len() != pos * kv_dim || v_hist.len() != pos * kv_dim {
+                k_hist.resize(pos * kv_dim, 0.0);
+                v_hist.resize(pos * kv_dim, 0.0);
+                for t in 0..pos {
+                    let dst = &mut k_hist[t * kv_dim..(t + 1) * kv_dim];
+                    if let Err(e) = self.kv_cache.read_k(block_table, kv_layer, t, dst) {
+                        return Some(Err(EngineError::Backend(e.to_string())));
+                    }
+                    let dst = &mut v_hist[t * kv_dim..(t + 1) * kv_dim];
+                    if let Err(e) = self.kv_cache.read_v(block_table, kv_layer, t, dst) {
+                        return Some(Err(EngineError::Backend(e.to_string())));
+                    }
+                }
+            }
+            let mut call = airtier_backend::Qwen4FullAttnLayer {
+                hc_attn_norm: &lc.hc_attn_norm,
+                hc_attn_down: (hc_attn_down.data, hc_attn_down.ty),
+                hc_attn_up: (lc.hc_attn_u.data, lc.hc_attn_u.ty),
+                hc_ffn_norm: &lc.hc_ffn_norm,
+                hc_ffn_down: (hc_ffn_down.data, hc_ffn_down.ty),
+                hc_ffn_up: (lc.hc_ffn_u.data, lc.hc_ffn_u.ty),
+                gate_inp: (lc.gate_inp.data, lc.gate_inp.ty),
+                n_exp: self.qcfg.expert_count,
+                attn_q: (attn_q.data, attn_q.ty),
+                attn_k: (attn_k.data, attn_k.ty),
+                attn_v: (attn_v.data, attn_v.ty),
+                attn_o: (attn_o.data, attn_o.ty),
+                idx_k_proj,
+                attn_q_norm: &lc.attn_q_norm,
+                attn_k_norm: &lc.attn_k_norm,
+                dim,
+                n_hc: hc,
+                lr,
+                n_heads: n_h,
+                n_kv_heads: n_kv,
+                head_dim: hd,
+                rope_dim: self.qcfg.rope_dim,
+                rope_theta: self.qcfg.rope_theta,
+                pos,
+                eps,
+                kv_hist_cap,
+                idx_dim: if compute_idxk { idx_dim } else { 0 },
+            };
+            let res = self.backend.try_qwen4_full_attn_layer_devres(
+                &mut call,
+                res_in,
+                prev_combine,
+                res_out,
+                k_hist,
+                v_hist,
+                cur_out,
+                inj_out,
+                &mut self.sc_r_logits,
+                k_out,
+                v_out,
+                idxk_out,
+            )?;
+            if let Err(e) = res {
+                return Some(Err(EngineError::Backend(e.to_string())));
+            }
+            k_hist.extend_from_slice(k_out);
+            v_hist.extend_from_slice(v_out);
+            if compute_idxk {
+                // Keep raw keys for later QSA pooling once seq_len > indexer_top_k.
+                self.idx_raw_k[layer].push(idxk_out[..idx_dim].to_vec());
+            }
+        }
+        if let Err(e) = self.kv_cache.write_kv(block_table, kv_layer, pos, k_out, v_out) {
+            return Some(Err(EngineError::Backend(e.to_string())));
+        }
+        Some(Ok(()))
     }
 
     pub fn forward_token(
@@ -1503,6 +1795,13 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         let t_all = if prof { Some(std::time::Instant::now()) } else { None };
         let (mut ns_ple, mut ns_hc, mut ns_gdn, mut ns_qsa, mut ns_moe, mut ns_lm) =
             (0u128, 0u128, 0u128, 0u128, 0u128, 0u128);
+        self.prof_cpu_gu_ns = 0;
+        self.prof_cpu_quant_ns = 0;
+        self.prof_cpu_dn_ns = 0;
+        self.prof_gpu_moe_ns = 0;
+        self.prof_moe_pre_ns = 0;
+        self.prof_moe_join_ns = 0;
+        self.prof_moe_post_ns = 0;
 
         let dim = self.qcfg.dim;
         let hc = self.qcfg.n_hc;
@@ -1528,11 +1827,119 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         let mut sub_out = vec![0.0f32; dim];
         let mut cur_buf = vec![0.0f32; dim];
         let mut inj_buf = vec![0.0f32; hc];
+        let mut prev_inj_buf = vec![0.0f32; hc];
+        let mut res_out_buf = vec![0.0f32; hc_dim];
+        let kv_dim = self.qcfg.n_kv_heads * self.qcfg.head_dim;
+        let mut k_out = vec![0.0f32; kv_dim];
+        let mut v_out = vec![0.0f32; kv_dim];
+        let mut idxk_out = vec![0.0f32; self.qcfg.indexer_key_len];
+        let mut res_on_gpu = false;
+        let mut has_prev_combine = false;
         for l in 0..n_layers {
             if self.qcfg.is_ple(l) && !ple_emb.is_empty() {
+                if res_on_gpu {
+                    self.backend.qwen4_download_devres(&mut res_hc);
+                    if has_prev_combine {
+                        hc_combine(&mut res_hc, &sub_out, &prev_inj_buf, dim, hc);
+                    }
+                    res_on_gpu = false;
+                    has_prev_combine = false;
+                }
                 let t = if prof { Some(std::time::Instant::now()) } else { None };
                 self.run_ple(l, &ple_emb, &mut res_hc)?;
                 if let Some(t) = t { ns_ple += t.elapsed().as_nanos(); }
+            }
+
+            let keep_on_gpu = !self.qcfg.ple_layers.iter().any(|&pl| pl > l);
+            let res_in = if res_on_gpu { None } else { Some(&res_hc[..]) };
+            let prev_combine = if res_on_gpu && has_prev_combine {
+                Some((&sub_out[..], &prev_inj_buf[..]))
+            } else {
+                None
+            };
+            if self.qcfg.recurrent_layers[l] {
+                let t = if prof { Some(std::time::Instant::now()) } else { None };
+                let res_out = if keep_on_gpu { None } else { Some(&mut res_out_buf[..]) };
+                if let Some(res) = self.try_fused_recurrent(
+                    l,
+                    res_in,
+                    prev_combine,
+                    res_out,
+                    &mut cur_buf,
+                    &mut inj_buf,
+                ) {
+                    if let Some(t) = t { ns_gdn += t.elapsed().as_nanos(); }
+                    res?;
+                    if !keep_on_gpu {
+                        res_hc.copy_from_slice(&res_out_buf);
+                    }
+                    sub_out.fill(0.0);
+                    let t = if prof { Some(std::time::Instant::now()) } else { None };
+                    self.run_moe(l, &cur_buf, &mut sub_out, true)?;
+                    if let Some(t) = t { ns_moe += t.elapsed().as_nanos(); }
+                    if keep_on_gpu {
+                        prev_inj_buf.copy_from_slice(&inj_buf);
+                        res_on_gpu = true;
+                        has_prev_combine = true;
+                    } else {
+                        hc_combine(&mut res_hc, &sub_out, &inj_buf, dim, hc);
+                        res_on_gpu = false;
+                        has_prev_combine = false;
+                    }
+                    continue;
+                }
+            } else {
+                let kv_layer = self.attn_layer_map[l].unwrap_or(0);
+                let t = if prof { Some(std::time::Instant::now()) } else { None };
+                let res_out = if keep_on_gpu { None } else { Some(&mut res_out_buf[..]) };
+                let fused = self.try_fused_full_attn(
+                    l,
+                    kv_layer,
+                    block_table,
+                    pos,
+                    res_in,
+                    prev_combine,
+                    res_out,
+                    &mut k_out,
+                    &mut v_out,
+                    &mut idxk_out,
+                    &mut cur_buf,
+                    &mut inj_buf,
+                );
+                if let Some(res) = fused {
+                    if let Some(t) = t {
+                        ns_qsa += t.elapsed().as_nanos();
+                    }
+                    res?;
+                    if !keep_on_gpu {
+                        res_hc.copy_from_slice(&res_out_buf);
+                    }
+                    sub_out.fill(0.0);
+                    let t = if prof { Some(std::time::Instant::now()) } else { None };
+                    self.run_moe(l, &cur_buf, &mut sub_out, true)?;
+                    if let Some(t) = t {
+                        ns_moe += t.elapsed().as_nanos();
+                    }
+                    if keep_on_gpu {
+                        prev_inj_buf.copy_from_slice(&inj_buf);
+                        res_on_gpu = true;
+                        has_prev_combine = true;
+                    } else {
+                        hc_combine(&mut res_hc, &sub_out, &inj_buf, dim, hc);
+                        res_on_gpu = false;
+                        has_prev_combine = false;
+                    }
+                    continue;
+                }
+            }
+
+            if res_on_gpu {
+                self.backend.qwen4_download_devres(&mut res_hc);
+                if has_prev_combine {
+                    hc_combine(&mut res_hc, &sub_out, &prev_inj_buf, dim, hc);
+                }
+                res_on_gpu = false;
+                has_prev_combine = false;
             }
 
             let t = if prof { Some(std::time::Instant::now()) } else { None };
@@ -1572,24 +1979,61 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
 
             sub_out.fill(0.0);
             let t = if prof { Some(std::time::Instant::now()) } else { None };
-            self.run_moe(l, &cur_buf, &mut sub_out)?;
+            self.run_moe(l, &cur_buf, &mut sub_out, false)?;
             if let Some(t) = t { ns_moe += t.elapsed().as_nanos(); }
             hc_combine(&mut res_hc, &sub_out, &inj_buf, dim, hc);
         }
 
         // Final HC mixer replaces output_norm (no separate norm tensor).
-        let t = if prof { Some(std::time::Instant::now()) } else { None };
-        let h_norm = std::mem::take(&mut self.hc_head_norm);
-        let res = self.hc_mix_cached(&res_hc, &h_norm, None, Some(self.hc_head_down), self.hc_head_up, None, None);
-        self.hc_head_norm = h_norm;
-        res?;
-        if let Some(t) = t { ns_hc += t.elapsed().as_nanos(); }
         let mut logits = vec![0.0f32; self.config.vocab_size];
-        let t = if prof { Some(std::time::Instant::now()) } else { None };
-        self.backend
-            .matvec(self.lm_head.data, self.lm_head.ty, self.config.vocab_size, dim, &self.sc_hc_mixed, &mut logits)
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
-        if let Some(t) = t { ns_lm += t.elapsed().as_nanos(); }
+        let (fused_opt, fused_t) = {
+            let h_norm = std::mem::take(&mut self.hc_head_norm);
+            let res_in = if res_on_gpu { None } else { Some(&res_hc[..]) };
+            let prev_combine = if res_on_gpu && has_prev_combine {
+                Some((&sub_out[..], &inj_buf[..]))
+            } else {
+                None
+            };
+            let t = if prof { Some(std::time::Instant::now()) } else { None };
+            let r = self.backend.try_qwen4_final_logits_devres(
+                res_in,
+                prev_combine,
+                &h_norm,
+                (self.hc_head_down.data, self.hc_head_down.ty),
+                (self.hc_head_up.data, self.hc_head_up.ty),
+                (self.lm_head.data, self.lm_head.ty),
+                dim,
+                hc,
+                self.qcfg.hc_low_rank,
+                self.config.vocab_size,
+                self.qcfg.rms_norm_eps,
+                &mut logits,
+            );
+            self.hc_head_norm = h_norm;
+            (r, t)
+        };
+        if let Some(res) = fused_opt {
+            if let Some(t) = fused_t { ns_lm += t.elapsed().as_nanos(); }
+            res.map_err(|e| EngineError::Backend(e.to_string()))?;
+        } else {
+            if res_on_gpu {
+                self.backend.qwen4_download_devres(&mut res_hc);
+                if has_prev_combine {
+                    hc_combine(&mut res_hc, &sub_out, &inj_buf, dim, hc);
+                }
+            }
+            let t = if prof { Some(std::time::Instant::now()) } else { None };
+            let h_norm = std::mem::take(&mut self.hc_head_norm);
+            let res = self.hc_mix_cached(&res_hc, &h_norm, None, Some(self.hc_head_down), self.hc_head_up, None, None);
+            self.hc_head_norm = h_norm;
+            res?;
+            if let Some(t) = t { ns_hc += t.elapsed().as_nanos(); }
+            let t = if prof { Some(std::time::Instant::now()) } else { None };
+            self.backend
+                .matvec(self.lm_head.data, self.lm_head.ty, self.config.vocab_size, dim, &self.sc_hc_mixed, &mut logits)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            if let Some(t) = t { ns_lm += t.elapsed().as_nanos(); }
+        }
         if let Some(t) = t_all {
             let hit_pct = if self.exp_pin_total > 0 {
                 100.0 * self.exp_pin_hits as f64 / self.exp_pin_total as f64
@@ -1597,13 +2041,20 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                 0.0
             };
             eprintln!(
-                "[q4-prof pos={pos}] tot={:.1}ms ple={:.1} hc={:.1} gdn={:.1} qsa={:.1} moe={:.1} lm={:.1} pin={} ({:.1}%)",
+                "[q4-prof pos={pos}] tot={:.1}ms ple={:.1} hc={:.1} gdn={:.1} qsa={:.1} moe={:.1} (cpu gu={:.1} q={:.1} dn={:.1} gpu={:.1} pre={:.1} join={:.1} post={:.1}) lm={:.1} pin={} ({:.1}%)",
                 t.elapsed().as_secs_f64() * 1e3,
                 ns_ple as f64 / 1e6,
                 ns_hc as f64 / 1e6,
                 ns_gdn as f64 / 1e6,
                 ns_qsa as f64 / 1e6,
                 ns_moe as f64 / 1e6,
+                self.prof_cpu_gu_ns as f64 / 1e6,
+                self.prof_cpu_quant_ns as f64 / 1e6,
+                self.prof_cpu_dn_ns as f64 / 1e6,
+                self.prof_gpu_moe_ns as f64 / 1e6,
+                self.prof_moe_pre_ns as f64 / 1e6,
+                self.prof_moe_join_ns as f64 / 1e6,
+                self.prof_moe_post_ns as f64 / 1e6,
                 ns_lm as f64 / 1e6,
                 self.exp_pinned_count,
                 hit_pct,
@@ -1630,6 +2081,11 @@ impl<'a, B: ComputeBackend> ForwardEngine for Qwen4ExpEngine<'a, B> {
         self.kv_cache.allocated_blocks()
     }
     fn snapshot_state(&mut self) -> Option<EngineSnapshot> {
+        for (ssm, conv) in self.ssm_states.iter_mut().zip(self.conv_states.iter_mut()) {
+            if !ssm.is_empty() && !conv.is_empty() {
+                self.backend.sync_gdp_state_to_host(ssm, conv);
+            }
+        }
         Some(EngineSnapshot {
             ssm_states: self.ssm_states.clone(),
             conv_states: self.conv_states.clone(),
@@ -1644,6 +2100,11 @@ impl<'a, B: ComputeBackend> ForwardEngine for Qwen4ExpEngine<'a, B> {
         for (dst, src) in self.conv_states.iter_mut().zip(snap.conv_states.iter()) {
             if dst.len() == src.len() {
                 dst.copy_from_slice(src);
+            }
+        }
+        for (ssm, conv) in self.ssm_states.iter().zip(self.conv_states.iter()) {
+            if !ssm.is_empty() && !conv.is_empty() {
+                self.backend.sync_gdp_state_from_host(ssm, conv);
             }
         }
     }

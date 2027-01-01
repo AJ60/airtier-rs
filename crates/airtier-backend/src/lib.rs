@@ -483,6 +483,69 @@ impl ComputeBackend for DynamicBackend {
 }
 
 /// Hardware compute abstraction implemented by CPU (AVX2/rayon) and future CUDA (`sm_86+`).
+/// Parameters for a fused single-sync `qwen4exp` recurrent layer
+/// (HC-attn mix -> GDN step -> device residual combine -> HC-ffn mix).
+pub struct Qwen4RecurrentLayer<'a> {
+    pub hc_attn_norm: &'a [f32],
+    pub hc_attn_down: (&'a [u8], GgmlType),
+    pub hc_attn_up: (&'a [u8], GgmlType),
+    pub hc_ffn_norm: &'a [f32],
+    pub hc_ffn_down: (&'a [u8], GgmlType),
+    pub hc_ffn_up: (&'a [u8], GgmlType),
+    pub gate_inp: (&'a [u8], GgmlType),
+    pub n_exp: usize,
+    pub qkvz_w: (&'a [u8], GgmlType),
+    pub ba_w: (&'a [u8], GgmlType),
+    pub out_w: (&'a [u8], GgmlType),
+    pub conv_w: &'a [f32],
+    pub ssm_a: &'a [f32],
+    pub ssm_dt: &'a [f32],
+    pub ssm_norm: &'a [f32],
+    pub ssm_state: &'a mut [f32],
+    pub conv_state: &'a mut [f32],
+    pub dim: usize,
+    pub n_hc: usize,
+    pub lr: usize,
+    pub n_k: usize,
+    pub n_v: usize,
+    pub head_k: usize,
+    pub conv_k: usize,
+    pub eps: f32,
+}
+
+/// Parameters for a fused single-sync `qwen4exp` full-attention layer
+/// (HC-attn mix -> QKV -> norm/RoPE -> GPU decode attention -> O proj ->
+/// device residual combine -> HC-ffn mix -> MoE router logits).
+pub struct Qwen4FullAttnLayer<'a> {
+    pub hc_attn_norm: &'a [f32],
+    pub hc_attn_down: (&'a [u8], GgmlType),
+    pub hc_attn_up: (&'a [u8], GgmlType),
+    pub hc_ffn_norm: &'a [f32],
+    pub hc_ffn_down: (&'a [u8], GgmlType),
+    pub hc_ffn_up: (&'a [u8], GgmlType),
+    pub gate_inp: (&'a [u8], GgmlType),
+    pub n_exp: usize,
+    pub attn_q: (&'a [u8], GgmlType),
+    pub attn_k: (&'a [u8], GgmlType),
+    pub attn_v: (&'a [u8], GgmlType),
+    pub attn_o: (&'a [u8], GgmlType),
+    pub idx_k_proj: Option<(&'a [u8], GgmlType)>,
+    pub attn_q_norm: &'a [f32],
+    pub attn_k_norm: &'a [f32],
+    pub dim: usize,
+    pub n_hc: usize,
+    pub lr: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub rope_dim: usize,
+    pub rope_theta: f32,
+    pub pos: usize,
+    pub eps: f32,
+    pub kv_hist_cap: usize,
+    pub idx_dim: usize,
+}
+
 pub trait ComputeBackend: Send + Sync {
     fn rmsnorm(&self, x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) -> Result<(), BackendError>;
     fn rope(&self, qk: &mut [f32], head_dim: usize, pos: usize, theta_base: f32);
@@ -771,6 +834,138 @@ pub trait ComputeBackend: Send + Sync {
         _exp_ffn: usize,
         _cur: &[f32],
         _gpu_outs: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
+    /// Fused single-sync recurrent layer for `qwen4exp`
+    /// (HC-attn mix -> GDN step -> device residual combine -> HC-ffn mix).
+    fn try_qwen4_recurrent_layer(
+        &self,
+        _call: &mut Qwen4RecurrentLayer<'_>,
+        _res_hc: &mut [f32],
+        _cur_out: &mut [f32],
+        _inj_out: &mut [f32],
+        _logits_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_qwen4_recurrent_layer_devres(
+        &self,
+        _call: &mut Qwen4RecurrentLayer<'_>,
+        _res_in: Option<&[f32]>,
+        _prev_combine: Option<(&[f32], &[f32])>,
+        _res_out: Option<&mut [f32]>,
+        _cur_out: &mut [f32],
+        _inj_out: &mut [f32],
+        _logits_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
+    /// Fused single-sync full-attention layer for `qwen4exp`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_qwen4_full_attn_layer(
+        &self,
+        _call: &mut Qwen4FullAttnLayer<'_>,
+        _res_hc: &mut [f32],
+        _k_hist: &[f32],
+        _v_hist: &[f32],
+        _cur_out: &mut [f32],
+        _inj_out: &mut [f32],
+        _logits_out: &mut [f32],
+        _k_out: &mut [f32],
+        _v_out: &mut [f32],
+        _idxk_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_qwen4_full_attn_layer_devres(
+        &self,
+        _call: &mut Qwen4FullAttnLayer<'_>,
+        _res_in: Option<&[f32]>,
+        _prev_combine: Option<(&[f32], &[f32])>,
+        _res_out: Option<&mut [f32]>,
+        _k_hist: &[f32],
+        _v_hist: &[f32],
+        _cur_out: &mut [f32],
+        _inj_out: &mut [f32],
+        _logits_out: &mut [f32],
+        _k_out: &mut [f32],
+        _v_out: &mut [f32],
+        _idxk_out: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
+    /// Fused final HC head mix + LM head matvec for `qwen4exp`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_qwen4_final_logits(
+        &self,
+        _res_hc: &[f32],
+        _hc_norm: &[f32],
+        _hc_down: (&[u8], GgmlType),
+        _hc_up: (&[u8], GgmlType),
+        _lm_head: (&[u8], GgmlType),
+        _dim: usize,
+        _n_hc: usize,
+        _lr: usize,
+        _vocab: usize,
+        _eps: f32,
+        _logits: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_qwen4_final_logits_devres(
+        &self,
+        _res_in: Option<&[f32]>,
+        _prev_combine: Option<(&[f32], &[f32])>,
+        _hc_norm: &[f32],
+        _hc_down: (&[u8], GgmlType),
+        _hc_up: (&[u8], GgmlType),
+        _lm_head: (&[u8], GgmlType),
+        _dim: usize,
+        _n_hc: usize,
+        _lr: usize,
+        _vocab: usize,
+        _eps: f32,
+        _logits: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
+    /// Download the persistent device-side Qwen4 residual buffer back to host RAM.
+    fn qwen4_download_devres(&self, _res_hc: &mut [f32]) -> bool {
+        false
+    }
+
+    /// Fused CUDA Gated-DeltaNet step for `qwen4exp` (keeps `ssm_state`/`conv_state` in VRAM).
+    #[allow(clippy::too_many_arguments)]
+    fn try_qwen4_gdn_step(
+        &self,
+        _qkvz_w: (&[u8], GgmlType),
+        _ba_w: (&[u8], GgmlType),
+        _out_w: (&[u8], GgmlType),
+        _conv_w: &[f32],
+        _ssm_a: &[f32],
+        _ssm_dt: &[f32],
+        _ssm_norm: &[f32],
+        _ssm_state: &mut [f32],
+        _conv_state: &mut [f32],
+        _cur: &[f32],
+        _out: &mut [f32],
+        _dim: usize,
+        _n_k: usize,
+        _n_v: usize,
+        _head_k: usize,
+        _conv_k: usize,
+        _eps: f32,
     ) -> Option<Result<(), BackendError>> {
         None
     }

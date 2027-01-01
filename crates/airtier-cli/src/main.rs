@@ -98,8 +98,8 @@ enum Commands {
         /// Maximum new tokens to generate.
         #[arg(short = 'n', long, default_value_t = 64)]
         max_tokens: usize,
-        /// KV cache precision (q8_0 or f16).
-        #[arg(long, default_value = "q8_0")]
+        /// KV cache precision (q4_0, q8_0, or f16; stored in System RAM).
+        #[arg(long, default_value = "q4_0")]
         kv_dtype: String,
         /// Sampling temperature (0.0 = greedy).
         #[arg(long, default_value_t = 0.0)]

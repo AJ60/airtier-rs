@@ -3750,12 +3750,12 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         }
         let Some((_vh, vl, ve)) = victim else { return false; };
         let gguf = self.gguf;
-        let up_name = format!("blk.{vl}.ffn_up_exps.weight");
-        let dn_name = format!("blk.{vl}.ffn_down_exps.weight");
+        let up_name = &self.moe_names[vl][3];
+        let dn_name = &self.moe_names[vl][4];
         let vn_exp = self.expert_pinned[vl].len().max(1);
         let (Some(vub), Some(vdb)) = (
-            gguf.tensor_bytes(&up_name),
-            gguf.tensor_bytes(&dn_name),
+            gguf.tensor_bytes(up_name),
+            gguf.tensor_bytes(dn_name),
         ) else {
             return false;
         };
