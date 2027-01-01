@@ -637,12 +637,15 @@ impl<'a, B: ComputeBackend> Qwen35Engine<'a, B> {
             .max(cfg.ffn_dim)
             .max(q_dim * 2)
             .max(qcfg.ssm_conv_dim);
-        let kv_cache = PagedKvCache::new(
-            qcfg.n_full_attn_layers.max(1),
-            kv_dim,
-            max_ctx + DEFAULT_BLOCK_SIZE,
-            DEFAULT_BLOCK_SIZE,
-            kv_precision,
+        let kv_cache = crate::configure_kv_cache_from_env(
+            PagedKvCache::new(
+                qcfg.n_full_attn_layers.max(1),
+                kv_dim,
+                max_ctx + DEFAULT_BLOCK_SIZE,
+                DEFAULT_BLOCK_SIZE,
+                kv_precision,
+            ),
+            gguf,
         );
 
         let mut eng = Self {

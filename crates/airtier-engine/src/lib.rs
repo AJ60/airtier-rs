@@ -668,6 +668,34 @@ pub fn sample_token(logits: &[f32], params: SamplingParams, rng_state: &mut u64)
     probs[idx].0 as u32
 }
 
+/// Apply optional env-driven KV features (`AIRTIER_KV_QUEST=1`, `AIRTIER_KV_DISK_MB=<N>`).
+/// Zero overhead when neither variable is set.
+pub(crate) fn configure_kv_cache_from_env(mut kv: PagedKvCache, gguf: &GgufFile) -> PagedKvCache {
+    if std::env::var("AIRTIER_KV_QUEST").as_deref() == Ok("1") {
+        kv = kv.with_quest(true);
+    }
+    if let Some(mb) = std::env::var("AIRTIER_KV_DISK_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+    {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        let sum = gguf.summary();
+        sum.architecture.hash(&mut h);
+        sum.model_name.hash(&mut h);
+        gguf.tensors.len().hash(&mut h);
+        if let Ok(store) = airtier_kv::nvme_store::NvmeKvStore::open(
+            airtier_kv::nvme_store::NvmeKvStore::default_root(),
+            h.finish(),
+            mb,
+        ) {
+            kv = kv.with_nvme_store(store);
+        }
+    }
+    kv
+}
+
 /// Core transformer abstraction implemented by CPU (AVX2/rayon) and CUDA (sm_86+).
 pub struct TransformerEngine<'a, B: ComputeBackend> {
     pub gguf: &'a GgufFile,
@@ -688,12 +716,15 @@ impl<'a, B: ComputeBackend> TransformerEngine<'a, B> {
     ) -> Result<Self, EngineError> {
         let config = ModelConfig::from_gguf(gguf)?;
         let kv_dim = config.n_kv_heads * config.head_dim;
-        let kv_cache = PagedKvCache::new(
-            config.n_layers,
-            kv_dim,
-            max_tokens.min(config.max_ctx),
-            DEFAULT_BLOCK_SIZE,
-            kv_precision,
+        let kv_cache = configure_kv_cache_from_env(
+            PagedKvCache::new(
+                config.n_layers,
+                kv_dim,
+                max_tokens.min(config.max_ctx),
+                DEFAULT_BLOCK_SIZE,
+                kv_precision,
+            ),
+            gguf,
         );
         let expert_cap = if config.expert_count > 0 {
             (config.expert_count * config.n_layers / 4).max(16)
@@ -1455,12 +1486,15 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             }
         }
         let kv_dim = 256usize; // 1 KV head * 256 head_dim for MQA attention layers
-        let kv_cache = PagedKvCache::new(
-            n_attn_layers.max(1),
-            kv_dim,
-            max_tokens.min(config.max_ctx),
-            DEFAULT_BLOCK_SIZE,
-            kv_precision,
+        let kv_cache = configure_kv_cache_from_env(
+            PagedKvCache::new(
+                n_attn_layers.max(1),
+                kv_dim,
+                max_tokens.min(config.max_ctx),
+                DEFAULT_BLOCK_SIZE,
+                kv_precision,
+            ),
+            gguf,
         );
 
         let n_ssm_heads = nemo_cfg.ssm_time_step_rank.max(1);

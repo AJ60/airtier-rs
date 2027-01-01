@@ -454,12 +454,15 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             }
         }
         let kv_dim = qcfg.n_kv_heads * qcfg.head_dim;
-        let kv_cache = PagedKvCache::new(
-            n_attn.max(1),
-            kv_dim,
-            max_tokens + 64,
-            airtier_kv::DEFAULT_BLOCK_SIZE,
-            kv_precision,
+        let kv_cache = crate::configure_kv_cache_from_env(
+            PagedKvCache::new(
+                n_attn.max(1),
+                kv_dim,
+                max_tokens + 64,
+                airtier_kv::DEFAULT_BLOCK_SIZE,
+                kv_precision,
+            ),
+            gguf,
         );
 
         let hc_head_norm = load_f32_tensor(gguf, "output_hc_norm.weight")
