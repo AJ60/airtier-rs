@@ -5005,7 +5005,10 @@ __global__ void k_qwen4_attn_decode(
     }
 }
 
-int airtier_cuda_qwen4_full_attn_layer_dev(
+// When `d_kv_cache_buf != nullptr && io_kv_cached_len != nullptr`, reuses the persistent
+// per-layer device KV buffer so sequential decode skips the O(pos) H2D history upload and
+// only appends the 1 newly computed (k, v) token device-to-device!
+int airtier_cuda_qwen4_full_attn_layer_delta_dev(
     const void* hc_a_norm, const void* hc_a_down, int ty_a_down, const void* hc_a_up, int ty_a_up,
     const void* q_w, int ty_q, const void* k_w, int ty_k, const void* v_w, int ty_v,
     const void* o_w, int ty_o, const void* idxk_w, int ty_idxk, int compute_idxk,
@@ -5018,7 +5021,8 @@ int airtier_cuda_qwen4_full_attn_layer_dev(
     float* h_k_out, float* h_v_out, float* h_idxk_out,
     int dim, int n_hc, int lr, int n_heads, int n_kv_heads, int head_dim,
     int rope_dim, int pos, float rope_theta, float eps, int kv_hist_cap, int idx_dim,
-    const float* h_prev_sub, const float* h_prev_inj, void* d_res_buf
+    const float* h_prev_sub, const float* h_prev_inj, void* d_res_buf,
+    void* d_kv_cache_buf, int* io_kv_cached_len
 ) {
     if (head_dim > 512 || n_prev < 0 || pos != n_prev) return -1;
     int n_cells = n_prev + 1;
@@ -5029,8 +5033,9 @@ int airtier_cuda_qwen4_full_attn_layer_dev(
     int q_dim = n_heads * head_dim;
     int kv_dim = n_kv_heads * head_dim;
 
+    bool use_delta_kv = (d_kv_cache_buf != nullptr && io_kv_cached_len != nullptr);
     int need = 3 * hc_dim + rows_d + dim + 2 * n_hc + 4 * q_dim + 2 * kv_dim
-             + idx_dim + dim + n_exp + 2 * kv_hist_cap * kv_dim;
+             + idx_dim + dim + n_exp + (use_delta_kv ? 0 : 2 * kv_hist_cap * kv_dim);
     if (work_floats < need) return -1;
 
     float* d_xn = ((float*)d_work_buf) + hc_dim;
@@ -5047,19 +5052,20 @@ int airtier_cuda_qwen4_full_attn_layer_dev(
     float* d_attn_out = d_idxk + idx_dim;
     float* d_sub = d_attn_out + q_dim;
     float* d_logits = d_sub + dim;
-    float* d_k_all = d_logits + n_exp;
+    float* d_k_all = use_delta_kv ? (float*)d_kv_cache_buf : (d_logits + n_exp);
     float* d_v_all = d_k_all + (size_t)kv_hist_cap * kv_dim;
 
     bool copy_res_out = (h_res_out != nullptr);
     size_t res_floats = (h_res_in != nullptr) ? (size_t)hc_dim
                       : (h_prev_sub != nullptr ? (size_t)(dim + n_hc) : 0);
-    size_t hist_bytes = (size_t)n_prev * kv_dim * sizeof(float);
+    bool need_hist_h2d = (n_prev > 0) && !(use_delta_kv && *io_kv_cached_len == n_prev);
+    size_t hist_bytes = need_hist_h2d ? ((size_t)n_prev * kv_dim * sizeof(float)) : 0;
     size_t out_floats = (copy_res_out ? (size_t)hc_dim : 0) + dim + n_hc + n_exp + 2 * kv_dim
                       + (compute_idxk ? idx_dim : 0);
     ensure_stream_and_pinned(res_floats * sizeof(float) + 2 * hist_bytes, out_floats * sizeof(float));
     float* d_res = (float*)d_res_buf;
     if (qwen4_load_res_in(d_res, h_res_in, h_prev_sub, h_prev_inj, d_sub, d_inj_a, dim, n_hc) != 0) return -1;
-    if (n_prev > 0) {
+    if (need_hist_h2d) {
         size_t hoff = res_floats;
         memcpy((float*)g_h_x + hoff, h_khist, hist_bytes);
         memcpy((float*)g_h_x + hoff + (size_t)n_prev * kv_dim, h_vhist, hist_bytes);
@@ -5159,7 +5165,41 @@ int airtier_cuda_qwen4_full_attn_layer_dev(
     if (compute_idxk) {
         memcpy(h_idxk_out, g_h_out + off, (size_t)idx_dim * sizeof(float));
     }
+    if (use_delta_kv) {
+        *io_kv_cached_len = n_cells;
+    }
     return 0;
+}
+
+int airtier_cuda_qwen4_full_attn_layer_dev(
+    const void* hc_a_norm, const void* hc_a_down, int ty_a_down, const void* hc_a_up, int ty_a_up,
+    const void* q_w, int ty_q, const void* k_w, int ty_k, const void* v_w, int ty_v,
+    const void* o_w, int ty_o, const void* idxk_w, int ty_idxk, int compute_idxk,
+    const void* q_norm_w, const void* k_norm_w,
+    const void* hc_f_norm, const void* hc_f_down, int ty_f_down, const void* hc_f_up, int ty_f_up,
+    const void* gate_w, int ty_gate, int n_exp,
+    void* d_work_buf, int work_floats,
+    const float* h_res_in, const float* h_khist, const float* h_vhist, int n_prev,
+    float* h_res_out, float* h_cur_out, float* h_inj_out, float* h_logits_out,
+    float* h_k_out, float* h_v_out, float* h_idxk_out,
+    int dim, int n_hc, int lr, int n_heads, int n_kv_heads, int head_dim,
+    int rope_dim, int pos, float rope_theta, float eps, int kv_hist_cap, int idx_dim,
+    const float* h_prev_sub, const float* h_prev_inj, void* d_res_buf
+) {
+    return airtier_cuda_qwen4_full_attn_layer_delta_dev(
+        hc_a_norm, hc_a_down, ty_a_down, hc_a_up, ty_a_up,
+        q_w, ty_q, k_w, ty_k, v_w, ty_v, o_w, ty_o,
+        idxk_w, ty_idxk, compute_idxk, q_norm_w, k_norm_w,
+        hc_f_norm, hc_f_down, ty_f_down, hc_f_up, ty_f_up,
+        gate_w, ty_gate, n_exp, d_work_buf, work_floats,
+        h_res_in, h_khist, h_vhist, n_prev,
+        h_res_out, h_cur_out, h_inj_out, h_logits_out,
+        h_k_out, h_v_out, h_idxk_out,
+        dim, n_hc, lr, n_heads, n_kv_heads, head_dim,
+        rope_dim, pos, rope_theta, eps, kv_hist_cap, idx_dim,
+        h_prev_sub, h_prev_inj, d_res_buf,
+        nullptr, nullptr
+    );
 }
 
 // ============================================================================

@@ -208,7 +208,7 @@ unsafe extern "C" {
         h_prev_sub: *const f32, h_prev_inj: *const f32, d_res_buf: *mut c_void,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
-    fn airtier_cuda_qwen4_full_attn_layer_dev(
+    fn airtier_cuda_qwen4_full_attn_layer_delta_dev(
         hc_a_norm: *const c_void, hc_a_down: *const c_void, ty_a_down: i32,
         hc_a_up: *const c_void, ty_a_up: i32,
         q_w: *const c_void, ty_q: i32,
@@ -229,6 +229,7 @@ unsafe extern "C" {
         rope_dim: i32, pos: i32, rope_theta: f32, eps: f32,
         kv_hist_cap: i32, idx_dim: i32,
         h_prev_sub: *const f32, h_prev_inj: *const f32, d_res_buf: *mut c_void,
+        d_kv_cache_buf: *mut c_void, io_kv_cached_len: *mut i32,
     ) -> i32;
     fn airtier_cuda_qwen4_final_logits_dev(
         hc_norm: *const c_void, hc_down: *const c_void, ty_down: i32,
@@ -432,6 +433,9 @@ struct CudaCache {
     /// Per-layer captured CUDA Graphs for Qwen4 recurrent core, keyed by
     /// `(d_res_buf, d_work_buf, hc_a_norm)` so reallocated buffers never replay stale ptrs.
     qwen4_rec_graphs: HashMap<(usize, usize, usize), DevPtr>,
+    /// Persistent per-layer device KV history buffers for Qwen4 delta-append attention,
+    /// keyed by `d_q_w as usize` -> `(ptr, cap_bytes, cached_len)`.
+    qwen4_kv_hist: HashMap<usize, (DevPtr, usize, i32)>,
 }
 
 impl CudaCache {
@@ -665,6 +669,9 @@ impl CudaCache {
 
 impl Drop for CudaCache {
     fn drop(&mut self) {
+        for (_, (ptr, _, _)) in self.qwen4_kv_hist.drain() {
+            unsafe { airtier_cuda_free(ptr.0) };
+        }
         for (_, exec) in self.qwen4_rec_graphs.drain() {
             unsafe { airtier_cuda_graph_exec_destroy(exec.0) };
         }
@@ -737,6 +744,7 @@ impl CudaBackend {
                 d_act: None,
                 d_qwen4_res: None,
                 qwen4_rec_graphs: HashMap::new(),
+                qwen4_kv_hist: HashMap::new(),
             }),
             device_count: count,
             layer_cache: Mutex::new(HashMap::new()),
@@ -2387,6 +2395,34 @@ impl CudaBackend {
         let d_gate_w = cache.get_or_upload(call.gate_inp.0)?;
         let rows_d = lr + n_hc;
         let idx_dim = call.idx_dim;
+        let use_delta_kv = {
+            static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *D.get_or_init(|| std::env::var("AIRTIER_Q4_DEV_KV").as_deref() != Ok("0"))
+        };
+        let kv_key = d_q_w as usize;
+        let kv_bytes = 2 * call.kv_hist_cap * kv_dim * 4;
+        let (d_kv_ptr, mut kv_cached_len, using_delta) = if use_delta_kv {
+            if !cache.qwen4_kv_hist.contains_key(&kv_key)
+                && cache.budget_bytes.saturating_sub(cache.used_bytes) >= kv_bytes + 32 * 1024 * 1024
+            {
+                let p = unsafe { airtier_cuda_alloc(kv_bytes) };
+                if !p.is_null() {
+                    cache.used_bytes += kv_bytes;
+                    cache.qwen4_kv_hist.insert(kv_key, (DevPtr(p), kv_bytes, 0));
+                }
+            }
+            if let Some(&(ptr, cap, len)) = cache.qwen4_kv_hist.get(&kv_key) {
+                if cap >= kv_bytes {
+                    (ptr.0, if call.pos == 0 { 0 } else { len }, true)
+                } else {
+                    (std::ptr::null_mut(), 0, false)
+                }
+            } else {
+                (std::ptr::null_mut(), 0, false)
+            }
+        } else {
+            (std::ptr::null_mut(), 0, false)
+        };
         let work_floats = 3 * hc_dim
             + rows_d
             + dim
@@ -2396,7 +2432,7 @@ impl CudaBackend {
             + idx_dim
             + dim
             + call.n_exp
-            + 2 * call.kv_hist_cap * kv_dim;
+            + if using_delta { 0 } else { 2 * call.kv_hist_cap * kv_dim };
         let (_d_x, d_work) = cache.ensure_scratch(dim * 4, work_floats * 4)?;
         let d_res_buf = cache.ensure_qwen4_res(hc_dim * 4)?;
         let res_in_ptr = res_in.map_or(std::ptr::null(), |s| s.as_ptr());
@@ -2411,7 +2447,7 @@ impl CudaBackend {
             std::ptr::null_mut()
         };
         let rc = unsafe {
-            airtier_cuda_qwen4_full_attn_layer_dev(
+            airtier_cuda_qwen4_full_attn_layer_delta_dev(
                 d_hc_a_norm,
                 d_hc_a_down,
                 ty_a_down,
@@ -2466,8 +2502,15 @@ impl CudaBackend {
                 ps_ptr,
                 pi_ptr,
                 d_res_buf,
+                d_kv_ptr,
+                if using_delta { &mut kv_cached_len } else { std::ptr::null_mut() },
             )
         };
+        if rc == 0 && using_delta {
+            if let Some(entry) = cache.qwen4_kv_hist.get_mut(&kv_key) {
+                entry.2 = kv_cached_len;
+            }
+        }
         if rc == 0 {
             Some(Ok(()))
         } else {

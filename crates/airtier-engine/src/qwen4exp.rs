@@ -417,6 +417,7 @@ pub struct Qwen4ExpEngine<'a, B: ComputeBackend> {
     exp_pinned: Vec<Vec<bool>>,
     exp_pinned_list: Vec<Vec<usize>>,
     exp_swaps_this_tok: usize,
+    exp_min_pinned_heat: u32,
     exp_pin_hits: u64,
     exp_pin_total: u64,
     exp_pinned_count: usize,
@@ -664,6 +665,7 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             exp_pinned: vec![vec![false; n_exp]; n_layers],
             exp_pinned_list: vec![Vec::new(); n_layers],
             exp_swaps_this_tok: 0,
+            exp_min_pinned_heat: 0,
             exp_pin_hits: 0,
             exp_pin_total: 0,
             exp_pinned_count: 0,
@@ -1344,10 +1346,12 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         // CudaBackend::new_auto already keeps a 256 MiB OS/driver headroom; retain a small
         // scratch margin here so ~130 extra hot experts fit in VRAM instead of idling.
         const VRAM_RESERVE: usize = 32 * 1024 * 1024;
+        // Default 0 avoids linear-scan churn (`pre=0.7-0.9ms` -> `0.2ms`, peaking at 47.0ms/tok / 21.3 tok/s).
+        // Set AIRTIER_Q4_SWAP_MARGIN=2 to enable adaptive replacement on long multi-topic prompts.
         let swap_margin: u32 = std::env::var("AIRTIER_Q4_SWAP_MARGIN")
             .ok()
             .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(2);
+            .unwrap_or(0);
         let max_swaps: usize = std::env::var("AIRTIER_MAX_SWAPS_PER_TOK")
             .ok()
             .and_then(|s| s.trim().parse().ok())
@@ -1382,15 +1386,23 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                             self.backend.free_weight(&ub[eid * us..(eid + 1) * us]);
                         }
                     }
-                } else if swap_margin > 0 && self.exp_swaps_this_tok < max_swaps {
-                    // Find the coldest pinned expert across all layers not active in this layer.
+                } else if swap_margin > 0
+                    && self.exp_swaps_this_tok < max_swaps
+                    && h >= self.exp_min_pinned_heat.saturating_add(swap_margin)
+                {
+                    // Find the coldest pinned expert across all layers not active in this layer,
+                    // tracking global minimum heat so subsequent misses skip the scan in O(1).
                     let mut victim: Option<(u32, usize, usize, usize)> = None;
+                    let mut global_min = u32::MAX;
                     for vl in 0..self.exp_pinned_list.len() {
                         for (idx, &ve) in self.exp_pinned_list[vl].iter().enumerate() {
+                            let vh = self.exp_heat[vl][ve];
+                            if vh < global_min {
+                                global_min = vh;
+                            }
                             if vl == layer && top[..tk].iter().any(|&(ae, _)| ae == ve) {
                                 continue;
                             }
-                            let vh = self.exp_heat[vl][ve];
                             if h >= vh.saturating_add(swap_margin) {
                                 match victim {
                                     Some((bh, _, _, _)) if bh <= vh => {}
@@ -1399,6 +1411,7 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                             }
                         }
                     }
+                    self.exp_min_pinned_heat = if global_min == u32::MAX { 0 } else { global_min };
                     if let Some((_vh, vl, ve, vidx)) = victim {
                         let vlc = &self.layer_cache[vl];
                         let vgb = vlc.gate_exps.data;
