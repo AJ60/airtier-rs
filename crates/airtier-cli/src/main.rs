@@ -1711,7 +1711,6 @@ fn run_generation(
     let mut pos = prompt_tokens.len();
     let decode_start = Instant::now();
     let mut generated = 0usize;
-    let mut drafter = NgramDrafter::new(3, draft_k.max(1));
     let mut ngram_stats = SpeculativeStats::default();
     let mut mtp_stats = SpeculativeStats::default();
 
@@ -1773,8 +1772,9 @@ fn run_generation(
             let mut used_mtp = false;
             let draft = match eff_mode {
                 SpecMode::Ngram => {
-                    drafter.index(&history);
-                    drafter.propose(&history)
+                    // Lazy-load & stream drafts straight from SSD-backed SsdNgramIndex
+                    // instead of rebuilding an in-RAM HashMap every round.
+                    ngram_index.propose(&history, Some(draft_k))
                 }
                 SpecMode::Mtp => {
                     if engine.has_mtp() {
@@ -1891,6 +1891,9 @@ fn run_generation(
         kv_precision,
         engine.kv_allocated_blocks(),
     );
+    if eff_mode == SpecMode::Ngram || eff_mode == SpecMode::Auto {
+        let _ = ngram_index.flush_sync();
+    }
     if ngram_stats.rounds > 0 {
         print!(
             " | ngram-spec: {}/{} accepted ({:.1}% across {} rounds)",
