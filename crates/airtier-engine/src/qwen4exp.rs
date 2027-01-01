@@ -386,7 +386,7 @@ pub struct Qwen4ExpEngine<'a, B: ComputeBackend> {
     ple_table: Option<TensorSlice<'a>>,
     // Direct unbuffered SSD handle for multi-GiB engram tables (e.g. shard 2 `per_layer_token_embd.weight`
     // 10.73 GiB) so random 72-byte row lookups NEVER pollute the OS page cache or evict shard 1's 19.1 GiB experts!
-    ple_direct: Option<(std::sync::Mutex<std::fs::File>, u64, u64, GgmlType)>,
+    ple_direct: Option<(std::fs::File, u64, u64, GgmlType)>,
     hc_head_norm: Vec<f32>,
     hc_head_down: TensorSlice<'a>,
     hc_head_up: TensorSlice<'a>,
@@ -441,7 +441,7 @@ pub struct Qwen4ExpEngine<'a, B: ComputeBackend> {
 /// FILE_FLAG_RANDOM_ACCESS` on Windows) for multi-GiB `per_layer_token_embd.weight` engram shards
 /// (e.g. shard 2, 10.73 GiB). Default is OFF because on 32 GiB hosts shard 1 (19.11 GiB) fits
 /// alongside hot PLE pages in the OS page cache (`0.7 ms/tok` vs `4.9–10.6 ms/tok` serial Q1 NVMe).
-fn open_ple_direct(gguf: &GgufFile) -> Option<(std::sync::Mutex<std::fs::File>, u64, u64, GgmlType)> {
+fn open_ple_direct(gguf: &GgufFile) -> Option<(std::fs::File, u64, u64, GgmlType)> {
     if std::env::var("AIRTIER_PLE_DIRECT").as_deref() != Ok("1") {
         return None;
     }
@@ -464,7 +464,7 @@ fn open_ple_direct(gguf: &GgufFile) -> Option<(std::sync::Mutex<std::fs::File>, 
     };
     #[cfg(not(windows))]
     let file = std::fs::File::open(&path).ok()?;
-    Some((std::sync::Mutex::new(file), off, byte_len, ty))
+    Some((file, off, byte_len, ty))
 }
 
 impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
@@ -751,37 +751,53 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             return Ok(Vec::new());
         }
         let rows = ple_ngram_hash_indices(&self.qcfg, cur_token, &self.token_history);
-        if let Some((ref f_mtx, base_off, byte_len, ty)) = self.ple_direct {
+        if let Some((ref f, base_off, byte_len, ty)) = self.ple_direct {
             let (be, bb) = ty.block_layout();
             let row_bytes = (ple_dim as u64 / be * bb) as usize;
             let mut emb = vec![0.0f32; n_heads * ple_dim];
-            #[repr(align(4096))]
-            struct AlignedSector([u8; 8192]);
-            let mut sector = AlignedSector([0u8; 8192]);
-            let mut f = f_mtx
-                .lock()
-                .map_err(|_| EngineError::Backend("PLE direct file mutex poisoned".to_string()))?;
-            use std::io::{Read, Seek, SeekFrom};
-            for (h, &row_idx) in rows.iter().enumerate() {
-                let rel = (row_idx as u64) * (row_bytes as u64);
-                if rel + row_bytes as u64 > byte_len {
-                    return Err(EngineError::Backend(format!("PLE row {row_idx} out of range")));
-                }
-                let abs = base_off + rel;
-                let aligned = abs & !4095u64;
-                let intra = (abs - aligned) as usize;
-                let read_len = if intra + row_bytes <= 4096 { 4096 } else { 8192 };
-                f.seek(SeekFrom::Start(aligned))
-                    .map_err(|e| EngineError::Backend(format!("PLE direct seek failed: {e}")))?;
-                f.read_exact(&mut sector.0[..read_len])
-                    .map_err(|e| EngineError::Backend(format!("PLE direct read failed: {e}")))?;
-                airtier_backend::dequantize_row(
-                    ty,
-                    &sector.0[intra..intra + row_bytes],
-                    &mut emb[h * ple_dim..(h + 1) * ple_dim],
-                )
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
-            }
+            // Dispatch all head lookups in parallel via lock-free positioned reads (`seek_read`
+            // on Windows / `read_exact_at` on Unix) so NVMe queue depth scales with `n_heads`
+            // instead of stalling sequentially at QD=1.
+            let res: Result<(), EngineError> = emb
+                .chunks_mut(ple_dim)
+                .zip(rows.iter())
+                .par_bridge()
+                .try_for_each(|(dst, &row_idx)| {
+                    #[repr(align(4096))]
+                    struct AlignedSector([u8; 8192]);
+                    let mut sector = AlignedSector([0u8; 8192]);
+                    let rel = (row_idx as u64) * (row_bytes as u64);
+                    if rel + row_bytes as u64 > byte_len {
+                        return Err(EngineError::Backend(format!("PLE row {row_idx} out of range")));
+                    }
+                    let abs = base_off + rel;
+                    let aligned = abs & !4095u64;
+                    let intra = (abs - aligned) as usize;
+                    let read_len = if intra + row_bytes <= 4096 { 4096 } else { 8192 };
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::FileExt;
+                        let mut got = 0usize;
+                        while got < read_len {
+                            let n = f
+                                .seek_read(&mut sector.0[got..read_len], aligned + got as u64)
+                                .map_err(|e| EngineError::Backend(format!("PLE direct read failed: {e}")))?;
+                            if n == 0 {
+                                return Err(EngineError::Backend("PLE direct unexpected EOF".to_string()));
+                            }
+                            got += n;
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        use std::os::unix::fs::FileExt;
+                        f.read_exact_at(&mut sector.0[..read_len], aligned)
+                            .map_err(|e| EngineError::Backend(format!("PLE direct read failed: {e}")))?;
+                    }
+                    airtier_backend::dequantize_row(ty, &sector.0[intra..intra + row_bytes], dst)
+                        .map_err(|e| EngineError::Backend(e.to_string()))
+                });
+            res?;
             return Ok(emb);
         }
         let tbl = self
