@@ -29,6 +29,16 @@ fn prefetch_enabled() -> bool {
     })
 }
 
+#[inline]
+fn mtp_cpu_enabled() -> bool {
+    static MTP_CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MTP_CPU.get_or_init(|| {
+        std::env::var("AIRTIER_MTP_CPU")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
 /// True when the model fits within 80% of total system RAM, so the OS page cache can hold
 /// the whole mmap working set and a duplicate heap RAM expert pool would only waste
 /// memory/bandwidth. Override with `AIRTIER_RAM_TIER=1` (force enable) or `=0` (disable).
@@ -1634,6 +1644,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
 
     /// Attach a NemoChonk NextN MTP drafter (`blk.40`, `MXFP4` experts + System RAM KV cache)
     /// and pre-warm its ~85 MiB trunk in VRAM before the target fills spare VRAM with hot experts.
+    /// When `AIRTIER_MTP_CPU=1`, skips VRAM warmup so all spare VRAM stays available for target experts.
     pub fn attach_mtp(
         &mut self,
         mtp_gguf: &'a GgufFile,
@@ -1641,7 +1652,9 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         kv_precision: KvPrecision,
     ) -> Result<(), EngineError> {
         let mtp = NemochonkMtpState::new(mtp_gguf, self.config.dim, self.nemo_cfg.expert_weights_scale, max_seq_len, kv_precision)?;
-        mtp.warmup_vram(&self.backend);
+        if !mtp_cpu_enabled() {
+            mtp.warmup_vram(&self.backend);
+        }
         self.mtp = Some(mtp);
         Ok(())
     }
@@ -2057,12 +2070,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         // Keep MTP Q8_0 draft layer weights on CPU by default so they don't evict the target
         // model's hot routed experts from VRAM (145 -> 91 pinned). lm_head stays on GPU since
         // it is already resident for the target model. Override with AIRTIER_MTP_CPU=0.
-        static MTP_CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let mtp_cpu = *MTP_CPU.get_or_init(|| {
-            std::env::var("AIRTIER_MTP_CPU")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false)
-        });
+        let mtp_cpu = mtp_cpu_enabled();
         let cpu_backend = airtier_backend::CpuBackend::new();
         let res: Result<(), EngineError> = (|| {
             for j in 0..k {
