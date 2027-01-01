@@ -338,15 +338,97 @@ pub(crate) fn nemo_mqa_attention_batch<B: ComputeBackend>(
             &k_flat[b * kv_dim..(b + 1) * kv_dim],
             &v_flat[b * kv_dim..(b + 1) * kv_dim],
         )?;
-        let q = &q_flat[b * q_dim..(b + 1) * q_dim];
-        mqa_attention_impl(
-            kv_cache,
-            block_table,
-            kv_layer,
-            q,
-            pos + 1,
-            &mut attn_outs[b],
-        )?;
+    }
+    let total_len = start_pos + nb;
+    if total_len <= 1024 {
+        // Fast path: dequantize K/V history ONCE for the whole batch (instead of nb times)
+        // and run tight single-thread AVX2 with zero Rayon barrier overhead.
+        let mut k_all = vec![0.0f32; total_len * kv_dim];
+        let mut v_all = vec![0.0f32; total_len * kv_dim];
+        for t in 0..total_len {
+            kv_cache.read_k(block_table, kv_layer, t, &mut k_all[t * kv_dim..(t + 1) * kv_dim])?;
+            kv_cache.read_v(block_table, kv_layer, t, &mut v_all[t * kv_dim..(t + 1) * kv_dim])?;
+        }
+        let scale = 1.0f32 / (MQA_HEAD_DIM as f32).sqrt();
+        let avx2 = attn_has_avx2_fma();
+        let mut scores = vec![0.0f32; MQA_HEADS * total_len];
+        for b in 0..nb {
+            let seq_len = start_pos + b + 1;
+            let q = &q_flat[b * q_dim..(b + 1) * q_dim];
+            for t in 0..seq_len {
+                let k_vec = &k_all[t * kv_dim..(t + 1) * kv_dim];
+                for h in 0..MQA_HEADS {
+                    let qh = &q[h * MQA_HEAD_DIM..(h + 1) * MQA_HEAD_DIM];
+                    let dot = if avx2 {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            unsafe { dot256_avx2(qh, k_vec) }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            dot256_scalar(qh, k_vec)
+                        }
+                    } else {
+                        dot256_scalar(qh, k_vec)
+                    };
+                    scores[h * total_len + t] = dot * scale;
+                }
+            }
+            for h in 0..MQA_HEADS {
+                let row = &mut scores[h * total_len..h * total_len + seq_len];
+                let mut m = f32::NEG_INFINITY;
+                for &s in row.iter() {
+                    if s > m {
+                        m = s;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for s in row.iter_mut() {
+                    *s = (*s - m).exp();
+                    sum += *s;
+                }
+                let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                for s in row.iter_mut() {
+                    *s *= inv;
+                }
+            }
+            let out_b = &mut attn_outs[b];
+            out_b.fill(0.0);
+            for t in 0..seq_len {
+                let v_vec = &v_all[t * kv_dim..(t + 1) * kv_dim];
+                for h in 0..MQA_HEADS {
+                    let w = scores[h * total_len + t];
+                    if w > 1e-7 {
+                        let oh = &mut out_b[h * MQA_HEAD_DIM..(h + 1) * MQA_HEAD_DIM];
+                        if avx2 {
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                unsafe { axpy256_avx2(oh, w, v_vec) }
+                            }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            {
+                                axpy256_scalar(oh, w, v_vec);
+                            }
+                        } else {
+                            axpy256_scalar(oh, w, v_vec);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for b in 0..nb {
+            let pos = start_pos + b;
+            let q = &q_flat[b * q_dim..(b + 1) * q_dim];
+            mqa_attention_impl(
+                kv_cache,
+                block_table,
+                kv_layer,
+                q,
+                pos + 1,
+                &mut attn_outs[b],
+            )?;
+        }
     }
     let (ob, ot) = fetch("attn_output.weight")?;
     let mut out_flat = vec![0.0f32; nb * dim];
