@@ -2400,7 +2400,9 @@ impl CudaBackend {
             *D.get_or_init(|| std::env::var("AIRTIER_Q4_DEV_KV").as_deref() != Ok("0"))
         };
         let kv_key = d_q_w as usize;
-        let kv_bytes = 2 * call.kv_hist_cap * kv_dim * 4;
+        // FP16 device KV buffer halves persistent VRAM usage (~80 MiB -> ~40 MiB on Qwen4-35B)
+        // and halves KV read bandwidth during decode attention.
+        let kv_bytes = 2 * call.kv_hist_cap * kv_dim * 2;
         let (d_kv_ptr, mut kv_cached_len, using_delta) = if use_delta_kv {
             if !cache.qwen4_kv_hist.contains_key(&kv_key)
                 && cache.budget_bytes.saturating_sub(cache.used_bytes) >= kv_bytes + 32 * 1024 * 1024

@@ -5005,9 +5005,103 @@ __global__ void k_qwen4_attn_decode(
     }
 }
 
+__global__ void k_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half_rn(src[i]);
+}
+
+__global__ void k_qwen4_attn_decode_f16(
+    const float* __restrict__ q_norm,
+    const float* __restrict__ q_full,
+    const __half* __restrict__ k_all,
+    const __half* __restrict__ v_all,
+    float* __restrict__ attn_out,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int n_cells
+) {
+    extern __shared__ float smem[];
+    int h = blockIdx.x;
+    if (h >= n_heads) return;
+    int tid = threadIdx.x;
+    int nthreads = blockDim.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int nwarps = nthreads >> 5;
+    float* sq = smem;
+    float* ss = sq + head_dim;
+    float* red = ss + n_cells;
+
+    for (int i = tid; i < head_dim; i += nthreads) {
+        sq[i] = q_norm[(size_t)h * head_dim + i];
+    }
+    __syncthreads();
+
+    int repeat = n_heads / n_kv_heads;
+    int kvh = h / repeat;
+    int kv_dim = n_kv_heads * head_dim;
+    float scale = rsqrtf((float)head_dim);
+    for (int t = warp; t < n_cells; t += nwarps) {
+        const __half* kt = k_all + (size_t)t * kv_dim + (size_t)kvh * head_dim;
+        float dot = 0.0f;
+        for (int i = lane; i < head_dim; i += 32) {
+            dot += sq[i] * __half2float(kt[i]);
+        }
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) ss[t] = dot * scale;
+    }
+    __syncthreads();
+
+    float lmax = -INFINITY;
+    for (int t = tid; t < n_cells; t += nthreads) {
+        lmax = fmaxf(lmax, ss[t]);
+    }
+    lmax = warp_reduce_max_dev(lmax);
+    if (lane == 0) red[warp] = lmax;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < nwarps) ? red[lane] : -INFINITY;
+        v = warp_reduce_max_dev(v);
+        if (lane == 0) red[0] = v;
+    }
+    __syncthreads();
+    float mx = red[0];
+
+    float lsum = 0.0f;
+    for (int t = tid; t < n_cells; t += nthreads) {
+        float e = expf(ss[t] - mx);
+        ss[t] = e;
+        lsum += e;
+    }
+    lsum = warp_reduce_sum(lsum);
+    if (lane == 0) red[warp] = lsum;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < nwarps) ? red[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) red[0] = 1.0f / v;
+    }
+    __syncthreads();
+    float inv_sum = red[0];
+    for (int t = tid; t < n_cells; t += nthreads) {
+        ss[t] *= inv_sum;
+    }
+    __syncthreads();
+
+    for (int i = tid; i < head_dim; i += nthreads) {
+        float acc = 0.0f;
+        for (int t = 0; t < n_cells; ++t) {
+            acc += ss[t] * __half2float(v_all[(size_t)t * kv_dim + (size_t)kvh * head_dim + i]);
+        }
+        float gate = q_full[(size_t)(2 * h + 1) * head_dim + i];
+        attn_out[(size_t)h * head_dim + i] = acc / (1.0f + expf(-gate));
+    }
+}
+
 // When `d_kv_cache_buf != nullptr && io_kv_cached_len != nullptr`, reuses the persistent
-// per-layer device KV buffer so sequential decode skips the O(pos) H2D history upload and
-// only appends the 1 newly computed (k, v) token device-to-device!
+// per-layer device KV buffer (stored in FP16 to halve VRAM and bandwidth) so sequential
+// decode skips the O(pos) H2D history upload and appends only the 1 new (k, v) token on GPU.
 int airtier_cuda_qwen4_full_attn_layer_delta_dev(
     const void* hc_a_norm, const void* hc_a_down, int ty_a_down, const void* hc_a_up, int ty_a_up,
     const void* q_w, int ty_q, const void* k_w, int ty_k, const void* v_w, int ty_v,
@@ -5052,25 +5146,39 @@ int airtier_cuda_qwen4_full_attn_layer_delta_dev(
     float* d_attn_out = d_idxk + idx_dim;
     float* d_sub = d_attn_out + q_dim;
     float* d_logits = d_sub + dim;
-    float* d_k_all = use_delta_kv ? (float*)d_kv_cache_buf : (d_logits + n_exp);
-    float* d_v_all = d_k_all + (size_t)kv_hist_cap * kv_dim;
+    float* d_k_all = use_delta_kv ? nullptr : (d_logits + n_exp);
+    float* d_v_all = use_delta_kv ? nullptr : (d_k_all + (size_t)kv_hist_cap * kv_dim);
+    __half* d_k_all_h = use_delta_kv ? (__half*)d_kv_cache_buf : nullptr;
+    __half* d_v_all_h = use_delta_kv ? (d_k_all_h + (size_t)kv_hist_cap * kv_dim) : nullptr;
 
     bool copy_res_out = (h_res_out != nullptr);
     size_t res_floats = (h_res_in != nullptr) ? (size_t)hc_dim
                       : (h_prev_sub != nullptr ? (size_t)(dim + n_hc) : 0);
     bool need_hist_h2d = (n_prev > 0) && !(use_delta_kv && *io_kv_cached_len == n_prev);
-    size_t hist_bytes = need_hist_h2d ? ((size_t)n_prev * kv_dim * sizeof(float)) : 0;
+    size_t hist_elems = need_hist_h2d ? ((size_t)n_prev * kv_dim) : 0;
+    size_t hist_bytes = hist_elems * (use_delta_kv ? sizeof(__half) : sizeof(float));
     size_t out_floats = (copy_res_out ? (size_t)hc_dim : 0) + dim + n_hc + n_exp + 2 * kv_dim
                       + (compute_idxk ? idx_dim : 0);
     ensure_stream_and_pinned(res_floats * sizeof(float) + 2 * hist_bytes, out_floats * sizeof(float));
     float* d_res = (float*)d_res_buf;
     if (qwen4_load_res_in(d_res, h_res_in, h_prev_sub, h_prev_inj, d_sub, d_inj_a, dim, n_hc) != 0) return -1;
     if (need_hist_h2d) {
-        size_t hoff = res_floats;
-        memcpy((float*)g_h_x + hoff, h_khist, hist_bytes);
-        memcpy((float*)g_h_x + hoff + (size_t)n_prev * kv_dim, h_vhist, hist_bytes);
-        if (cudaMemcpyAsync(d_k_all, (const float*)g_h_x + hoff, hist_bytes, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -1;
-        if (cudaMemcpyAsync(d_v_all, (const float*)g_h_x + hoff + (size_t)n_prev * kv_dim, hist_bytes, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -1;
+        if (use_delta_kv) {
+            __half* hk = (__half*)((float*)g_h_x + res_floats);
+            __half* hv = hk + hist_elems;
+            for (size_t i = 0; i < hist_elems; ++i) {
+                hk[i] = __float2half_rn(h_khist[i]);
+                hv[i] = __float2half_rn(h_vhist[i]);
+            }
+            if (cudaMemcpyAsync(d_k_all_h, hk, hist_bytes, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -1;
+            if (cudaMemcpyAsync(d_v_all_h, hv, hist_bytes, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -1;
+        } else {
+            size_t hoff = res_floats;
+            memcpy((float*)g_h_x + hoff, h_khist, hist_bytes);
+            memcpy((float*)g_h_x + hoff + hist_elems, h_vhist, hist_bytes);
+            if (cudaMemcpyAsync(d_k_all, (const float*)g_h_x + hoff, hist_bytes, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -1;
+            if (cudaMemcpyAsync(d_v_all, (const float*)g_h_x + hoff + hist_elems, hist_bytes, cudaMemcpyHostToDevice, g_stream) != cudaSuccess) return -1;
+        }
     }
 
     // Stage 1: HC-attn mix -> d_mixed, d_inj_a.
@@ -5101,17 +5209,29 @@ int airtier_cuda_qwen4_full_attn_layer_delta_dev(
     }
 
     // Append current K/V to the attention working buffers.
-    if (cudaMemcpyAsync(d_k_all + (size_t)n_prev * kv_dim, d_k, (size_t)kv_dim * sizeof(float), cudaMemcpyDeviceToDevice, g_stream) != cudaSuccess) return -4;
-    if (cudaMemcpyAsync(d_v_all + (size_t)n_prev * kv_dim, d_v, (size_t)kv_dim * sizeof(float), cudaMemcpyDeviceToDevice, g_stream) != cudaSuccess) return -4;
+    if (use_delta_kv) {
+        int blk = (kv_dim + 255) / 256;
+        k_f32_to_f16<<<blk, 256, 0, g_stream>>>(d_k, d_k_all_h + (size_t)n_prev * kv_dim, kv_dim);
+        k_f32_to_f16<<<blk, 256, 0, g_stream>>>(d_v, d_v_all_h + (size_t)n_prev * kv_dim, kv_dim);
+    } else {
+        if (cudaMemcpyAsync(d_k_all + (size_t)n_prev * kv_dim, d_k, (size_t)kv_dim * sizeof(float), cudaMemcpyDeviceToDevice, g_stream) != cudaSuccess) return -4;
+        if (cudaMemcpyAsync(d_v_all + (size_t)n_prev * kv_dim, d_v, (size_t)kv_dim * sizeof(float), cudaMemcpyDeviceToDevice, g_stream) != cudaSuccess) return -4;
+    }
 
     // Stage 4: decode attention with sigmoid output gate.
     {
         int nwarps = 8;
         int threads = 256;
         size_t smem = (size_t)(head_dim + n_cells + nwarps) * sizeof(float);
-        k_qwen4_attn_decode<<<n_heads, threads, smem, g_stream>>>(
-            d_q, d_q_full, d_k_all, d_v_all, d_attn_out,
-            n_heads, n_kv_heads, head_dim, n_cells);
+        if (use_delta_kv) {
+            k_qwen4_attn_decode_f16<<<n_heads, threads, smem, g_stream>>>(
+                d_q, d_q_full, d_k_all_h, d_v_all_h, d_attn_out,
+                n_heads, n_kv_heads, head_dim, n_cells);
+        } else {
+            k_qwen4_attn_decode<<<n_heads, threads, smem, g_stream>>>(
+                d_q, d_q_full, d_k_all, d_v_all, d_attn_out,
+                n_heads, n_kv_heads, head_dim, n_cells);
+        }
     }
 
     // Stage 5: output projection -> hc_combine -> HC-ffn mix -> router logits.
