@@ -1790,22 +1790,47 @@ fn run_generation(
                 let stats = if used_mtp { &mut mtp_stats } else { &mut ngram_stats };
                 stats.rounds += 1;
                 stats.drafted_tokens += draft.len();
-                // Single batched pass over [cur_tok, draft[0..K]] reads all weights ONCE
-                // and returns exact per-token recurrent state snapshots for zero-replay rollback!
                 let mut batch = Vec::with_capacity(1 + draft.len());
                 batch.push(cur_tok);
                 batch.extend_from_slice(&draft);
-                let (logits_batch, snaps) =
-                    engine.forward_tokens_batch(&mut block_table, &batch, pos, true, false)?;
+                // Lazy snapshot for ngram verify: take ONE pre-batch snapshot and run
+                // `save_states = false` to avoid `nb` synchronous pageable D2H stalls per layer
+                // inside `airtier_cuda_gdp_batch_dev` (138ms -> ~55ms on nb=7!).
+                // On partial rejection, restore `pre_snap` and replay accepted prefix.
+                let lazy_snap = !used_mtp
+                    && std::env::var("AIRTIER_SPEC_LAZY_SNAP").as_deref() != Ok("0");
+                let pre_snap = if lazy_snap {
+                    engine.snapshot_state()
+                } else {
+                    None
+                };
+                let (logits_batch, snaps) = engine.forward_tokens_batch(
+                    &mut block_table,
+                    &batch,
+                    pos,
+                    pre_snap.is_none(),
+                    false,
+                )?;
                 let mut target_preds = Vec::with_capacity(logits_batch.len());
                 for lb in &logits_batch {
                     target_preds.push(sample_token(lb, params, &mut rng));
                 }
                 let (_emitted, accepted) = verify_draft_greedy(&draft, &target_preds);
                 stats.accepted_tokens += accepted;
-                if accepted < draft.len() && !engine.restore_batch_snap(accepted) {
-                    if let Some(s) = snaps.get(accepted) {
-                        engine.restore_state(s);
+                if accepted < draft.len() {
+                    if let Some(ps) = pre_snap.as_ref() {
+                        engine.restore_state(ps);
+                        let _ = engine.forward_tokens_batch(
+                            &mut block_table,
+                            &batch[..=accepted],
+                            pos,
+                            false,
+                            true,
+                        )?;
+                    } else if !engine.restore_batch_snap(accepted) {
+                        if let Some(s) = snaps.get(accepted) {
+                            engine.restore_state(s);
+                        }
                     }
                 }
                 if engine.has_mtp() {
