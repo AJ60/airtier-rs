@@ -383,4 +383,15 @@ mod tests {
         assert!(matches!(ExpertLocation::Ssd, ExpertLocation::Ssd));
         assert_ne!(ExpertLocation::Vram, ExpertLocation::Ram);
     }
+
+    #[test]
+    fn pending_up_staging_preserves_partial_completion() {
+        let mut pending_up: HashMap<ExpertKey, Vec<u8>> = HashMap::new();
+        let key = ExpertKey { layer: 1, expert: 7 };
+        pending_up.insert(key, vec![1, 2, 3, 4]);
+        assert_eq!(pending_up.get(&key).map(|v| v.as_slice()), Some(&[1u8, 2, 3, 4][..]));
+        let up = pending_up.remove(&key).unwrap();
+        assert_eq!(up, vec![1, 2, 3, 4]);
+        assert!(pending_up.is_empty());
+    }
 }

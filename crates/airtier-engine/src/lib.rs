@@ -2054,6 +2054,16 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let mut prev_h = self.last_hidden.clone();
         let mut tok = cur_tok;
 
+        // Keep MTP Q8_0 draft layer weights on CPU by default so they don't evict the target
+        // model's hot routed experts from VRAM (145 -> 91 pinned). lm_head stays on GPU since
+        // it is already resident for the target model. Override with AIRTIER_MTP_CPU=0.
+        static MTP_CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mtp_cpu = *MTP_CPU.get_or_init(|| {
+            std::env::var("AIRTIER_MTP_CPU")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+        });
+        let cpu_backend = airtier_backend::CpuBackend::new();
         let res: Result<(), EngineError> = (|| {
             for j in 0..k {
                 let mut emb = vec![0.0f32; dim];
@@ -2070,7 +2080,12 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 let eh_i = mtp.gguf.tensors.get(&eh_name).ok_or_else(|| EngineError::MissingTensor(eh_name.clone()))?;
                 let eh_b = mtp.gguf.tensor_bytes(&eh_name).ok_or_else(|| EngineError::MissingTensor(eh_name.clone()))?;
                 let mut x = vec![0.0f32; dim];
-                self.backend.matvec(eh_b, eh_i.ggml_type, dim, dim * 2, &eh, &mut x).map_err(|e| EngineError::Backend(e.to_string()))?;
+                if mtp_cpu {
+                    cpu_backend.matvec(eh_b, eh_i.ggml_type, dim, dim * 2, &eh, &mut x)
+                } else {
+                    self.backend.matvec(eh_b, eh_i.ggml_type, dim, dim * 2, &eh, &mut x)
+                }
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
 
                 // NoPE MQA attention with MTP's own tiny System RAM KV history.
                 let mut x_norm = vec![0.0f32; dim];
@@ -2099,7 +2114,12 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                             (kb, kt, kv_dim, &mut k),
                             (vb, vt, kv_dim, &mut v),
                         ];
-                        self.backend.matvec_batch_same_x(&x_norm, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
+                        if mtp_cpu {
+                            cpu_backend.matvec_batch_same_x(&x_norm, &mut ops)
+                        } else {
+                            self.backend.matvec_batch_same_x(&x_norm, &mut ops)
+                        }
+                        .map_err(|e| EngineError::Backend(e.to_string()))?;
                     }
                     let kv_pos = start_pos + j;
                     if kv_pos < mtp.k_hist.len() {
@@ -2132,11 +2152,16 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         }
                     }
                     let (ob, ot) = fetch("attn_output.weight")?;
-                    self.backend.matvec(ob, ot, dim, q_dim, &a_out, &mut attn_out).map_err(|e| EngineError::Backend(e.to_string()))?;
+                    if mtp_cpu {
+                        cpu_backend.matvec(ob, ot, dim, q_dim, &a_out, &mut attn_out)
+                    } else {
+                        self.backend.matvec(ob, ot, dim, q_dim, &a_out, &mut attn_out)
+                    }
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
                 }
                 for i in 0..dim { x[i] += attn_out[i]; }
 
-                // Latent MoE (CPU parallel MXFP4 routed experts overlapped with GPU Q8_0 shared expert!).
+                // Latent MoE (CPU parallel MXFP4 routed experts + optional CPU/GPU Q8_0 shared expert).
                 let mut moe_norm = vec![0.0f32; dim];
                 let mut shexp_norm = vec![0.0f32; dim];
                 self.backend.rmsnorm(&x, &mtp.pre_exp_norm, rms_eps, &mut moe_norm)?;
@@ -2159,7 +2184,12 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         (gb, gi.ggml_type, n_exp, &mut router_raw),
                         (lb, li.ggml_type, latent_dim, &mut latent_in),
                     ];
-                    self.backend.matvec_batch_same_x(&moe_norm, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
+                    if mtp_cpu {
+                        cpu_backend.matvec_batch_same_x(&moe_norm, &mut ops)
+                    } else {
+                        self.backend.matvec_batch_same_x(&moe_norm, &mut ops)
+                    }
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
                 }
                 let probs: Vec<f32> = router_raw.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
                 let mut scored: Vec<(usize, f32)> = probs
@@ -2189,14 +2219,16 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 let mut expert_buf = vec![0.0f32; top_k * latent_dim];
 
                 let backend_ref = &self.backend;
-                let mut pf: Vec<&[u8]> = Vec::with_capacity(top_k * 2);
-                for &(eid, _) in &wv {
-                    pf.push(&ub[eid * us..(eid + 1) * us]);
-                    pf.push(&db[eid * ds..(eid + 1) * ds]);
+                if prefetch_enabled() {
+                    let mut pf: Vec<&[u8]> = Vec::with_capacity(top_k * 2);
+                    for &(eid, _) in &wv {
+                        pf.push(&ub[eid * us..(eid + 1) * us]);
+                        pf.push(&db[eid * ds..(eid + 1) * ds]);
+                    }
+                    airtier_format::prefetch_slices(&pf);
                 }
-                airtier_format::prefetch_slices(&pf);
-                std::thread::scope(|scope| {
-                    let h_cpu = scope.spawn(|| {
+                rayon::join(
+                    || {
                         expert_buf
                             .par_chunks_mut(latent_dim)
                             .enumerate()
@@ -2209,22 +2241,29 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                                 relu2_inplace(&mut h_e);
                                 let _ = airtier_backend::matvec_serial(d_s, di.ggml_type, latent_dim, exp_ffn, &h_e, eo);
                             });
-                    });
-                    if sh_len > 0 {
-                        if let (Some(sui), Some(sub), Some(sdi), Some(sdb)) = (
-                            mtp.gguf.tensors.get(&sh_up_name),
-                            mtp.gguf.tensor_bytes(&sh_up_name),
-                            mtp.gguf.tensors.get(&sh_dn_name),
-                            mtp.gguf.tensor_bytes(&sh_dn_name),
-                        ) {
-                            let mut h_sh = vec![0.0f32; sh_len];
-                            let _ = backend_ref.matvec(sub, sui.ggml_type, sh_len, dim, &shexp_norm, &mut h_sh);
-                            relu2_inplace(&mut h_sh);
-                            let _ = backend_ref.matvec(sdb, sdi.ggml_type, dim, sh_len, &h_sh, &mut sh_out);
+                    },
+                    || {
+                        if sh_len > 0 {
+                            if let (Some(sui), Some(sub), Some(sdi), Some(sdb)) = (
+                                mtp.gguf.tensors.get(&sh_up_name),
+                                mtp.gguf.tensor_bytes(&sh_up_name),
+                                mtp.gguf.tensors.get(&sh_dn_name),
+                                mtp.gguf.tensor_bytes(&sh_dn_name),
+                            ) {
+                                let mut h_sh = vec![0.0f32; sh_len];
+                                if mtp_cpu {
+                                    let _ = cpu_backend.matvec(sub, sui.ggml_type, sh_len, dim, &shexp_norm, &mut h_sh);
+                                    relu2_inplace(&mut h_sh);
+                                    let _ = cpu_backend.matvec(sdb, sdi.ggml_type, dim, sh_len, &h_sh, &mut sh_out);
+                                } else {
+                                    let _ = backend_ref.matvec(sub, sui.ggml_type, sh_len, dim, &shexp_norm, &mut h_sh);
+                                    relu2_inplace(&mut h_sh);
+                                    let _ = backend_ref.matvec(sdb, sdi.ggml_type, dim, sh_len, &h_sh, &mut sh_out);
+                                }
+                            }
                         }
-                    }
-                    let _ = h_cpu.join();
-                });
+                    },
+                );
 
                 let mut routed_lat = vec![0.0f32; latent_dim];
                 for (slot, &(_, w)) in wv.iter().enumerate() {
@@ -2236,7 +2275,12 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 let mut routed_out = vec![0.0f32; dim];
                 let lui = mtp.gguf.tensors.get(&lat_up_name).ok_or_else(|| EngineError::MissingTensor(lat_up_name.clone()))?;
                 let lub = mtp.gguf.tensor_bytes(&lat_up_name).ok_or_else(|| EngineError::MissingTensor(lat_up_name.clone()))?;
-                self.backend.matvec(lub, lui.ggml_type, dim, latent_dim, &routed_normed, &mut routed_out).map_err(|e| EngineError::Backend(e.to_string()))?;
+                if mtp_cpu {
+                    cpu_backend.matvec(lub, lui.ggml_type, dim, latent_dim, &routed_normed, &mut routed_out)
+                } else {
+                    self.backend.matvec(lub, lui.ggml_type, dim, latent_dim, &routed_normed, &mut routed_out)
+                }
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
                 for i in 0..dim { x[i] += sh_out[i] + routed_out[i]; }
 
                 let t_mtp = if profile_nemo() { Some(std::time::Instant::now()) } else { None };

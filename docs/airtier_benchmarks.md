@@ -1,56 +1,31 @@
-# `airtier-rs` Benchmark Report (2026-12-31)
+# airtier-rs Benchmarks
 
-**Hardware:**
-- **CPU:** AMD Ryzen 7 5800H with Radeon Graphics (8C / 16T, Zen 3)
-- **RAM:** 31.3 GiB (`25.7 GB/s` probed)
-- **GPU:** NVIDIA GeForce RTX 3050 Laptop GPU (4096 MiB VRAM, `sm_86`)
-- **CUDA:** Toolkit v13.4 (`nvcc`), driver `621.47`
-- **Comparison engine:** `llama.cpp` CUDA build `b13159` (`fad91a8ee`)
+Hardware: AMD Ryzen 7 5800H (8C/16T), 31.3 GiB DDR4 (~32.0 GB/s), NVIDIA GeForce RTX 3050 Laptop GPU (4096 MiB, `sm_86`, driver `621.47`, `nvcc` 13.4).
 
----
+## NemoChonk-Nano-95B-A7B-Preview (`UD-IQ2_XXS`, 24.92 GiB)
 
-## 1. End-to-End & 32K+ Context Comparison
+Always run with CUDA + CPU (`--backend cuda`).
 
-| Model | Engine | Status | Prefill | Decode | 32K Context | Notes |
-| --- | --- | --- | --- | --- | --- | --- |
-| **NemoChonk-Nano-95B-A7B** (`UD-IQ2_XXS`, 24.90 GiB) | `airtier-rs` (CUDA + CPU MoE) | Works | **6.2 tok/s** (21 tok chat) | **8.90 tok/s** (raw) / **8.57 tok/s** (chat) | `bench-ctx`: **21.93 tok/s raw** / **43.87 tok/s spec** (136 MiB RAM KV) | `bench-ctx` uses synthetic routing + 174 hot VRAM experts + 4/4 n-gram spec |
-| **NemoChonk-Nano-95B-A7B** (`UD-IQ2_XXS`, 24.90 GiB) | `llama.cpp` (`b13159` CUDA & WinGet Vulkan) | Unsupported | — | — | — | `unknown model architecture: 'nemochonk'` |
-| **Qwen4-35B-A3B** (`UD-IQ4_XS`, 29.83 GiB, 56.38B incl. PLE) | `llama.cpp` (`b13159` CUDA, `ngl=99, ncmoe=40, t=16, q8_0 KV, fa=1`) | Works | **38.46 tok/s** (`pp64 @ 0`) / **60.71 tok/s** (`pp64 @ 32K`) | **17.71 tok/s** (`tg16 @ 0`) / **18.21 tok/s** (`tg16 @ 32K`) | Near-zero slowdown at 32K | Full HC/GDN/QSA/PLE implemented |
-| **Qwen4-35B-A3B** (`UD-IQ4_XS`, 29.83 GiB) | `airtier-rs` | Config only | — | — | — | `Qwen4ExpConfig` parses cleanly; forward pass not yet implemented |
+| Configuration | Prefill | Decode | Notes |
+|---|---|---|---|
+| Standard (`--speculative none`, 64 tok) | 6 tok in 1.74s (**3.4 tok/s**) | **12.65 tok/s** (80.2 ms/tok) | 144 pinned experts, 19.7% hits, `gpu_busy=59.3%`, `cpu_busy=41.8%` |
+| `--speculative ngram --draft-k 4` (64 tok) | 6 tok in 1.75s (**3.4 tok/s**) | **12.68 tok/s** (78.9 ms/tok) | 24/28 accepted (**85.7%**), 145 pinned, 23.9% hits, `gpu_busy=61.7%` |
+| Standard (128 tok) | 6 tok in 1.98s (3.0 tok/s) | **12.57 tok/s** (79.7 ms/tok) | 142 pinned, 21.2% hits |
+| 19-tok prefill (`AIRTIER_BATCH_MAX=16`) | 19 tok in 2.35s (**8.1 tok/s**) | **12.40–12.54 tok/s** (32 tok) | Warm `nb=3`: **182.1 ms** (`60.7 ms/tok`, `gdp=33.4`, `moe=126.3`) |
+| 19-tok prefill (default `nb=8`) | 19 tok in 2.54s (**7.5 tok/s**) | **12.15 tok/s** (32 tok) | Warm `nb=8`: **436–441 ms** (`54.5–55.2 ms/tok`, `gdp=71`, `moe=298–307`) |
+| CPU-only fallback (16 tok) | 6 tok in 2.48s (2.4 tok/s) | **2.21 tok/s** | Reference fallback only |
 
----
+## Small & Dense Local Models (`--temp 0`)
 
-## 2. `airtier-rs` `bench-ctx` Scaling (NemoChonk-95B, 32K–256K)
+| Model | Backend | Prefill | Decode |
+|---|---|---|---|
+| `SmolLM2-135M-Instruct-Q8_0.gguf` | CUDA (107 MiB resident) | 19.5 tok/s | **40.98 tok/s** |
+| `SmolLM2-135M-Instruct-Q8_0.gguf` | CPU | 82.5 tok/s | **78.43 tok/s** |
+| `Llama-3.2-1B-Instruct-Q4_K_M.gguf` | CUDA (557 MiB resident) | 5.5 tok/s | **46.49 tok/s** |
+| `Llama-3.2-1B-Instruct-Q4_K_M.gguf` | CPU | 13.0 tok/s | **13.35 tok/s** |
+| `Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf` (`qwen35`) | CUDA+CPU (3036 MiB resident) | 0.5 tok/s | **2.34 tok/s** |
 
-| Context | RAM KV | VRAM Experts | Exp (ms) | Trk (ms) | Attn (ms) | Raw tok/s | Spec tok/s |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 32K | 136.0 MiB | 174 hot | 45.1 | 12.2 | 4.51 | 21.93 | 43.87 |
-| 64K | 272.0 MiB | 174 hot | 24.3 | 17.6 | 4.04 | 37.54 | 75.09 |
-| 128K | 544.0 MiB | 174 hot | 25.5 | 16.0 | 4.13 | 36.13 | 72.26 |
-| 256K | 1088.0 MiB | 174 hot | 25.0 | 12.2 | 4.32 | 39.33 | 78.66 |
-
----
-
-## 3. Kernel Bandwidth Microbenchmarks
-
-### CPU MoE (`IQ2_XS` + `IQ1_S`, 14.53 MiB DRAM-bound)
-- **16T, 1-row `Q8_K` (`slices=5`):** `1.364 ms/layer` → **11.17 GB/s** (winner)
-- Load-balanced `f32` (`slices=5`): `1.660 ms/layer` → `9.18 GB/s`
-- Fused 1-barrier 16T `Q8_K`: `1.807 ms/layer` → `8.43 GB/s`
-- Load-balanced 8-core (no SMT) `Q8_K`: `2.066 ms/layer` → `7.37 GB/s`
-- Naive 10-expert: `2.237 ms/layer` → `6.81 GB/s`
-- Fused 1-barrier 8-core (no SMT) `Q8_K`: `2.804 ms/layer` → `5.43 GB/s`
-
-### GPU vs CPU Matrix Bandwidth (23.91 MiB)
-- **GPU `Q4_K dp4a`:** `0.256 ms` → **97.82 GB/s**
-- **GPU `Q2_0 dp4a r4`:** `0.342 ms` → **73.30 GB/s** (kept; `r2` regressed to `62.12 GB/s` and was reverted)
-- **CPU `Q2_0 Q8_K AVX2`:** `1.499 ms` → **16.73 GB/s**
-- **CPU `Q2_0 f32 LUT`:** `1.575 ms` → **15.91 GB/s**
-
-### CUDA Register Audit (`sm_86`, `--ptxas-options=-v`)
-- `k_matmul_q2_0_dp4a_t<7>`: **48 registers, 0 bytes stack, 0 spills**
-- `k_matmul_q2_0_dp4a_t<8>`: **40 registers, 0 bytes stack, 0 spills**
-
-### Verification
-- `cargo test --workspace`: all unit tests pass.
-- `cargo test -p airtier-backend --features cuda --test cuda_parity`: **14/14 passed**.
+## Verification Gates
+- `cargo test --workspace` — CPU unit & integration suite
+- `cargo test --release -p airtier-backend --features cuda --test cuda_parity` — **20 passed, 1 ignored** (includes `gdp_sync_tests` + `gdp_batch_parity`)
+- `cargo test --release -p airtier-backend --lib iq_quants` — **3 passed** (includes distinct multi-block 2row/4row Q8_K parity)
