@@ -225,6 +225,24 @@ unsafe impl Sync for DevPtr {}
 /// never re-allocated), so the state is uploaded to VRAM once and then modified in place on
 /// the device. The `dirty` flag tracks whether the device copy diverges from the host slice,
 /// which lets snapshots / session restore / import stay coherent without a D2H on every step.
+/// Typed key for device-resident GDP state: combines host address and byte length so a
+/// reallocated/resized slice at the same address cannot alias a stale device buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GdpStateKey {
+    addr: usize,
+    bytes: usize,
+}
+
+impl GdpStateKey {
+    #[inline]
+    fn from_slice(s: &[f32]) -> Self {
+        Self {
+            addr: s.as_ptr() as usize,
+            bytes: core::mem::size_of_val(s),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct GdpDeviceState {
     ptr: DevPtr,
@@ -239,8 +257,8 @@ struct CudaCache {
     /// Reusable free device buffers (exact-size) so expert swaps avoid cudaMalloc/cudaFree.
     pool: Vec<(DevPtr, usize)>,
     pool_bytes: usize,
-    /// Device-resident GDP read-write state, keyed by stable host-slice pointer.
-    gdp_states: HashMap<usize, GdpDeviceState>,
+    /// Device-resident GDP read-write state, keyed by `(host_ptr, byte_len)`.
+    gdp_states: HashMap<GdpStateKey, GdpDeviceState>,
     // Persistent device activation buffers for fused layer forward (allocated once, reused).
     d_x: Option<(DevPtr, usize)>,
     d_x_norm: Option<(DevPtr, usize)>,
@@ -341,8 +359,8 @@ impl CudaCache {
     /// from `host_slice` once on first use. The device copy is then modified in place by the
     /// GDP kernel; call `gdp_mark_dirty` / `gdp_sync_to_host` to keep host and device coherent.
     fn gdp_state_device(&mut self, host_slice: &[f32]) -> Option<*mut c_void> {
-        let key = host_slice.as_ptr() as usize;
-        let bytes = host_slice.len() * core::mem::size_of::<f32>();
+        let key = GdpStateKey::from_slice(host_slice);
+        let bytes = key.bytes;
         if let Some(st) = self.gdp_states.get(&key) {
             if st.len == bytes {
                 return Some(st.ptr.0);
@@ -370,8 +388,8 @@ impl CudaCache {
     /// Force-upload `host_slice` to the device-resident GDP state (used after `import_session_state`,
     /// `reset_session`, or snapshot restore so the GPU resumes from the host's state).
     fn gdp_sync_from_host(&mut self, host_slice: &[f32]) -> bool {
-        let key = host_slice.as_ptr() as usize;
-        let bytes = host_slice.len() * core::mem::size_of::<f32>();
+        let key = GdpStateKey::from_slice(host_slice);
+        let bytes = key.bytes;
         match self.gdp_states.get_mut(&key) {
             Some(st) if st.len == bytes => {
                 let rc = unsafe {
@@ -413,8 +431,8 @@ impl CudaCache {
     /// the device (`dirty`). Used before snapshots, session export, and reset so the host stays
     /// coherent with the GPU. Returns `true` if the host now reflects the device state.
     fn gdp_sync_to_host(&mut self, host_slice: &mut [f32]) -> bool {
-        let key = host_slice.as_ptr() as usize;
-        let bytes = host_slice.len() * core::mem::size_of::<f32>();
+        let key = GdpStateKey::from_slice(host_slice);
+        let bytes = key.bytes;
         let Some(st) = self.gdp_states.get_mut(&key) else {
             return false;
         };
@@ -435,7 +453,7 @@ impl CudaCache {
     /// Mark the GDP state backing `host_slice` as dirty (device has been modified). Called by
     /// `try_gdp_step_cuda` after each step so `gdp_sync_to_host` knows a D2H is needed.
     fn gdp_mark_dirty(&mut self, host_slice: &[f32]) {
-        let key = host_slice.as_ptr() as usize;
+        let key = GdpStateKey::from_slice(host_slice);
         if let Some(st) = self.gdp_states.get_mut(&key) {
             st.dirty = true;
         }
