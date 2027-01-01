@@ -1303,7 +1303,7 @@ impl<'a, B: ComputeBackend> Qwen35Engine<'a, B> {
         Ok(())
     }
 
-    /// Batched forward pass reading each `Q2_0` weight matrix ONCE across up to 8 tokens.
+    /// Batched forward pass reading each `Q2_0` weight matrix ONCE across up to `batch_max` tokens.
     /// Accelerates both prompt prefill and speculative draft verification dramatically.
     pub fn forward_tokens_batch(
         &mut self,
@@ -1311,6 +1311,7 @@ impl<'a, B: ComputeBackend> Qwen35Engine<'a, B> {
         token_ids: &[u32],
         start_pos: usize,
         save_states: bool,
+        last_logits_only: bool,
     ) -> Result<(Vec<Vec<f32>>, Vec<EngineSnapshot>), EngineError> {
         let total = token_ids.len();
         if total == 0 {
@@ -1328,19 +1329,25 @@ impl<'a, B: ComputeBackend> Qwen35Engine<'a, B> {
             };
             return Ok((vec![lg], snaps));
         }
-        if total > 8 {
+        if total > crate::batch_max() {
             let mut all_logits = Vec::with_capacity(total);
             let mut all_snaps = if save_states { Vec::with_capacity(total) } else { Vec::new() };
             let mut off = 0usize;
             while off < total {
-                let end = (off + 8).min(total);
+                let end = (off + crate::batch_max()).min(total);
+                let chunk_last = last_logits_only && end == total;
                 let (lg, sn) = self.forward_tokens_batch(
                     block_table,
                     &token_ids[off..end],
                     start_pos + off,
                     save_states,
+                    chunk_last,
                 )?;
-                all_logits.extend(lg);
+                if !last_logits_only {
+                    all_logits.extend(lg);
+                } else if end == total {
+                    all_logits = lg;
+                }
                 all_snaps.extend(sn);
                 off = end;
             }
@@ -1685,20 +1692,22 @@ impl<'a, B: ComputeBackend> Qwen35Engine<'a, B> {
         }
 
         let t_lm = self.output_weight;
-        for m in 0..nb {
+        let lm_start = if last_logits_only { nb - 1 } else { 0 };
+        for m in lm_start..nb {
             self.backend.rmsnorm(&xs[m], &self.output_norm, eps, &mut x_norms[m])?;
             hadamard_fwd_ref(&self.hadamard, &t_lm, &x_norms[m], &mut x_hads[m], None);
             iq_quants::quantize_row_q8_k_into(&x_hads[m], &mut self.ys_q8k[m]);
         }
-        let mut all_logits = vec![vec![0.0f32; self.qcfg.base.vocab_size]; nb];
+        let lm_n = nb - lm_start;
+        let mut all_logits = vec![vec![0.0f32; self.qcfg.base.vocab_size]; lm_n];
         Self::proj_batch_with(
             &self.backend,
             &mut self.flat_proj,
             &t_lm,
             self.qcfg.base.vocab_size,
             dim,
-            &x_hads,
-            &self.ys_q8k[..nb],
+            &x_hads[lm_start..],
+            &self.ys_q8k[lm_start..nb],
             &mut all_logits,
         )?;
 
@@ -1732,7 +1741,7 @@ impl<'a, B: ComputeBackend> ForwardEngine for Qwen35Engine<'a, B> {
     fn kv_allocated_blocks(&self) -> usize {
         self.kv_cache.allocated_blocks()
     }
-    fn snapshot_state(&self) -> Option<EngineSnapshot> {
+    fn snapshot_state(&mut self) -> Option<EngineSnapshot> {
         Some(EngineSnapshot {
             ssm_states: self.ssm_states.clone(),
             conv_states: self.conv_states.clone(),
@@ -1759,8 +1768,16 @@ impl<'a, B: ComputeBackend> ForwardEngine for Qwen35Engine<'a, B> {
         token_ids: &[u32],
         start_pos: usize,
         save_states: bool,
+        last_logits_only: bool,
     ) -> Result<(Vec<Vec<f32>>, Vec<EngineSnapshot>), EngineError> {
-        Qwen35Engine::forward_tokens_batch(self, block_table, token_ids, start_pos, save_states)
+        Qwen35Engine::forward_tokens_batch(
+            self,
+            block_table,
+            token_ids,
+            start_pos,
+            save_states,
+            last_logits_only,
+        )
     }
 }
 

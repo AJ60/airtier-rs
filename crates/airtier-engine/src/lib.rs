@@ -1,20 +1,66 @@
+pub mod expert_store;
 pub mod grammar;
 pub mod moe;
 pub mod nemochonk;
 pub mod qwen35;
 pub mod qwen4exp;
 pub mod speculative;
+pub mod ssd_ngram;
+pub mod telemetry;
 pub mod tokenizer;
+
+/// Maximum tokens per batched forward pass (configurable via `AIRTIER_BATCH_MAX`, default 8).
+/// CUDA kernels currently support batches up to 16 (`dispatch_matmul_t<1..=16>`).
+pub fn batch_max() -> usize {
+    std::env::var("AIRTIER_BATCH_MAX")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8)
+        .clamp(1, 16)
+}
+
+#[inline]
+fn prefetch_enabled() -> bool {
+    static PREFETCH_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PREFETCH_ENABLED.get_or_init(|| {
+        std::env::var("AIRTIER_PREFETCH")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+/// True when the model fits within 80% of total system RAM, so the OS page cache can hold
+/// the whole mmap working set and a duplicate heap RAM expert pool would only waste
+/// memory/bandwidth. Override with `AIRTIER_RAM_TIER=1` (force enable) or `=0` (disable).
+fn model_fits_in_ram(path: &std::path::Path) -> bool {
+    match std::env::var("AIRTIER_RAM_TIER").ok().as_deref() {
+        Some("1") | Some("true") => return false,
+        Some("0") | Some("false") => return true,
+        _ => {}
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let model_bytes = meta.len();
+    if model_bytes == 0 {
+        return false;
+    }
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let total = sys.total_memory();
+    total > 0 && model_bytes <= total.saturating_mul(4) / 5
+}
 
 pub use tokenizer::{DecodeState, GgufTokenizer, TokenizerModel};
 pub use nemochonk::{NemochonkConfig, NemochonkLayerKind};
 pub use qwen35::{PrismHadamard, Qwen35Config, Qwen35Engine};
 pub use qwen4exp::Qwen4ExpConfig;
 
+use crate::expert_store::ExpertStore;
 use airtier_backend::{BackendError, ComputeBackend};
 use airtier_format::{GgmlType, GgufFile, MetadataValue};
 use airtier_kv::{DEFAULT_BLOCK_SIZE, KvError, KvPrecision, PagedKvCache};
-use airtier_tier::{DoubleBufferRing, SlruExpertCache};
+use airtier_tier::{DoubleBufferRing, ExpertKey, SlruExpertCache};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -330,7 +376,7 @@ pub trait ForwardEngine {
         0
     }
     /// Save recurrent SSM/conv state before speculative draft verification.
-    fn snapshot_state(&self) -> Option<EngineSnapshot> {
+    fn snapshot_state(&mut self) -> Option<EngineSnapshot> {
         None
     }
     /// Restore recurrent SSM/conv state after speculative draft rejection.
@@ -371,11 +417,15 @@ pub trait ForwardEngine {
         token_ids: &[u32],
         start_pos: usize,
         save_states: bool,
+        last_logits_only: bool,
     ) -> Result<(Vec<Vec<f32>>, Vec<EngineSnapshot>), EngineError> {
         let mut out_logits = Vec::with_capacity(token_ids.len());
         let mut snaps = if save_states { Vec::with_capacity(token_ids.len()) } else { Vec::new() };
         for (i, &tok) in token_ids.iter().enumerate() {
-            out_logits.push(self.forward_token(block_table, tok, start_pos + i)?);
+            let lg = self.forward_token(block_table, tok, start_pos + i)?;
+            if !last_logits_only || i + 1 == token_ids.len() {
+                out_logits.push(lg);
+            }
             if save_states {
                 if let Some(s) = self.snapshot_state() {
                     snaps.push(s);
@@ -418,7 +468,8 @@ impl<'a, B: ComputeBackend> ForwardEngine for NemochonkEngine<'a, B> {
     fn kv_allocated_blocks(&self) -> usize {
         self.kv_cache.allocated_blocks()
     }
-    fn snapshot_state(&self) -> Option<EngineSnapshot> {
+    fn snapshot_state(&mut self) -> Option<EngineSnapshot> {
+        self.sync_gdp_to_host_all();
         Some(EngineSnapshot {
             ssm_states: self.ssm_states.clone(),
             conv_states: self.conv_states.clone(),
@@ -426,11 +477,16 @@ impl<'a, B: ComputeBackend> ForwardEngine for NemochonkEngine<'a, B> {
     }
     fn restore_state(&mut self, snap: &EngineSnapshot) {
         for (dst, src) in self.ssm_states.iter_mut().zip(snap.ssm_states.iter()) {
-            dst.copy_from_slice(src);
+            if dst.len() == src.len() {
+                dst.copy_from_slice(src);
+            }
         }
         for (dst, src) in self.conv_states.iter_mut().zip(snap.conv_states.iter()) {
-            dst.copy_from_slice(src);
+            if dst.len() == src.len() {
+                dst.copy_from_slice(src);
+            }
         }
+        self.sync_gdp_from_host_all();
     }
     fn expert_vram_stats(&self) -> Option<(u64, u64, usize)> {
         Some((self.exp_vram_hits, self.exp_vram_total, self.exp_vram_pinned))
@@ -452,6 +508,7 @@ impl<'a, B: ComputeBackend> ForwardEngine for NemochonkEngine<'a, B> {
                     self.last_hidden.copy_from_slice(h);
                 }
             }
+            self.sync_gdp_from_host_all();
             return true;
         }
         false
@@ -479,8 +536,16 @@ impl<'a, B: ComputeBackend> ForwardEngine for NemochonkEngine<'a, B> {
         token_ids: &[u32],
         start_pos: usize,
         save_states: bool,
+        last_logits_only: bool,
     ) -> Result<(Vec<Vec<f32>>, Vec<EngineSnapshot>), EngineError> {
-        NemochonkEngine::forward_tokens_batch(self, block_table, token_ids, start_pos, save_states)
+        NemochonkEngine::forward_tokens_batch(
+            self,
+            block_table,
+            token_ids,
+            start_pos,
+            save_states,
+            last_logits_only,
+        )
     }
 }
 
@@ -1214,6 +1279,8 @@ pub struct NemochonkEngine<'a, B: ComputeBackend> {
     moe_routed_out: Vec<f32>,
     /// Pre-formatted MoE tensor names per layer (`[gate_inp, lat_dn, lat_up, up_exps, dn_exps, sh_up, sh_dn]`).
     moe_names: Vec<[String; 7]>,
+    /// Three-tier expert store (VRAM engine-managed / RAM pool / SSD prefetch ring), per MoE layer.
+    expert_store: Vec<Option<ExpertStore>>,
 }
 
 /// NemoChonk NextN MTP draft layer (`blk.40`): keeps its tiny MQA KV cache in System RAM,
@@ -1328,7 +1395,10 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         backend: B,
         max_tokens: usize,
         kv_precision: KvPrecision,
+        model_path: Option<std::path::PathBuf>,
+        ram_budget_bytes: usize,
     ) -> Result<Self, EngineError> {
+        crate::telemetry::init_from_env();
         let config = ModelConfig::from_gguf(gguf)?;
         let nemo_cfg = config
             .nemochonk
@@ -1447,6 +1517,64 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let n_layers_cfg = nemo_cfg.n_layers;
         let expert_pinned_list = vec![Vec::new(); n_layers_cfg];
 
+        // Build the three-tier expert store for every MoE layer (RAM pool shares the total budget).
+        let mut expert_store: Vec<Option<ExpertStore>> = (0..n_layers_cfg).map(|_| None).collect();
+        let ram_budget_bytes = if ram_budget_bytes > 0
+            && model_path.as_ref().map(|p| model_fits_in_ram(p)).unwrap_or(false)
+        {
+            eprintln!("[airtier] model fits in system RAM: mmap is the RAM tier (duplicate RAM pool disabled)");
+            0
+        } else {
+            ram_budget_bytes
+        };
+        if ram_budget_bytes > 0 {
+            if let Some(ref path) = model_path {
+                let moe_layers: Vec<usize> = nemo_cfg
+                    .layer_kinds
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(l, &k)| match k {
+                        NemochonkLayerKind::Mamba2Moe | NemochonkLayerKind::SparseMlaMoe => Some(l),
+                        _ => None,
+                    })
+                    .collect();
+                if !moe_layers.is_empty() {
+                    let per_layer_budget = (ram_budget_bytes / moe_layers.len()).max(1);
+                    let unbuffered = std::env::var("AIRTIER_SSD_UNBUFFERED")
+                        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false);
+                    let ssd_slots = std::env::var("AIRTIER_SSD_SLOTS")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(8)
+                        .max(2);
+                    for &l in &moe_layers {
+                        let up_name = format!("blk.{l}.ffn_up_exps.weight");
+                        let dn_name = format!("blk.{l}.ffn_down_exps.weight");
+                        let Ok(file) = std::fs::File::open(path) else {
+                            break;
+                        };
+                        match ExpertStore::new(
+                            per_layer_budget,
+                            ssd_slots,
+                            file,
+                            gguf,
+                            l,
+                            n_exp,
+                            &up_name,
+                            &dn_name,
+                            unbuffered,
+                        ) {
+                            Ok(store) => expert_store[l] = Some(store),
+                            Err(e) => {
+                                eprintln!("[airtier] expert store layer {l} disabled: {e}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             gguf,
             config,
@@ -1500,6 +1628,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                     ]
                 })
                 .collect(),
+            expert_store,
         })
     }
 
@@ -1517,6 +1646,29 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         Ok(())
     }
 
+    /// Download any device-resident GDP state back to host slices (snapshot/export paths).
+    fn sync_gdp_to_host_all(&mut self) {
+        let backend = &self.backend;
+        let ssm = &mut self.ssm_states;
+        let conv = &mut self.conv_states;
+        for i in 0..ssm.len() {
+            if !ssm[i].is_empty() && !conv[i].is_empty() {
+                let _ = backend.sync_gdp_state_to_host(&mut ssm[i], &mut conv[i]);
+            }
+        }
+    }
+
+    /// Push host GDP state to any device-resident copy (after restore/import/reset/CPU batch).
+    fn sync_gdp_from_host_all(&self) {
+        let backend = &self.backend;
+        for i in 0..self.ssm_states.len() {
+            if !self.ssm_states[i].is_empty() && !self.conv_states[i].is_empty() {
+                let _ = backend
+                    .sync_gdp_state_from_host(&self.ssm_states[i], &self.conv_states[i]);
+            }
+        }
+    }
+
     /// Reset recurrent GDP/conv states and MTP KV history for a fresh conversation.
     pub fn reset_session(&mut self) {
         for s in &mut self.ssm_states {
@@ -1525,6 +1677,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         for c in &mut self.conv_states {
             c.fill(0.0);
         }
+        self.sync_gdp_from_host_all();
         self.last_hidden.fill(0.0);
         self.mtp_pre_batch_hidden.fill(0.0);
         self.batch_hiddens.clear();
@@ -1552,7 +1705,8 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
     }
 
     /// Serialize `(tokens, ssm_states, conv_states)` into an `ATSN` v1 byte blob for SSD parking.
-    pub fn export_session_state(&self, tokens: &[u32]) -> Vec<u8> {
+    pub fn export_session_state(&mut self, tokens: &[u32]) -> Vec<u8> {
+        self.sync_gdp_to_host_all();
         let mut out = Vec::with_capacity(20 + tokens.len() * 4);
         out.extend_from_slice(b"ATSN");
         out.extend_from_slice(&1u32.to_le_bytes());
@@ -1633,8 +1787,14 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             }
             new_conv.push(v);
         }
-        self.ssm_states = new_ssm;
-        self.conv_states = new_conv;
+        // Copy in place to preserve stable host-slice pointers used as device-state keys.
+        for (dst, src) in self.ssm_states.iter_mut().zip(new_ssm.iter()) {
+            dst.copy_from_slice(src);
+        }
+        for (dst, src) in self.conv_states.iter_mut().zip(new_conv.iter()) {
+            dst.copy_from_slice(src);
+        }
+        self.sync_gdp_from_host_all();
         Some(tokens)
     }
 
@@ -2112,6 +2272,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
     ) -> Result<Vec<f32>, EngineError> {
         let prof = profile_nemo();
         let t_total = std::time::Instant::now();
+        let t_tele = t_total;
         let (mut ms_gdp, mut ms_mqa, mut ms_dense, mut ms_moe) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
 
         let dim = self.config.dim;
@@ -2152,41 +2313,44 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             self.backend
                 .rmsnorm(&x, &lf.attn_norm, rms_norm_eps, &mut x_norm)?;
 
-            match layer_kinds[layer] {
-                NemochonkLayerKind::Mamba2Dense | NemochonkLayerKind::Mamba2Moe => {
-                    let t0 = if prof { Some(std::time::Instant::now()) } else { None };
-                    let ssm_state = &mut self.ssm_states[layer];
-                    let conv_state = &mut self.conv_states[layer];
-                    gdp_ssm_forward(
-                        &self.backend,
-                        self.gguf,
-                        &self.nemo_cfg,
-                        layer,
-                        &x_norm,
-                        &mut sub_out,
-                        ssm_state,
-                        conv_state,
-                        lf,
-                        gdp_norm_eps,
-                    )?;
-                    if let Some(t) = t0 { ms_gdp += t.elapsed().as_secs_f64() * 1000.0; }
-                }
-                NemochonkLayerKind::SparseMlaDense | NemochonkLayerKind::SparseMlaMoe => {
-                    let t0 = if prof { Some(std::time::Instant::now()) } else { None };
-                    let kv_layer = self.attn_layer_map[layer].unwrap_or(0);
-                    nemo_mqa_attention(
-                        &self.backend,
-                        self.gguf,
-                        &self.config,
-                        &mut self.kv_cache,
-                        layer,
-                        kv_layer,
-                        block_table,
-                        pos,
-                        &x_norm,
-                        &mut sub_out,
-                    )?;
-                    if let Some(t) = t0 { ms_mqa += t.elapsed().as_secs_f64() * 1000.0; }
+            {
+                let _tele_trunk = crate::telemetry::TimedPhase::new(&crate::telemetry::telemetry().gpu_trunk_ms);
+                match layer_kinds[layer] {
+                    NemochonkLayerKind::Mamba2Dense | NemochonkLayerKind::Mamba2Moe => {
+                        let t0 = if prof { Some(std::time::Instant::now()) } else { None };
+                        let ssm_state = &mut self.ssm_states[layer];
+                        let conv_state = &mut self.conv_states[layer];
+                        gdp_ssm_forward(
+                            &self.backend,
+                            self.gguf,
+                            &self.nemo_cfg,
+                            layer,
+                            &x_norm,
+                            &mut sub_out,
+                            ssm_state,
+                            conv_state,
+                            lf,
+                            gdp_norm_eps,
+                        )?;
+                        if let Some(t) = t0 { ms_gdp += t.elapsed().as_secs_f64() * 1000.0; }
+                    }
+                    NemochonkLayerKind::SparseMlaDense | NemochonkLayerKind::SparseMlaMoe => {
+                        let t0 = if prof { Some(std::time::Instant::now()) } else { None };
+                        let kv_layer = self.attn_layer_map[layer].unwrap_or(0);
+                        nemo_mqa_attention(
+                            &self.backend,
+                            self.gguf,
+                            &self.config,
+                            &mut self.kv_cache,
+                            layer,
+                            kv_layer,
+                            block_table,
+                            pos,
+                            &x_norm,
+                            &mut sub_out,
+                        )?;
+                        if let Some(t) = t0 { ms_mqa += t.elapsed().as_secs_f64() * 1000.0; }
+                    }
                 }
             }
 
@@ -2199,6 +2363,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
 
             match layer_kinds[layer] {
                 NemochonkLayerKind::Mamba2Dense | NemochonkLayerKind::SparseMlaDense => {
+                    let _tele_dense = crate::telemetry::TimedPhase::new(&crate::telemetry::telemetry().gpu_trunk_ms);
                     let t0 = if prof { Some(std::time::Instant::now()) } else { None };
                     let up_name = format!("blk.{layer}.ffn_up.weight");
                     let dn_name = format!("blk.{layer}.ffn_down.weight");
@@ -2253,7 +2418,10 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             "token_embd.weight"
         };
         let mut logits = vec![0.0f32; vocab_size];
-        self.backend_proj(lm_head_name, vocab_size, dim, &x_norm, &mut logits)?;
+        {
+            let _tele_lm = crate::telemetry::TimedPhase::new(&crate::telemetry::telemetry().gpu_trunk_ms);
+            self.backend_proj(lm_head_name, vocab_size, dim, &x_norm, &mut logits)?;
+        }
         self.trunk_warmed = true;
         if self.warm_pending {
             let n = self.warm_pinned_experts_from_heat();
@@ -2272,17 +2440,29 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 self.exp_vram_swaps
             );
         }
+        {
+            let tel = crate::telemetry::telemetry();
+            tel.record_decode_ms(t_tele.elapsed().as_secs_f64() * 1000.0);
+            tel.record_token(1);
+            if crate::telemetry::telemetry_enabled() {
+                let tok = tel.tokens_decoded.load(std::sync::atomic::Ordering::Relaxed);
+                if tok % 8 == 0 {
+                    eprintln!("{}", tel.summary());
+                }
+            }
+        }
         Ok(logits)
     }
 
     /// Batched multi-token forward for NemoChonk: reads every trunk, LM head, shared-expert,
-    /// and unique active routed-expert weight matrix ONCE across up to 8 tokens!
+    /// and unique active routed-expert weight matrix ONCE across up to `batch_max` tokens!
     pub fn forward_tokens_batch(
         &mut self,
         block_table: &mut Vec<usize>,
         token_ids: &[u32],
         start_pos: usize,
         save_states: bool,
+        last_logits_only: bool,
     ) -> Result<(Vec<Vec<f32>>, Vec<EngineSnapshot>), EngineError> {
         if token_ids.is_empty() {
             return Ok((Vec::new(), Vec::new()));
@@ -2290,6 +2470,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         if token_ids.len() == 1 {
             let l = self.forward_token(block_table, token_ids[0], start_pos)?;
             let snaps = if save_states {
+                self.sync_gdp_to_host_all();
                 vec![EngineSnapshot {
                     ssm_states: self.ssm_states.clone(),
                     conv_states: self.conv_states.clone(),
@@ -2299,18 +2480,34 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             };
             return Ok((vec![l], snaps));
         }
-        if token_ids.len() > 8 {
+        if token_ids.len() > crate::batch_max() {
             let mut all_logits = Vec::with_capacity(token_ids.len());
             let mut all_snaps = if save_states { Vec::with_capacity(token_ids.len()) } else { Vec::new() };
             let mut off = 0;
             while off < token_ids.len() {
-                let end = (off + 8).min(token_ids.len());
-                let (l, s) = self.forward_tokens_batch(block_table, &token_ids[off..end], start_pos + off, save_states)?;
-                all_logits.extend(l);
+                let end = (off + crate::batch_max()).min(token_ids.len());
+                let chunk_last = last_logits_only && end == token_ids.len();
+                let (l, s) = self.forward_tokens_batch(
+                    block_table,
+                    &token_ids[off..end],
+                    start_pos + off,
+                    save_states,
+                    chunk_last,
+                )?;
+                if !last_logits_only {
+                    all_logits.extend(l);
+                } else if end == token_ids.len() {
+                    all_logits = l;
+                }
                 all_snaps.extend(s);
                 off = end;
             }
             return Ok((all_logits, all_snaps));
+        }
+
+        // Only pull dirty GPU GDP state back to host when we need per-token snapshots on CPU.
+        if save_states {
+            self.sync_gdp_to_host_all();
         }
 
         let nb = token_ids.len();
@@ -2381,6 +2578,10 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         gdp_norm_eps,
                         if save_states { Some(&mut self.batch_snaps[..nb]) } else { None },
                     )?;
+                    if save_states {
+                        // Keep any device-resident copy coherent with the host batch result.
+                        let _ = self.backend.sync_gdp_state_from_host(ssm_state, conv_state);
+                    }
                     if let Some(t) = t0 { ms_gdp += t.elapsed().as_secs_f64() * 1000.0; }
                 }
                 NemochonkLayerKind::SparseMlaDense | NemochonkLayerKind::SparseMlaMoe => {
@@ -2458,6 +2659,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             self.mtp_pre_batch_hidden = self.last_hidden.clone();
         }
         self.batch_hiddens.resize(nb, Vec::new());
+        let lm_start = if last_logits_only { nb - 1 } else { 0 };
         for b in 0..nb {
             hc_read_streams(&hc_streams[b], &self.hc_head_read, &mut x);
             if self.batch_hiddens[b].len() == dim {
@@ -2465,7 +2667,9 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             } else {
                 self.batch_hiddens[b] = x.clone();
             }
-            self.backend.rmsnorm(&x, &self.output_norm_f32, rms_norm_eps, &mut x_norms[b])?;
+            if b >= lm_start {
+                self.backend.rmsnorm(&x, &self.output_norm_f32, rms_norm_eps, &mut x_norms[b])?;
+            }
         }
         if let Some(last) = self.batch_hiddens.last() {
             if self.last_hidden.len() == dim {
@@ -2480,9 +2684,10 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         let lm_i = self.gguf.tensors.get(lm_head_name).ok_or_else(|| EngineError::MissingTensor(lm_head_name.to_string()))?;
         let lm_b = self.gguf.tensor_bytes(lm_head_name).ok_or_else(|| EngineError::MissingTensor(lm_head_name.to_string()))?;
         let t_lm = if prof { Some(std::time::Instant::now()) } else { None };
-        let mut logits_flat = vec![0.0f32; nb * vocab_size];
+        let lm_n = nb - lm_start;
+        let mut logits_flat = vec![0.0f32; lm_n * vocab_size];
         {
-            let xs: Vec<&[f32]> = x_norms.iter().map(|v| v.as_slice()).collect();
+            let xs: Vec<&[f32]> = x_norms[lm_start..].iter().map(|v| v.as_slice()).collect();
             let mut ops = [(lm_b, lm_i.ggml_type, vocab_size, logits_flat.as_mut_slice())];
             self.backend.matvec_batch_same_xs(&xs, &mut ops).map_err(|e| EngineError::Backend(e.to_string()))?;
         }
@@ -2660,43 +2865,111 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         }
         let mut gpu_exp_outs = vec![0.0f32; gpu_total_x * latent_dim];
 
-        // Batch-prefetch cold CPU expert slices via OS virtual memory hint before compute.
-        if !cpu_items.is_empty() {
-            let mut pf: Vec<&[u8]> = Vec::with_capacity(cpu_items.len() * 2);
-            for &(eid, _) in &cpu_items {
-                pf.push(&ub[eid * us..(eid + 1) * us]);
-                pf.push(&db[eid * ds..(eid + 1) * ds]);
+        // Resolve each CPU expert's (up, down) byte slices: RAM pool if resident, else mmap fallback.
+        // Prefill deliberately does not populate the RAM pool (avoid duplicate copies / thrash);
+        // decode populates it asynchronously via background prefetch and reuses it token-by-token.
+        if let Some(store) = self.expert_store.get_mut(layer).and_then(|s| s.as_mut()) {
+            let _ = store.poll_prefetch(&[]);
+        }
+        let cpu_payloads: Vec<(&[u8], &[u8])> = cpu_items
+            .iter()
+            .map(|(eid, _)| {
+                let key = ExpertKey { layer, expert: *eid };
+                self.expert_store[layer]
+                    .as_ref()
+                    .and_then(|s| s.peek_payload(key))
+                    .unwrap_or((&ub[eid * us..(eid + 1) * us], &db[eid * ds..(eid + 1) * ds]))
+            })
+            .collect();
+
+        // Batch-prefetch cold CPU expert slices via OS virtual memory hint ONLY when opted in
+        // (`AIRTIER_PREFETCH=1`, useful for NVMe-overflow models). For RAM-resident models,
+        // synchronous Win32 `PrefetchVirtualMemory` adds heavy kernel page-table lock overhead.
+        if prefetch_enabled() && !cpu_payloads.is_empty() {
+            let mut pf: Vec<&[u8]> = Vec::with_capacity(cpu_payloads.len() * 2);
+            for &(u, d) in &cpu_payloads {
+                pf.push(u);
+                pf.push(d);
             }
             airtier_format::prefetch_slices(&pf);
         }
 
-        // Overlap parallel CPU unique experts (each weight row read ONCE!) with batched GPU call!
+        // Pre-quantize each batch token's latent input ONCE per layer for the AVX2 Q8_K path
+        // used by m==1 unique routed experts (~93-95% of CPU experts in nb=3..8 batches).
+        let lat_is_iq = matches!(
+            ui.ggml_type,
+            GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
+        );
+        let dn_is_iq = matches!(
+            di.ggml_type,
+            GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S | GgmlType::IQ1S
+        );
+        let latent_q8ks: Vec<airtier_backend::iq_quants::Q8KRow> = if lat_is_iq {
+            (0..nb)
+                .map(|b| {
+                    let mut row = airtier_backend::iq_quants::Q8KRow::with_capacity_cols(latent_dim);
+                    airtier_backend::iq_quants::quantize_row_q8_k_into(
+                        &latent_in_flat[b * latent_dim..(b + 1) * latent_dim],
+                        &mut row,
+                    );
+                    row
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Overlap parallel CPU unique experts (each weight row read ONCE!) with batched GPU call
+        // via rayon::join (avoids 28x/batch OS thread spawn/join overhead).
         let backend_ref = &self.backend;
         let lat_in_ref = &latent_in_flat;
         let sh_in_ref = &sh_in_flat;
-        let cpu_res: Vec<Vec<f32>> = std::thread::scope(|scope| {
-            let h_cpu = scope.spawn(|| {
+        let lat_q8k_ref = &latent_q8ks;
+        let (cpu_res, ()) = rayon::join(
+            || {
                 cpu_items
                     .par_iter()
-                    .map(|(eid, uses)| {
+                    .zip(cpu_payloads.par_iter())
+                    .map(|((_eid, uses), &(u_s, d_s))| {
                         let m = uses.len();
-                        let u_s = &ub[eid * us..(eid + 1) * us];
-                        let d_s = &db[eid * ds..(eid + 1) * ds];
                         let xs: Vec<&[f32]> = uses
                             .iter()
                             .map(|&(b, _)| &lat_in_ref[b * latent_dim..(b + 1) * latent_dim])
                             .collect();
                         let mut hs: Vec<Vec<f32>> = (0..m).map(|_| vec![0.0f32; exp_ffn]).collect();
-                        {
+                        if m == 1 && lat_is_iq {
+                            let b = uses[0].0;
+                            let _ = airtier_backend::matvec_q8k_serial(
+                                u_s,
+                                ui.ggml_type,
+                                exp_ffn,
+                                latent_dim,
+                                xs[0],
+                                &lat_q8k_ref[b],
+                                &mut hs[0],
+                            );
+                        } else {
                             let mut h_refs: Vec<&mut [f32]> = hs.iter_mut().map(|v| v.as_mut_slice()).collect();
                             let _ = airtier_backend::matvec_multi_x_serial(u_s, ui.ggml_type, exp_ffn, latent_dim, &xs, &mut h_refs);
                         }
                         for h in &mut hs {
                             relu2_inplace(h);
                         }
-                        let h_xs: Vec<&[f32]> = hs.iter().map(|v| v.as_slice()).collect();
                         let mut eo_vecs: Vec<Vec<f32>> = (0..m).map(|_| vec![0.0f32; latent_dim]).collect();
-                        {
+                        if m == 1 && dn_is_iq {
+                            let mut h_q8k = airtier_backend::iq_quants::Q8KRow::with_capacity_cols(exp_ffn);
+                            airtier_backend::iq_quants::quantize_row_q8_k_into(&hs[0], &mut h_q8k);
+                            let _ = airtier_backend::matvec_q8k_serial(
+                                d_s,
+                                di.ggml_type,
+                                latent_dim,
+                                exp_ffn,
+                                &hs[0],
+                                &h_q8k,
+                                &mut eo_vecs[0],
+                            );
+                        } else {
+                            let h_xs: Vec<&[f32]> = hs.iter().map(|v| v.as_slice()).collect();
                             let mut o_refs: Vec<&mut [f32]> = eo_vecs.iter_mut().map(|v| v.as_mut_slice()).collect();
                             let _ = airtier_backend::matvec_multi_x_serial(d_s, di.ggml_type, latent_dim, exp_ffn, &h_xs, &mut o_refs);
                         }
@@ -2706,81 +2979,81 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         }
                         flat
                     })
-                    .collect()
-            });
-
-            let shared_opt = if sh_len > 0 {
-                if let (Some(sh_ui), Some(sh_ub), Some(sh_di), Some(sh_db)) = (
-                    self.gguf.tensors.get(&sh_up_name),
-                    self.gguf.tensor_bytes(&sh_up_name),
-                    self.gguf.tensors.get(&sh_dn_name),
-                    self.gguf.tensor_bytes(&sh_dn_name),
-                ) {
-                    Some((sh_ub, sh_ui.ggml_type, sh_db, sh_di.ggml_type, sh_len, nb, sh_in_ref.as_slice(), sh_out_flat.as_mut_slice()))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let fused_ok = matches!(
-                backend_ref.try_moe_batch_gpu(
-                    shared_opt,
-                    &gpu_meta,
-                    ui.ggml_type,
-                    di.ggml_type,
-                    exp_ffn,
-                    latent_dim,
-                    &gpu_exp_xs,
-                    gpu_total_x,
-                    &mut gpu_exp_outs,
-                ),
-                Some(Ok(()))
-            );
-            if !fused_ok {
-                if sh_len > 0 {
+                    .collect::<Vec<Vec<f32>>>()
+            },
+            || {
+                let shared_opt = if sh_len > 0 {
                     if let (Some(sh_ui), Some(sh_ub), Some(sh_di), Some(sh_db)) = (
                         self.gguf.tensors.get(&sh_up_name),
                         self.gguf.tensor_bytes(&sh_up_name),
                         self.gguf.tensors.get(&sh_dn_name),
                         self.gguf.tensor_bytes(&sh_dn_name),
                     ) {
-                        let xs: Vec<&[f32]> = sh_in_ref.chunks_exact(dim).collect();
-                        let mut h_flat = vec![0.0f32; nb * sh_len];
-                        let mut ops = [(sh_ub, sh_ui.ggml_type, sh_len, h_flat.as_mut_slice())];
-                        let _ = backend_ref.matvec_batch_same_xs(&xs, &mut ops);
-                        relu2_inplace(&mut h_flat);
-                        let hs: Vec<&[f32]> = h_flat.chunks_exact(sh_len).collect();
-                        let mut ops2 = [(sh_db, sh_di.ggml_type, dim, sh_out_flat.as_mut_slice())];
-                        let _ = backend_ref.matvec_batch_same_xs(&hs, &mut ops2);
+                        Some((sh_ub, sh_ui.ggml_type, sh_db, sh_di.ggml_type, sh_len, nb, sh_in_ref.as_slice(), sh_out_flat.as_mut_slice()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let fused_ok = matches!(
+                    backend_ref.try_moe_batch_gpu(
+                        shared_opt,
+                        &gpu_meta,
+                        ui.ggml_type,
+                        di.ggml_type,
+                        exp_ffn,
+                        latent_dim,
+                        &gpu_exp_xs,
+                        gpu_total_x,
+                        &mut gpu_exp_outs,
+                    ),
+                    Some(Ok(()))
+                );
+                if !fused_ok {
+                    if sh_len > 0 {
+                        if let (Some(sh_ui), Some(sh_ub), Some(sh_di), Some(sh_db)) = (
+                            self.gguf.tensors.get(&sh_up_name),
+                            self.gguf.tensor_bytes(&sh_up_name),
+                            self.gguf.tensors.get(&sh_dn_name),
+                            self.gguf.tensor_bytes(&sh_dn_name),
+                        ) {
+                            let xs: Vec<&[f32]> = sh_in_ref.chunks_exact(dim).collect();
+                            let mut h_flat = vec![0.0f32; nb * sh_len];
+                            let mut ops = [(sh_ub, sh_ui.ggml_type, sh_len, h_flat.as_mut_slice())];
+                            let _ = backend_ref.matvec_batch_same_xs(&xs, &mut ops);
+                            relu2_inplace(&mut h_flat);
+                            let hs: Vec<&[f32]> = h_flat.chunks_exact(sh_len).collect();
+                            let mut ops2 = [(sh_db, sh_di.ggml_type, dim, sh_out_flat.as_mut_slice())];
+                            let _ = backend_ref.matvec_batch_same_xs(&hs, &mut ops2);
+                        }
+                    }
+                    let mut g_off = 0usize;
+                    for (eid, uses) in &gpu_items {
+                        let m = uses.len();
+                        let u_s = &ub[eid * us..(eid + 1) * us];
+                        let d_s = &db[eid * ds..(eid + 1) * ds];
+                        let xs: Vec<&[f32]> = uses.iter().map(|&(b, _)| &lat_in_ref[b * latent_dim..(b + 1) * latent_dim]).collect();
+                        let mut hs: Vec<Vec<f32>> = (0..m).map(|_| vec![0.0f32; exp_ffn]).collect();
+                        {
+                            let mut h_refs: Vec<&mut [f32]> = hs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                            let _ = airtier_backend::matvec_multi_x_serial(u_s, ui.ggml_type, exp_ffn, latent_dim, &xs, &mut h_refs);
+                        }
+                        for h in &mut hs { relu2_inplace(h); }
+                        let h_xs: Vec<&[f32]> = hs.iter().map(|v| v.as_slice()).collect();
+                        let mut eo_vecs: Vec<Vec<f32>> = (0..m).map(|_| vec![0.0f32; latent_dim]).collect();
+                        {
+                            let mut o_refs: Vec<&mut [f32]> = eo_vecs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                            let _ = airtier_backend::matvec_multi_x_serial(d_s, di.ggml_type, latent_dim, exp_ffn, &h_xs, &mut o_refs);
+                        }
+                        for (k, v) in eo_vecs.into_iter().enumerate() {
+                            gpu_exp_outs[(g_off + k) * latent_dim..(g_off + k + 1) * latent_dim].copy_from_slice(&v);
+                        }
+                        g_off += m;
                     }
                 }
-                let mut g_off = 0usize;
-                for (eid, uses) in &gpu_items {
-                    let m = uses.len();
-                    let u_s = &ub[eid * us..(eid + 1) * us];
-                    let d_s = &db[eid * ds..(eid + 1) * ds];
-                    let xs: Vec<&[f32]> = uses.iter().map(|&(b, _)| &lat_in_ref[b * latent_dim..(b + 1) * latent_dim]).collect();
-                    let mut hs: Vec<Vec<f32>> = (0..m).map(|_| vec![0.0f32; exp_ffn]).collect();
-                    {
-                        let mut h_refs: Vec<&mut [f32]> = hs.iter_mut().map(|v| v.as_mut_slice()).collect();
-                        let _ = airtier_backend::matvec_multi_x_serial(u_s, ui.ggml_type, exp_ffn, latent_dim, &xs, &mut h_refs);
-                    }
-                    for h in &mut hs { relu2_inplace(h); }
-                    let h_xs: Vec<&[f32]> = hs.iter().map(|v| v.as_slice()).collect();
-                    let mut eo_vecs: Vec<Vec<f32>> = (0..m).map(|_| vec![0.0f32; latent_dim]).collect();
-                    {
-                        let mut o_refs: Vec<&mut [f32]> = eo_vecs.iter_mut().map(|v| v.as_mut_slice()).collect();
-                        let _ = airtier_backend::matvec_multi_x_serial(d_s, di.ggml_type, latent_dim, exp_ffn, &h_xs, &mut o_refs);
-                    }
-                    for (k, v) in eo_vecs.into_iter().enumerate() {
-                        gpu_exp_outs[(g_off + k) * latent_dim..(g_off + k + 1) * latent_dim].copy_from_slice(&v);
-                    }
-                    g_off += m;
-                }
-            }
-            h_cpu.join().unwrap_or_default()
-        });
+            },
+        );
 
         for ((_, uses), flat) in cpu_items.iter().zip(cpu_res.iter()) {
             for (k, &(b, slot)) in uses.iter().enumerate() {
@@ -2980,18 +3253,45 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
             }
         }
 
+        // Non-blocking tier maintenance: drain completed background SSD prefetches into the
+        // RAM pool and queue warm-hot experts (hit count >= 2) for async prefetch. Current
+        // token always computes from the RAM pool when resident, else mmap (never stalls).
+        if !cpu_slots.is_empty() {
+            let eids: Vec<usize> = cpu_slots.iter().map(|&(_, eid)| eid).collect();
+            let hits: Vec<u32> = eids
+                .iter()
+                .map(|&eid| self.expert_hits[layer][eid])
+                .collect();
+            if let Some(store) = self.expert_store.get_mut(layer).and_then(|s| s.as_mut()) {
+                let protected: Vec<ExpertKey> = eids
+                    .iter()
+                    .map(|&eid| ExpertKey { layer, expert: eid })
+                    .collect();
+                let _ = store.poll_prefetch(&protected);
+                for (&eid, &h) in eids.iter().zip(hits.iter()) {
+                    if h >= 2 {
+                        let _ = store.prefetch_async(ExpertKey { layer, expert: eid });
+                    }
+                }
+            }
+        }
+        let cpu_payloads: Vec<(&[u8], &[u8])> = cpu_slots
+            .iter()
+            .map(|&(_, eid)| {
+                let key = ExpertKey { layer, expert: eid };
+                self.expert_store[layer]
+                    .as_ref()
+                    .and_then(|s| s.peek_payload(key))
+                    .unwrap_or((&ub[eid * us..(eid + 1) * us], &db[eid * ds..(eid + 1) * ds]))
+            })
+            .collect();
+
         // Batch-prefetch cold CPU expert slices via OS virtual memory hint ONLY when opted in
         // (`AIRTIER_PREFETCH=1`, useful for NVMe-overflow 120B–1TB models). For RAM-resident
         // models, synchronous Win32 `PrefetchVirtualMemory` adds ~18–22 ms/tok of kernel
         // page-table lock overhead with zero benefit.
         let t_m_pf = if prof { Some(std::time::Instant::now()) } else { None };
-        static PREFETCH_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let do_prefetch = *PREFETCH_ENABLED.get_or_init(|| {
-            std::env::var("AIRTIER_PREFETCH")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false)
-        });
-        if do_prefetch && !cpu_slots.is_empty() {
+        if prefetch_enabled() && !cpu_slots.is_empty() {
             let mut pf: Vec<&[u8]> = Vec::with_capacity(cpu_slots.len() * 2);
             for &(_, eid) in &cpu_slots {
                 pf.push(&ub[eid * us..(eid + 1) * us]);
@@ -3020,6 +3320,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 if cpu_slots.is_empty() {
                     return (0.0, 0.0, 0.0, 0.0);
                 }
+                let _cpu_tel = crate::telemetry::TimedPhase::new(&crate::telemetry::telemetry().cpu_expert_ms);
                 let tc = if prof { Some(std::time::Instant::now()) } else { None };
                 let (u_be, u_bb) = ui.ggml_type.block_layout();
                 let (d_be, d_bb) = di.ggml_type.block_layout();
@@ -3060,9 +3361,9 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         let row_start = sub * up_chunk_rows;
                         let rows = h_slice.len().min(exp_ffn.saturating_sub(row_start));
                         if rows == 0 { return; }
-                        let eid = cpu_slots[cidx].1;
-                        let u_off = eid * us + row_start * u_row_bytes;
-                        let u_s = &ub[u_off..u_off + rows * u_row_bytes];
+                        let u_payload = cpu_payloads[cidx].0;
+                        let u_off = row_start * u_row_bytes;
+                        let u_s = &u_payload[u_off..u_off + rows * u_row_bytes];
                         if let Some(y) = latent_q8k {
                             let _ = airtier_backend::matvec_q8k_serial(
                                 u_s,
@@ -3123,9 +3424,9 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         let row_start = sub * dn_chunk_rows;
                         let rows = eo_slice.len().min(latent_dim.saturating_sub(row_start));
                         if rows == 0 { return; }
-                        let eid = cpu_slots[cidx].1;
-                        let d_off = eid * ds + row_start * d_row_bytes;
-                        let d_s = &db[d_off..d_off + rows * d_row_bytes];
+                        let d_payload = cpu_payloads[cidx].1;
+                        let d_off = row_start * d_row_bytes;
+                        let d_s = &d_payload[d_off..d_off + rows * d_row_bytes];
                         let h_ref = &h_all[cidx * exp_ffn..(cidx + 1) * exp_ffn];
                         if dn_is_iq {
                             let _ = airtier_backend::matvec_q8k_serial(
@@ -3167,6 +3468,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 }
             },
             || -> Result<f64, EngineError> {
+                let _gpu_tel = crate::telemetry::TimedPhase::new(&crate::telemetry::telemetry().gpu_moe_ms);
                 let tg = if prof { Some(std::time::Instant::now()) } else { None };
             // Run shared expert + ALL VRAM-pinned hot routed experts in ONE fused GPU launch
             // (1 H2D + 1 D2H + 1 sync instead of 10-20 syncs per layer!).
@@ -3632,6 +3934,8 @@ fn gdp_ssm_forward<B: ComputeBackend>(
         }
     }
 
+    // CPU fallback: ensure host slices reflect any dirty device state before computing on them.
+    let _ = backend.sync_gdp_state_to_host(ssm_state, conv_state);
     let mut qkv = vec![0.0f32; conv_ch];
     let mut alpha_raw = vec![0.0f32; n_heads];
     let mut beta_raw = vec![0.0f32; beta_len];
@@ -3795,6 +4099,8 @@ fn gdp_ssm_forward<B: ComputeBackend>(
                 }
             });
     }
+    // CPU fallback mutated host state; push it back into any device-resident copy.
+    let _ = backend.sync_gdp_state_from_host(ssm_state, conv_state);
 
     let t_out = std::time::Instant::now();
     // RMSNormGated(norm_before_gate=False, group_size = inner_dim / n_heads = 64, eps = 1e-6).
@@ -4145,6 +4451,46 @@ fn gdp_ssm_forward_batch<B: ComputeBackend>(
     let order = (k_len / (n_heads * k_dim)).max(1);
     let beta_len = n_heads * order;
 
+    // Fast path: when no per-token snapshots are requested (prefill / non-snapshot batch),
+    // run the entire batched GDP step on GPU with device-resident state and zero host syncs.
+    if step_snaps.is_none() && nb >= 1 && nb <= 16 {
+        let fetch = |suffix: &str| -> Option<(&[u8], GgmlType)> {
+            let tn = format!("blk.{layer}.{suffix}");
+            let info = gguf.tensors.get(&tn)?;
+            let raw = gguf.tensor_bytes(&tn)?;
+            Some((raw, info.ggml_type))
+        };
+        if let (Some(qw), Some(kw), Some(vw), Some(aw), Some(bw), Some(gw), Some(ow)) = (
+            fetch("attn_q.weight"),
+            fetch("attn_k.weight"),
+            fetch("attn_v.weight"),
+            fetch("ssm_alpha.weight"),
+            fetch("ssm_beta.weight"),
+            fetch("attn_gate.weight"),
+            fetch("attn_output.weight"),
+        ) {
+            let mut xs_flat = Vec::with_capacity(nb * dim);
+            for xv in x_norms {
+                xs_flat.extend_from_slice(xv);
+            }
+            let mut outs_flat = vec![0.0f32; nb * dim];
+            if let Some(Ok(())) = backend.try_gdp_batch(
+                qw, kw, vw, aw, bw, gw, ow,
+                &lf.ssm_conv_w, &lf.ssm_a, &lf.ssm_dt, &lf.ssm_norm,
+                ssm_state, conv_state, &xs_flat, &mut outs_flat,
+                nb, n_heads, k_dim, v_dim, q_len, k_len, v_len, conv_k, order, rms_norm_eps,
+            ) {
+                for b in 0..nb {
+                    x_outs[b].copy_from_slice(&outs_flat[b * dim..(b + 1) * dim]);
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    // Host fallback: ensure host slices reflect any dirty device state before computing on them.
+    let _ = backend.sync_gdp_state_to_host(ssm_state, conv_state);
+
     let mut q_flat = vec![0.0f32; nb * q_len];
     let mut k_flat = vec![0.0f32; nb * k_len];
     let mut v_flat = vec![0.0f32; nb * v_len];
@@ -4299,6 +4645,8 @@ fn gdp_ssm_forward_batch<B: ComputeBackend>(
     for b in 0..nb {
         x_outs[b].copy_from_slice(&out_flat[b * dim..(b + 1) * dim]);
     }
+    // Host fallback mutated ssm_state/conv_state; push updated state to any device copy.
+    let _ = backend.sync_gdp_state_from_host(ssm_state, conv_state);
     Ok(())
 }
 

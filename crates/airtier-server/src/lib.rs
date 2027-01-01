@@ -724,8 +724,9 @@ pub fn build_state_with_nemochonk(
     backend: DynamicBackend,
     backend_name: &'static str,
     spec: ServerSpecConfig,
+    model_path: Option<std::path::PathBuf>,
 ) -> Result<Arc<AppState>, airtier_engine::EngineError> {
-    let mut engine = NemochonkEngine::new(gguf, backend, max_tokens, kv_precision)?;
+    let mut engine = NemochonkEngine::new(gguf, backend, max_tokens, kv_precision, model_path, 1_500_000_000)?;
     if let Some(ref cp) = spec.expert_cache_path {
         if let Ok(loaded) = engine.load_expert_heat_cache(cp) {
             if loaded > 0 {
@@ -1001,7 +1002,7 @@ pub fn generate_chat_qwen35(
 
     let (prefill_logits, _) = state
         .engine
-        .forward_tokens_batch(&mut state.session_blocks, &prompt_tokens[start_pos..], start_pos, false)
+        .forward_tokens_batch(&mut state.session_blocks, &prompt_tokens[start_pos..], start_pos, false, true)
         .map_err(|e| GenError::Engine(e.to_string()))?;
     let mut logits = prefill_logits.into_iter().last().unwrap_or_default();
     state.session_tokens = prompt_tokens.clone();
@@ -1088,7 +1089,7 @@ pub fn generate_chat_qwen35(
                 verify_toks.extend_from_slice(&drafts);
                 let (verify_logits, snaps) = state
                     .engine
-                    .forward_tokens_batch(&mut state.session_blocks, &verify_toks, pos, true)
+                    .forward_tokens_batch(&mut state.session_blocks, &verify_toks, pos, true, false)
                     .map_err(|e| GenError::Engine(e.to_string()))?;
                 let target_preds: Vec<u32> = verify_logits
                     .iter()
@@ -1217,7 +1218,7 @@ pub fn generate_chat_nemochonk(
 
     let (prefill_logits, _) = state
         .engine
-        .forward_tokens_batch(&mut state.session_blocks, &prompt_tokens[start_pos..], start_pos, false)
+        .forward_tokens_batch(&mut state.session_blocks, &prompt_tokens[start_pos..], start_pos, false, true)
         .map_err(|e| GenError::Engine(e.to_string()))?;
     state.session_tokens = prompt_tokens.clone();
     let mut logits = prefill_logits.into_iter().last().unwrap_or_default();
@@ -1328,7 +1329,7 @@ pub fn generate_chat_nemochonk(
                 batch.extend_from_slice(&draft);
                 let (logits_batch, snaps) = state
                     .engine
-                    .forward_tokens_batch(&mut state.session_blocks, &batch, pos, true)
+                    .forward_tokens_batch(&mut state.session_blocks, &batch, pos, true, false)
                     .map_err(|e| GenError::Engine(e.to_string()))?;
                 let mut target_preds = Vec::with_capacity(logits_batch.len());
                 for lb in &logits_batch {

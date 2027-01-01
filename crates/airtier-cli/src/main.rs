@@ -1,6 +1,7 @@
 use airtier_backend::CpuBackend;
 use airtier_core::{DType, ModelSpec};
 use airtier_engine::speculative::{NgramDrafter, SpeculativeStats, verify_draft_greedy};
+use airtier_engine::ssd_ngram::SsdNgramIndex;
 use airtier_engine::{ForwardEngine, GgufTokenizer, NemochonkEngine, Qwen35Engine, SamplingParams, TransformerEngine, sample_token};
 use airtier_format::safetensors::SafetensorsFile;
 use airtier_format::{GgufFile, MultipartGguf};
@@ -10,6 +11,7 @@ use airtier_profile::{
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -511,7 +513,7 @@ fn main() -> Result<()> {
                             .unwrap_or(false);
                         if is_nemochonk {
                             let mut engine =
-                                NemochonkEngine::new(&gguf, cuda, max_tokens + 2048, kv_precision)?;
+                                NemochonkEngine::new(&gguf, cuda, max_tokens + 2048, kv_precision, Some(path.clone()), 1_500_000_000)?;
                             let cache_path = NemochonkEngine::<CpuBackend>::default_expert_cache_path(&path);
                             if let Ok(loaded) = engine.load_expert_heat_cache(&cache_path) {
                                 if loaded > 0 {
@@ -634,6 +636,8 @@ fn main() -> Result<()> {
                     CpuBackend::new(),
                     max_tokens + 2048,
                     kv_precision,
+                    Some(path.clone()),
+                    1_500_000_000,
                 )?;
                 let mtp_gguf = if let Some(ref mtp_path) = mtp {
                     Some(GgufFile::open(mtp_path).with_context(|| {
@@ -1429,6 +1433,7 @@ fn main() -> Result<()> {
                     dyn_backend,
                     backend_label,
                     spec,
+                    Some(path.clone()),
                 )?
             } else if is_qwen35 {
                 let spec = airtier_server::ServerSpecConfig {
@@ -1582,7 +1587,7 @@ fn run_generation(
     let mut block_table = Vec::new();
     let prefill_start = Instant::now();
     // Batched prefill reads all model weights ONCE per 8-token chunk (4x-6x faster prefill!).
-    let (prefill_logits, _) = engine.forward_tokens_batch(&mut block_table, &prompt_tokens, 0, false)?;
+    let (prefill_logits, _) = engine.forward_tokens_batch(&mut block_table, &prompt_tokens, 0, false, true)?;
     let mut logits = prefill_logits.into_iter().last().unwrap_or_default();
     let prefill_s = prefill_start.elapsed().as_secs_f64();
 
@@ -1593,6 +1598,28 @@ fn run_generation(
     let mut drafter = NgramDrafter::new(3, draft_k.max(1));
     let mut ngram_stats = SpeculativeStats::default();
     let mut mtp_stats = SpeculativeStats::default();
+
+    // Persistent SSD-backed n-gram index for speculative drafting (incremental O(new_tokens)
+    // updates instead of O(history) rebuild every round). Stored under ~/.airtier/ngram/.
+    let ngram_index_path = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|p| std::path::PathBuf::from(p).join(".airtier").join("ngram"))
+        .unwrap_or_else(|| std::env::temp_dir().join("airtier-ngram"));
+    let _ = std::fs::create_dir_all(&ngram_index_path);
+    let model_hash = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        prompt.hash(&mut h);
+        format!("{:x}", h.finish())
+    };
+    let mut ngram_index = SsdNgramIndex::open_or_create(
+        ngram_index_path.join(format!("{model_hash}.ngram")),
+        3,
+        draft_k.max(1),
+    ).unwrap();
+    // Index the prompt tokens so the first speculative round can find matches immediately.
+    if !prompt_tokens.is_empty() {
+        let _ = ngram_index.observe(&prompt_tokens);
+    }
 
     // Preserve backward compatibility: `--mtp <path>` with default `--speculative none` still uses MTP.
     let eff_mode = if spec_mode == SpecMode::None && engine.has_mtp() {
@@ -1620,6 +1647,8 @@ fn run_generation(
         std::io::stdout().flush()?;
         history.push(cur_tok);
         generated += 1;
+        // Incrementally update the SSD n-gram index for the current token.
+        let _ = ngram_index.observe(&[cur_tok]);
         if generated >= max_tokens {
             break;
         }
@@ -1640,8 +1669,7 @@ fn run_generation(
                     }
                 }
                 SpecMode::Auto => {
-                    drafter.index(&history);
-                    let ng = drafter.propose(&history);
+                    let ng = ngram_index.propose(&history, Some(draft_k));
                     if !ng.is_empty() {
                         ng
                     } else if engine.has_mtp() {
@@ -1663,7 +1691,7 @@ fn run_generation(
                 batch.push(cur_tok);
                 batch.extend_from_slice(&draft);
                 let (logits_batch, snaps) =
-                    engine.forward_tokens_batch(&mut block_table, &batch, pos, true)?;
+                    engine.forward_tokens_batch(&mut block_table, &batch, pos, true, false)?;
                 let mut target_preds = Vec::with_capacity(logits_batch.len());
                 for lb in &logits_batch {
                     target_preds.push(sample_token(lb, params, &mut rng));
@@ -1679,6 +1707,7 @@ fn run_generation(
                     engine.sync_mtp_kv_after_verify(&batch[..=accepted], pos);
                 }
                 let mut hit_eos = false;
+                let mut newly_accepted: Vec<u32> = Vec::new();
                 for &tok in draft.iter().take(accepted).take(max_tokens - generated) {
                     if tok == tokenizer.eos_token_id {
                         hit_eos = true;
@@ -1687,7 +1716,12 @@ fn run_generation(
                     print!("{}", tokenizer.decode_token(tok));
                     std::io::stdout().flush()?;
                     history.push(tok);
+                    newly_accepted.push(tok);
                     generated += 1;
+                }
+                // Incrementally update the SSD n-gram index (O(new_tokens), not O(history)).
+                if !newly_accepted.is_empty() {
+                    let _ = ngram_index.observe(&newly_accepted);
                 }
                 pos += 1 + accepted;
                 if hit_eos || generated >= max_tokens {
