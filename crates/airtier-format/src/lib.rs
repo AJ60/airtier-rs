@@ -4,7 +4,7 @@ use memmap2::Mmap;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
@@ -233,6 +233,7 @@ pub struct GgufSummary {
 /// Zero-copy memory-mapped GGUF v2/v3 file.
 pub struct GgufFile {
     mmap: Mmap,
+    source_path: Option<PathBuf>,
     extra_shards: Vec<GgufFile>,
     tensor_to_shard: BTreeMap<String, usize>,
     pub version: u32,
@@ -244,10 +245,13 @@ pub struct GgufFile {
 
 impl GgufFile {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, FormatError> {
-        let file = File::open(path)?;
+        let p = path.as_ref().to_path_buf();
+        let file = File::open(&p)?;
         // Safety: GGUF files are read-only immutable model artifacts.
         let mmap = unsafe { Mmap::map(&file)? };
-        Self::parse_mmap(mmap)
+        let mut g = Self::parse_mmap(mmap)?;
+        g.source_path = Some(p);
+        Ok(g)
     }
 
     /// Open a single GGUF or automatically attach sibling split shards (`*-00001-of-NNNNN.gguf`)
@@ -357,6 +361,7 @@ impl GgufFile {
 
         Ok(Self {
             mmap,
+            source_path: None,
             extra_shards: Vec::new(),
             tensor_to_shard: BTreeMap::new(),
             version,
@@ -376,6 +381,16 @@ impl GgufFile {
         let start = self.data_offset + info.offset as usize;
         let end = start + info.byte_len as usize;
         Some(&self.mmap[start..end])
+    }
+
+    /// Return `(shard_path, file_byte_offset, byte_len)` for any tensor (primary or split shard).
+    pub fn tensor_shard_file_offset(&self, name: &str) -> Option<(PathBuf, u64, u64)> {
+        if let Some(&shard_idx) = self.tensor_to_shard.get(name) {
+            return self.extra_shards.get(shard_idx)?.tensor_shard_file_offset(name);
+        }
+        let path = self.source_path.clone()?;
+        let info = self.tensors.get(name)?;
+        Some((path, self.data_offset as u64 + info.offset, info.byte_len))
     }
 
     /// File offset of a tensor's raw data, for explicit `seek_read` SSD-tier reads.

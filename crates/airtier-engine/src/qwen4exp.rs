@@ -384,6 +384,9 @@ pub struct Qwen4ExpEngine<'a, B: ComputeBackend> {
     layer_cache: Vec<Qwen4LayerCache<'a>>,
     tok_embd: TensorSlice<'a>,
     ple_table: Option<TensorSlice<'a>>,
+    // Direct unbuffered SSD handle for multi-GiB engram tables (e.g. shard 2 `per_layer_token_embd.weight`
+    // 10.73 GiB) so random 72-byte row lookups NEVER pollute the OS page cache or evict shard 1's 19.1 GiB experts!
+    ple_direct: Option<(std::sync::Mutex<std::fs::File>, u64, u64, GgmlType)>,
     hc_head_norm: Vec<f32>,
     hc_head_down: TensorSlice<'a>,
     hc_head_up: TensorSlice<'a>,
@@ -434,6 +437,36 @@ pub struct Qwen4ExpEngine<'a, B: ComputeBackend> {
     prof_moe_post_ns: u128,
 }
 
+/// Opt-in (`AIRTIER_PLE_DIRECT=1`) unbuffered random-access I/O (`FILE_FLAG_NO_BUFFERING |
+/// FILE_FLAG_RANDOM_ACCESS` on Windows) for multi-GiB `per_layer_token_embd.weight` engram shards
+/// (e.g. shard 2, 10.73 GiB). Default is OFF because on 32 GiB hosts shard 1 (19.11 GiB) fits
+/// alongside hot PLE pages in the OS page cache (`0.7 ms/tok` vs `4.9–10.6 ms/tok` serial Q1 NVMe).
+fn open_ple_direct(gguf: &GgufFile) -> Option<(std::sync::Mutex<std::fs::File>, u64, u64, GgmlType)> {
+    if std::env::var("AIRTIER_PLE_DIRECT").as_deref() != Ok("1") {
+        return None;
+    }
+    let (path, off, byte_len) = gguf.tensor_shard_file_offset("per_layer_token_embd.weight")?;
+    // Only bypass OS page cache for large (>1 GiB) engram tables.
+    if byte_len < 1024 * 1024 * 1024 {
+        return None;
+    }
+    let ty = gguf.tensors.get("per_layer_token_embd.weight")?.ggml_type;
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+        const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS)
+            .open(&path)
+            .ok()?
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(&path).ok()?;
+    Some((std::sync::Mutex::new(file), off, byte_len, ty))
+}
+
 impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
     pub fn new(
         gguf: &'a GgufFile,
@@ -479,6 +512,7 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         let hc_head_up = fetch_slice(gguf, hu_name)?;
         let tok_embd = fetch_slice(gguf, "token_embd.weight")?;
         let ple_table = fetch_slice(gguf, "per_layer_token_embd.weight").ok();
+        let ple_direct = open_ple_direct(gguf);
         let lm_name = if gguf.tensors.contains_key("output.weight") {
             "output.weight"
         } else {
@@ -640,6 +674,7 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             layer_cache,
             tok_embd,
             ple_table,
+            ple_direct,
             hc_head_norm,
             hc_head_down,
             hc_head_up,
@@ -716,6 +751,39 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             return Ok(Vec::new());
         }
         let rows = ple_ngram_hash_indices(&self.qcfg, cur_token, &self.token_history);
+        if let Some((ref f_mtx, base_off, byte_len, ty)) = self.ple_direct {
+            let (be, bb) = ty.block_layout();
+            let row_bytes = (ple_dim as u64 / be * bb) as usize;
+            let mut emb = vec![0.0f32; n_heads * ple_dim];
+            #[repr(align(4096))]
+            struct AlignedSector([u8; 8192]);
+            let mut sector = AlignedSector([0u8; 8192]);
+            let mut f = f_mtx
+                .lock()
+                .map_err(|_| EngineError::Backend("PLE direct file mutex poisoned".to_string()))?;
+            use std::io::{Read, Seek, SeekFrom};
+            for (h, &row_idx) in rows.iter().enumerate() {
+                let rel = (row_idx as u64) * (row_bytes as u64);
+                if rel + row_bytes as u64 > byte_len {
+                    return Err(EngineError::Backend(format!("PLE row {row_idx} out of range")));
+                }
+                let abs = base_off + rel;
+                let aligned = abs & !4095u64;
+                let intra = (abs - aligned) as usize;
+                let read_len = if intra + row_bytes <= 4096 { 4096 } else { 8192 };
+                f.seek(SeekFrom::Start(aligned))
+                    .map_err(|e| EngineError::Backend(format!("PLE direct seek failed: {e}")))?;
+                f.read_exact(&mut sector.0[..read_len])
+                    .map_err(|e| EngineError::Backend(format!("PLE direct read failed: {e}")))?;
+                airtier_backend::dequantize_row(
+                    ty,
+                    &sector.0[intra..intra + row_bytes],
+                    &mut emb[h * ple_dim..(h + 1) * ple_dim],
+                )
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            }
+            return Ok(emb);
+        }
         let tbl = self
             .ple_table
             .ok_or_else(|| EngineError::MissingTensor("per_layer_token_embd.weight".to_string()))?;
