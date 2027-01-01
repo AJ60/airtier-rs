@@ -316,6 +316,49 @@ impl ComputeBackend for DynamicBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn try_gdp_batch_with_snaps(
+        &self,
+        q_w: (&[u8], GgmlType),
+        k_w: (&[u8], GgmlType),
+        v_w: (&[u8], GgmlType),
+        a_w: (&[u8], GgmlType),
+        b_w: (&[u8], GgmlType),
+        g_w: (&[u8], GgmlType),
+        out_w: (&[u8], GgmlType),
+        conv_w: &[f32],
+        ssm_a: &[f32],
+        ssm_dt: &[f32],
+        ssm_norm: &[f32],
+        ssm_state: &mut [f32],
+        conv_state: &mut [f32],
+        xs_norm: &[f32],
+        xs_out: &mut [f32],
+        nb: usize,
+        n_heads: usize,
+        k_dim: usize,
+        v_dim: usize,
+        q_len: usize,
+        k_len: usize,
+        v_len: usize,
+        conv_k: usize,
+        order: usize,
+        rms_eps: f32,
+        ssm_snaps: &mut [&mut [f32]],
+        conv_snaps: &mut [&mut [f32]],
+    ) -> Option<Result<(), BackendError>> {
+        match self {
+            Self::Cpu(_) => None,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(b) => b.try_gdp_batch_with_snaps_cuda(
+                q_w, k_w, v_w, a_w, b_w, g_w, out_w,
+                conv_w, ssm_a, ssm_dt, ssm_norm, ssm_state, conv_state,
+                xs_norm, xs_out, nb, n_heads, k_dim, v_dim, q_len, k_len, v_len,
+                conv_k, order, rms_eps, Some(ssm_snaps), Some(conv_snaps),
+            ),
+        }
+    }
+
     fn sync_gdp_state_from_host(&self, ssm_state: &[f32], conv_state: &[f32]) -> bool {
         match self {
             Self::Cpu(_) => false,
@@ -627,6 +670,42 @@ pub trait ComputeBackend: Send + Sync {
         _conv_k: usize,
         _order: usize,
         _rms_eps: f32,
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
+    /// Batched GPU GDP step with per-token async D2H snapshots of `ssm_state` / `conv_state`
+    /// (zero extra VRAM spent on snapshot buffers). Used by speculative verify (`save_states=true`).
+    #[allow(clippy::too_many_arguments)]
+    fn try_gdp_batch_with_snaps(
+        &self,
+        _q_w: (&[u8], GgmlType),
+        _k_w: (&[u8], GgmlType),
+        _v_w: (&[u8], GgmlType),
+        _a_w: (&[u8], GgmlType),
+        _b_w: (&[u8], GgmlType),
+        _g_w: (&[u8], GgmlType),
+        _out_w: (&[u8], GgmlType),
+        _conv_w: &[f32],
+        _ssm_a: &[f32],
+        _ssm_dt: &[f32],
+        _ssm_norm: &[f32],
+        _ssm_state: &mut [f32],
+        _conv_state: &mut [f32],
+        _xs_norm: &[f32],
+        _xs_out: &mut [f32],
+        _nb: usize,
+        _n_heads: usize,
+        _k_dim: usize,
+        _v_dim: usize,
+        _q_len: usize,
+        _k_len: usize,
+        _v_len: usize,
+        _conv_k: usize,
+        _order: usize,
+        _rms_eps: f32,
+        _ssm_snaps: &mut [&mut [f32]],
+        _conv_snaps: &mut [&mut [f32]],
     ) -> Option<Result<(), BackendError>> {
         None
     }

@@ -140,6 +140,10 @@ unsafe extern "C" {
         d_conv_state: *mut c_void,
         h_xs_norm: *const f32,
         h_outs: *mut f32,
+        h_ssm_snaps: *const *mut f32,
+        h_conv_snaps: *const *mut f32,
+        ssm_len: i32,
+        conv_len: i32,
         dim: i32,
         nb: i32,
         n_heads: i32,
@@ -1295,6 +1299,44 @@ impl ComputeBackend for CudaBackend {
         )
     }
 
+    fn try_gdp_batch_with_snaps(
+        &self,
+        q_w: (&[u8], GgmlType),
+        k_w: (&[u8], GgmlType),
+        v_w: (&[u8], GgmlType),
+        a_w: (&[u8], GgmlType),
+        b_w: (&[u8], GgmlType),
+        g_w: (&[u8], GgmlType),
+        out_w: (&[u8], GgmlType),
+        conv_w: &[f32],
+        ssm_a: &[f32],
+        ssm_dt: &[f32],
+        ssm_norm: &[f32],
+        ssm_state: &mut [f32],
+        conv_state: &mut [f32],
+        xs_norm: &[f32],
+        xs_out: &mut [f32],
+        nb: usize,
+        n_heads: usize,
+        k_dim: usize,
+        v_dim: usize,
+        q_len: usize,
+        k_len: usize,
+        v_len: usize,
+        conv_k: usize,
+        order: usize,
+        rms_eps: f32,
+        ssm_snaps: &mut [&mut [f32]],
+        conv_snaps: &mut [&mut [f32]],
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_gdp_batch_with_snaps_cuda(
+            self, q_w, k_w, v_w, a_w, b_w, g_w, out_w,
+            conv_w, ssm_a, ssm_dt, ssm_norm, ssm_state, conv_state,
+            xs_norm, xs_out, nb, n_heads, k_dim, v_dim, q_len, k_len, v_len,
+            conv_k, order, rms_eps, Some(ssm_snaps), Some(conv_snaps),
+        )
+    }
+
     fn sync_gdp_state_from_host(&self, ssm_state: &[f32], conv_state: &[f32]) -> bool {
         let mut cache = match self.cache.lock() {
             Ok(c) => c,
@@ -2071,6 +2113,45 @@ impl CudaBackend {
         order: usize,
         rms_eps: f32,
     ) -> Option<Result<(), BackendError>> {
+        self.try_gdp_batch_with_snaps_cuda(
+            q_w, k_w, v_w, a_w, b_w, g_w, out_w,
+            conv_w, ssm_a, ssm_dt, ssm_norm, ssm_state, conv_state,
+            xs_norm, xs_out, nb, n_heads, k_dim, v_dim, q_len, k_len, v_len,
+            conv_k, order, rms_eps, None, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_gdp_batch_with_snaps_cuda(
+        &self,
+        q_w: (&[u8], GgmlType),
+        k_w: (&[u8], GgmlType),
+        v_w: (&[u8], GgmlType),
+        a_w: (&[u8], GgmlType),
+        b_w: (&[u8], GgmlType),
+        g_w: (&[u8], GgmlType),
+        out_w: (&[u8], GgmlType),
+        conv_w: &[f32],
+        ssm_a: &[f32],
+        ssm_dt: &[f32],
+        ssm_norm: &[f32],
+        ssm_state: &mut [f32],
+        conv_state: &mut [f32],
+        xs_norm: &[f32],
+        xs_out: &mut [f32],
+        nb: usize,
+        n_heads: usize,
+        k_dim: usize,
+        v_dim: usize,
+        q_len: usize,
+        k_len: usize,
+        v_len: usize,
+        conv_k: usize,
+        order: usize,
+        rms_eps: f32,
+        ssm_snaps: Option<&mut [&mut [f32]]>,
+        conv_snaps: Option<&mut [&mut [f32]]>,
+    ) -> Option<Result<(), BackendError>> {
         if self.trunk_cpu.load(Ordering::Relaxed) || nb == 0 || nb > 16 {
             return None;
         }
@@ -2088,6 +2169,24 @@ impl CudaBackend {
         if k_dim > 256 || v_dim > 256 {
             return None;
         }
+        let ssm_ptrs: Vec<*mut f32> = if let Some(snaps) = ssm_snaps {
+            if snaps.len() < nb || snaps[..nb].iter().any(|s| s.len() != ssm_state.len()) {
+                return None;
+            }
+            snaps[..nb].iter_mut().map(|s| s.as_mut_ptr()).collect()
+        } else {
+            Vec::new()
+        };
+        let conv_ptrs: Vec<*mut f32> = if let Some(snaps) = conv_snaps {
+            if snaps.len() < nb || snaps[..nb].iter().any(|s| s.len() != conv_state.len()) {
+                return None;
+            }
+            snaps[..nb].iter_mut().map(|s| s.as_mut_ptr()).collect()
+        } else {
+            Vec::new()
+        };
+        let h_ssm_snaps = if ssm_ptrs.is_empty() { std::ptr::null() } else { ssm_ptrs.as_ptr() };
+        let h_conv_snaps = if conv_ptrs.is_empty() { std::ptr::null() } else { conv_ptrs.as_ptr() };
         let as_bytes = |s: &[f32]| unsafe {
             std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
         };
@@ -2113,6 +2212,8 @@ impl CudaBackend {
                 d_q, ty_q, d_k, ty_k, d_v, ty_v, d_a, ty_a, d_b, ty_b, d_g, ty_g, d_out, ty_out,
                 d_conv_w, d_ssm_a, d_ssm_dt, d_ssm_norm, d_ssm_state, d_conv_state,
                 xs_norm.as_ptr(), xs_out.as_mut_ptr(),
+                h_ssm_snaps, h_conv_snaps,
+                ssm_state.len() as i32, conv_state.len() as i32,
                 dim as i32, nb as i32,
                 n_heads as i32, k_dim as i32, v_dim as i32,
                 q_len as i32, k_len as i32, v_len as i32,

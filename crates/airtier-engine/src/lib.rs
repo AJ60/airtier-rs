@@ -2630,10 +2630,6 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                         gdp_norm_eps,
                         if save_states { Some(&mut self.batch_snaps[..nb]) } else { None },
                     )?;
-                    if save_states {
-                        // Keep any device-resident copy coherent with the host batch result.
-                        let _ = self.backend.sync_gdp_state_from_host(ssm_state, conv_state);
-                    }
                     if let Some(t) = t0 { ms_gdp += t.elapsed().as_secs_f64() * 1000.0; }
                 }
                 NemochonkLayerKind::SparseMlaDense | NemochonkLayerKind::SparseMlaMoe => {
@@ -4503,9 +4499,10 @@ fn gdp_ssm_forward_batch<B: ComputeBackend>(
     let order = (k_len / (n_heads * k_dim)).max(1);
     let beta_len = n_heads * order;
 
-    // Fast path: when no per-token snapshots are requested (prefill / non-snapshot batch),
-    // run the entire batched GDP step on GPU with device-resident state and zero host syncs.
-    if step_snaps.is_none() && nb >= 1 && nb <= 16 {
+    // Fast path: run the entire batched GDP step on GPU with device-resident state.
+    // When `step_snaps` is provided (speculative verify), async D2H copies capture each token's
+    // post-step `ssm_state` / `conv_state` into the host snapshot buffers with zero extra VRAM.
+    if nb >= 1 && nb <= 16 {
         let fetch = |suffix: &str| -> Option<(&[u8], GgmlType)> {
             let tn = format!("blk.{layer}.{suffix}");
             let info = gguf.tensors.get(&tn)?;
@@ -4526,12 +4523,37 @@ fn gdp_ssm_forward_batch<B: ComputeBackend>(
                 xs_flat.extend_from_slice(xv);
             }
             let mut outs_flat = vec![0.0f32; nb * dim];
-            if let Some(Ok(())) = backend.try_gdp_batch(
-                qw, kw, vw, aw, bw, gw, ow,
-                &lf.ssm_conv_w, &lf.ssm_a, &lf.ssm_dt, &lf.ssm_norm,
-                ssm_state, conv_state, &xs_flat, &mut outs_flat,
-                nb, n_heads, k_dim, v_dim, q_len, k_len, v_len, conv_k, order, rms_norm_eps,
-            ) {
+            let gpu_res = if let Some(snaps) = step_snaps.as_deref_mut() {
+                for snap in snaps.iter_mut().take(nb) {
+                    if snap.ssm_states[layer].len() != ssm_state.len() {
+                        snap.ssm_states[layer].resize(ssm_state.len(), 0.0);
+                    }
+                    if snap.conv_states[layer].len() != conv_state.len() {
+                        snap.conv_states[layer].resize(conv_state.len(), 0.0);
+                    }
+                }
+                let mut ssm_slices: Vec<&mut [f32]> = Vec::with_capacity(nb);
+                let mut conv_slices: Vec<&mut [f32]> = Vec::with_capacity(nb);
+                for snap in snaps.iter_mut().take(nb) {
+                    ssm_slices.push(snap.ssm_states[layer].as_mut_slice());
+                    conv_slices.push(snap.conv_states[layer].as_mut_slice());
+                }
+                backend.try_gdp_batch_with_snaps(
+                    qw, kw, vw, aw, bw, gw, ow,
+                    &lf.ssm_conv_w, &lf.ssm_a, &lf.ssm_dt, &lf.ssm_norm,
+                    ssm_state, conv_state, &xs_flat, &mut outs_flat,
+                    nb, n_heads, k_dim, v_dim, q_len, k_len, v_len, conv_k, order, rms_norm_eps,
+                    &mut ssm_slices, &mut conv_slices,
+                )
+            } else {
+                backend.try_gdp_batch(
+                    qw, kw, vw, aw, bw, gw, ow,
+                    &lf.ssm_conv_w, &lf.ssm_a, &lf.ssm_dt, &lf.ssm_norm,
+                    ssm_state, conv_state, &xs_flat, &mut outs_flat,
+                    nb, n_heads, k_dim, v_dim, q_len, k_len, v_len, conv_k, order, rms_norm_eps,
+                )
+            };
+            if let Some(Ok(())) = gpu_res {
                 for b in 0..nb {
                     x_outs[b].copy_from_slice(&outs_flat[b * dim..(b + 1) * dim]);
                 }

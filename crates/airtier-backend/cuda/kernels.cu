@@ -4351,6 +4351,10 @@ int airtier_cuda_gdp_batch_dev(
     void* d_conv_state,
     const float* h_xs_norm,
     float* h_outs,
+    float* const* h_ssm_snaps,
+    float* const* h_conv_snaps,
+    int ssm_len,
+    int conv_len,
     int dim,
     int nb,
     int n_heads,
@@ -4445,6 +4449,12 @@ int airtier_cuda_gdp_batch_dev(
             (float*)d_ssm_state,
             d_y_norm + (size_t)b * (size_t)inner_dim,
             n_heads, k_dim, v_dim, q_len, k_len, order, rms_eps);
+        if (h_ssm_snaps && h_ssm_snaps[b] && ssm_len > 0) {
+            if (cudaMemcpyAsync(h_ssm_snaps[b], d_ssm_state, (size_t)ssm_len * sizeof(float), cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) return -1;
+        }
+        if (h_conv_snaps && h_conv_snaps[b] && conv_len > 0) {
+            if (cudaMemcpyAsync(h_conv_snaps[b], d_conv_state, (size_t)conv_len * sizeof(float), cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) return -1;
+        }
     }
 
     float* d_y_mat = d_y_norm;

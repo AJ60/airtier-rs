@@ -1252,5 +1252,35 @@ mod gdp_sync_tests {
         assert!(err_out < 1e-4, "out mismatch: {err_out}");
         assert!(err_ssm < 1e-4, "ssm mismatch: {err_ssm}");
         assert!(err_conv < 1e-5, "conv mismatch: {err_conv}");
+
+        // Also verify per-token async D2H snapshots match every intermediate step.
+        let mut ssm_snap_run = ssm_init.clone();
+        let mut conv_snap_run = conv_init.clone();
+        assert!(cuda.sync_gdp_state_from_host(&ssm_snap_run, &conv_snap_run));
+        let mut out_snap_run = vec![0.0f32; nb * dim];
+        let mut ssm_snaps_vec: Vec<Vec<f32>> = (0..nb).map(|_| vec![0.0f32; ssm_init.len()]).collect();
+        let mut conv_snaps_vec: Vec<Vec<f32>> = (0..nb).map(|_| vec![0.0f32; conv_init.len()]).collect();
+        let mut ssm_snap_slices: Vec<&mut [f32]> = ssm_snaps_vec.iter_mut().map(|v| v.as_mut_slice()).collect();
+        let mut conv_snap_slices: Vec<&mut [f32]> = conv_snaps_vec.iter_mut().map(|v| v.as_mut_slice()).collect();
+        cuda.try_gdp_batch_with_snaps_cuda(
+            (as_bytes(&wq), GgmlType::F32),
+            (as_bytes(&wk), GgmlType::F32),
+            (as_bytes(&wv), GgmlType::F32),
+            (as_bytes(&wa), GgmlType::F32),
+            (as_bytes(&wb), GgmlType::F32),
+            (as_bytes(&wg), GgmlType::F32),
+            (as_bytes(&wo), GgmlType::F32),
+            &conv_w, &ssm_a, &ssm_dt, &ssm_norm,
+            &mut ssm_snap_run, &mut conv_snap_run,
+            &xs_flat, &mut out_snap_run,
+            nb, n_heads, k_dim, v_dim, q_len, k_len, v_len, conv_k, order, rms_eps,
+            Some(&mut ssm_snap_slices), Some(&mut conv_snap_slices),
+        )
+        .expect("gdp batch with snaps returned None")
+        .expect("gdp batch with snaps failed");
+        assert!(max_err(&ssm_snaps_vec[nb - 1], &ssm_seq) < 1e-4, "final ssm snap mismatch");
+        assert!(max_err(&conv_snaps_vec[nb - 1], &conv_seq) < 1e-5, "final conv snap mismatch");
+        assert!(max_err(&out_snap_run, &out_seq) < 1e-4, "out snap run mismatch");
+        eprintln!("OK: gdp_batch_snaps_parity nb={nb}");
     }
 }
