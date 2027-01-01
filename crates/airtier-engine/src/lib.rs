@@ -72,7 +72,7 @@ use crate::expert_store::ExpertStore;
 use crate::gdp::{gdp_ssm_forward, gdp_ssm_forward_batch};
 use crate::mqa::{nemo_mqa_attention, nemo_mqa_attention_batch};
 #[cfg(test)]
-use crate::mqa::{mqa_attention_impl, MQA_HEADS, MQA_HEAD_DIM};
+use crate::mqa::{mqa_attention_impl, MQA_HEADS};
 use airtier_backend::{BackendError, ComputeBackend};
 use airtier_format::{GgmlType, GgufFile, MetadataValue};
 use airtier_kv::{DEFAULT_BLOCK_SIZE, KvError, KvPrecision, PagedKvCache};

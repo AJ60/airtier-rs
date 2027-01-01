@@ -1,5 +1,5 @@
 use crate::{EngineError, ModelConfig};
-use airtier_backend::{BackendError, ComputeBackend};
+use airtier_backend::ComputeBackend;
 use airtier_format::{GgmlType, GgufFile};
 use airtier_kv::PagedKvCache;
 
