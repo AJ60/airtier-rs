@@ -1664,6 +1664,95 @@ mod tests {
         let g_1s = dot_iq1_s_f32(&b_1s, &x);
         let r_1s = dot_iq1_s_scalar(&b_1s, &x);
         assert!(g_1s.is_finite() && (g_1s - r_1s).abs() < 1e-3, "IQ1_S {g_1s} vs {r_1s}");
+    }
+
+    #[test]
+    fn iq_q8k_multirow_distinct_multiblock_matches_scalar() {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma() {
+            let n_blocks = 4usize; // 1024 cols
+            let cols = n_blocks * 256;
+            let x: Vec<f32> = (0..cols)
+                .map(|i| (((i as f32) * 0.37).sin()) * 0.75 + (((i as f32) * 0.11).cos()) * 0.25)
+                .collect();
+            let y = quantize_row_q8_k(&x);
+            let x_dq: Vec<f32> = y
+                .qs
+                .iter()
+                .enumerate()
+                .map(|(i, &q)| q as f32 * y.d[i / 256])
+                .collect();
+
+            let mk_rows = |block_bytes: usize, seed_mul: usize| -> Vec<Vec<u8>> {
+                (0..4)
+                    .map(|r| {
+                        let mut buf = vec![0u8; n_blocks * block_bytes];
+                        for b in 0..n_blocks {
+                            let off = b * block_bytes;
+                            let d = f16::from_f32(0.15 + 0.07 * ((r * 3 + b) as f32));
+                            buf[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                            for i in 2..block_bytes {
+                                buf[off + i] = ((i * seed_mul + r * 73 + b * 41 + 19) & 0xFF) as u8;
+                            }
+                        }
+                        buf
+                    })
+                    .collect()
+            };
+            let check = |name: &str, got: f32, exp: f32| {
+                let scale = exp.abs().max(1.0);
+                assert!(
+                    got.is_finite() && (got - exp).abs() < 2e-2 * scale,
+                    "{name} mismatch: got={got} exp={exp} diff={}",
+                    (got - exp).abs()
+                );
+            };
+
+            let r_xxs = mk_rows(66, 53);
+            let (q0, q1) = unsafe { dot_iq2_xxs_q8_k_2row_avx2(&r_xxs[0], &r_xxs[1], &y) };
+            check("IQ2_XXS 2row r0", q0, dot_iq2_xxs_scalar(&r_xxs[0], &x_dq));
+            check("IQ2_XXS 2row r1", q1, dot_iq2_xxs_scalar(&r_xxs[1], &x_dq));
+
+            let r_xs = mk_rows(74, 41);
+            let (q0, q1) = unsafe { dot_iq2_xs_q8_k_2row_avx2(&r_xs[0], &r_xs[1], &y) };
+            check("IQ2_XS 2row r0", q0, dot_iq2_xs_scalar(&r_xs[0], &x_dq));
+            check("IQ2_XS 2row r1", q1, dot_iq2_xs_scalar(&r_xs[1], &x_dq));
+
+            let r_s = mk_rows(82, 67);
+            let (q0, q1) = unsafe { dot_iq2_s_q8_k_2row_avx2(&r_s[0], &r_s[1], &y) };
+            check("IQ2_S 2row r0", q0, dot_iq2_s_scalar(&r_s[0], &x_dq));
+            check("IQ2_S 2row r1", q1, dot_iq2_s_scalar(&r_s[1], &x_dq));
+
+            let r_1s = mk_rows(50, 29);
+            let (q0, q1) = unsafe { dot_iq1_s_q8_k_2row_avx2(&r_1s[0], &r_1s[1], &y) };
+            check("IQ1_S 2row r0", q0, dot_iq1_s_scalar(&r_1s[0], &x_dq));
+            check("IQ1_S 2row r1", q1, dot_iq1_s_scalar(&r_1s[1], &x_dq));
+            let (p0, p1, p2, p3) = unsafe {
+                dot_iq1_s_q8_k_4row_avx2(&r_1s[0], &r_1s[1], &r_1s[2], &r_1s[3], &y)
+            };
+            check("IQ1_S 4row r0", p0, dot_iq1_s_scalar(&r_1s[0], &x_dq));
+            check("IQ1_S 4row r1", p1, dot_iq1_s_scalar(&r_1s[1], &x_dq));
+            check("IQ1_S 4row r2", p2, dot_iq1_s_scalar(&r_1s[2], &x_dq));
+            check("IQ1_S 4row r3", p3, dot_iq1_s_scalar(&r_1s[3], &x_dq));
+        }
+    }
+
+    #[test]
+    fn iq_avx2_kernels_match_exact_scalar_reference_q8k() {
+        let x: Vec<f32> = (0..256).map(|i| ((i as f32) - 128.0) * 0.017).collect();
+        let d_bytes = f16::from_f32(0.5).to_le_bytes();
+        let mut b_xxs = vec![0u8; 66];
+        b_xxs[0..2].copy_from_slice(&d_bytes);
+        for i in 2..66 { b_xxs[i] = ((i * 53 + 17) & 0xFF) as u8; }
+        let mut b_xs = vec![0u8; 74];
+        b_xs[0..2].copy_from_slice(&d_bytes);
+        for i in 2..74 { b_xs[i] = ((i * 41 + 9) & 0xFF) as u8; }
+        let mut b_s = vec![0u8; 82];
+        b_s[0..2].copy_from_slice(&d_bytes);
+        for i in 2..82 { b_s[i] = ((i * 67 + 3) & 0xFF) as u8; }
+        let mut b_1s = vec![0u8; 50];
+        b_1s[0..2].copy_from_slice(&d_bytes);
+        for i in 2..50 { b_1s[i] = ((i * 29 + 11) & 0xFF) as u8; }
 
         #[cfg(target_arch = "x86_64")]
         if has_avx2_fma() {
