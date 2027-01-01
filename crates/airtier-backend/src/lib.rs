@@ -1669,6 +1669,48 @@ pub fn matvec_q8k_serial(
                 }
                 return Ok(());
             }
+            GgmlType::IQ4XS if cols % 256 == 0 => {
+                let mut r = 0usize;
+                while r + 1 < rows {
+                    let (v0, v1) = unsafe {
+                        iq_quants::dot_iq4_xs_q8_k_2row_avx2(
+                            &weight[r * row_bytes..(r + 1) * row_bytes],
+                            &weight[(r + 1) * row_bytes..(r + 2) * row_bytes],
+                            y_q8k,
+                        )
+                    };
+                    out[r] = v0;
+                    out[r + 1] = v1;
+                    r += 2;
+                }
+                if r < rows {
+                    out[r] = unsafe {
+                        iq_quants::dot_iq4_xs_q8_k_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k)
+                    };
+                }
+                return Ok(());
+            }
+            GgmlType::Q4K if cols % 256 == 0 => {
+                let mut r = 0usize;
+                while r + 1 < rows {
+                    let (v0, v1) = unsafe {
+                        iq_quants::dot_q4_k_q8_k_row_2row_avx2(
+                            &weight[r * row_bytes..(r + 1) * row_bytes],
+                            &weight[(r + 1) * row_bytes..(r + 2) * row_bytes],
+                            y_q8k,
+                        )
+                    };
+                    out[r] = v0;
+                    out[r + 1] = v1;
+                    r += 2;
+                }
+                if r < rows {
+                    out[r] = unsafe {
+                        iq_quants::dot_q4_k_q8_k_row_avx2(&weight[r * row_bytes..(r + 1) * row_bytes], y_q8k)
+                    };
+                }
+                return Ok(());
+            }
             _ => {}
         }
     }
@@ -1700,6 +1742,66 @@ pub fn matvec_q8k_parallel(
                         let r = r0 + j;
                         *o = unsafe {
                             iq_quants::dot_q2_0_q8_k_avx2(
+                                &weight[r * row_bytes..(r + 1) * row_bytes],
+                                y_q8k,
+                            )
+                        };
+                    }
+                });
+                return Ok(());
+            }
+            GgmlType::IQ4XS => {
+                let chunk = 64usize;
+                out.par_chunks_mut(chunk).enumerate().for_each(|(ci, dst)| {
+                    let r0 = ci * chunk;
+                    let mut j = 0usize;
+                    while j + 1 < dst.len() {
+                        let r = r0 + j;
+                        let (v0, v1) = unsafe {
+                            iq_quants::dot_iq4_xs_q8_k_2row_avx2(
+                                &weight[r * row_bytes..(r + 1) * row_bytes],
+                                &weight[(r + 1) * row_bytes..(r + 2) * row_bytes],
+                                y_q8k,
+                            )
+                        };
+                        dst[j] = v0;
+                        dst[j + 1] = v1;
+                        j += 2;
+                    }
+                    if j < dst.len() {
+                        let r = r0 + j;
+                        dst[j] = unsafe {
+                            iq_quants::dot_iq4_xs_q8_k_avx2(
+                                &weight[r * row_bytes..(r + 1) * row_bytes],
+                                y_q8k,
+                            )
+                        };
+                    }
+                });
+                return Ok(());
+            }
+            GgmlType::Q4K => {
+                let chunk = 64usize;
+                out.par_chunks_mut(chunk).enumerate().for_each(|(ci, dst)| {
+                    let r0 = ci * chunk;
+                    let mut j = 0usize;
+                    while j + 1 < dst.len() {
+                        let r = r0 + j;
+                        let (v0, v1) = unsafe {
+                            iq_quants::dot_q4_k_q8_k_row_2row_avx2(
+                                &weight[r * row_bytes..(r + 1) * row_bytes],
+                                &weight[(r + 1) * row_bytes..(r + 2) * row_bytes],
+                                y_q8k,
+                            )
+                        };
+                        dst[j] = v0;
+                        dst[j + 1] = v1;
+                        j += 2;
+                    }
+                    if j < dst.len() {
+                        let r = r0 + j;
+                        dst[j] = unsafe {
+                            iq_quants::dot_q4_k_q8_k_row_avx2(
                                 &weight[r * row_bytes..(r + 1) * row_bytes],
                                 y_q8k,
                             )

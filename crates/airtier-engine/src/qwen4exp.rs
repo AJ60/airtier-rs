@@ -19,7 +19,7 @@
 //! - Output head: final HC mixer (`hc_head_*`) replaces `output_norm`.
 
 use crate::{rope_neox_inplace, EngineError, EngineSnapshot, ForwardEngine, ModelConfig};
-use airtier_backend::{ComputeBackend, CpuBackend};
+use airtier_backend::{iq_quants, ComputeBackend, CpuBackend};
 use airtier_format::{GgmlType, GgufFile, MetadataValue};
 use airtier_kv::{KvPrecision, PagedKvCache};
 use rayon::prelude::*;
@@ -314,37 +314,80 @@ fn fetch_tensor<'a>(gguf: &'a GgufFile, name: &str) -> Result<(&'a [u8], GgmlTyp
     Ok((raw, info.ggml_type))
 }
 
-struct Qwen4LayerCache {
+#[derive(Clone, Copy)]
+struct TensorSlice<'a> {
+    data: &'a [u8],
+    ty: GgmlType,
+}
+
+fn fetch_slice<'a>(gguf: &'a GgufFile, name: &str) -> Result<TensorSlice<'a>, EngineError> {
+    let (data, ty) = fetch_tensor(gguf, name)?;
+    Ok(TensorSlice { data, ty })
+}
+
+struct Qwen4LayerCache<'a> {
     hc_attn_norm: Vec<f32>,
     hc_ffn_norm: Vec<f32>,
+    hc_attn_di: Option<TensorSlice<'a>>,
+    hc_attn_d: Option<TensorSlice<'a>>,
+    hc_attn_u: TensorSlice<'a>,
+    hc_attn_inj: Option<TensorSlice<'a>>,
+    hc_ffn_di: Option<TensorSlice<'a>>,
+    hc_ffn_d: Option<TensorSlice<'a>>,
+    hc_ffn_u: TensorSlice<'a>,
+    hc_ffn_inj: Option<TensorSlice<'a>>,
     // GDN
     ssm_a: Vec<f32>,
     ssm_dt: Vec<f32>,
     ssm_conv_w: Vec<f32>,
     ssm_norm: Vec<f32>,
+    attn_qkv_gate: Option<TensorSlice<'a>>,
+    ssm_beta_alpha: Option<TensorSlice<'a>>,
+    ssm_out: Option<TensorSlice<'a>>,
     // QSA full attention
     attn_q_norm: Vec<f32>,
     attn_k_norm: Vec<f32>,
     idx_q_norm: Vec<f32>,
     idx_k_norm: Vec<f32>,
+    attn_q: Option<TensorSlice<'a>>,
+    attn_k: Option<TensorSlice<'a>>,
+    attn_v: Option<TensorSlice<'a>>,
+    attn_o: Option<TensorSlice<'a>>,
+    idx_k_proj: Option<TensorSlice<'a>>,
+    idx_q_proj: Option<TensorSlice<'a>>,
+    // MoE
+    gate_inp: TensorSlice<'a>,
+    gate_exps: TensorSlice<'a>,
+    up_exps: TensorSlice<'a>,
+    down_exps: TensorSlice<'a>,
+    sh_gate: Option<TensorSlice<'a>>,
+    sh_up: Option<TensorSlice<'a>>,
+    sh_down: Option<TensorSlice<'a>>,
+    sh_gate_inp: Option<TensorSlice<'a>>,
     // PLE (optional, usually blk.1)
     ple_conv_w: Vec<f32>,
     ple_norm_conv: Vec<f32>,
     ple_norm_key: Vec<f32>,
     ple_norm_query: Vec<f32>,
+    ple_key: Option<TensorSlice<'a>>,
+    ple_value: Option<TensorSlice<'a>>,
 }
 
 /// Pure-Rust hybrid inference engine for `qwen4exp` (Qwen4-35B-A3B / Qwen3.8-Flash-Next).
 pub struct Qwen4ExpEngine<'a, B: ComputeBackend> {
-    gguf: &'a GgufFile,
     config: ModelConfig,
     qcfg: Qwen4ExpConfig,
     backend: B,
     cpu: CpuBackend,
     kv_cache: PagedKvCache,
     attn_layer_map: Vec<Option<usize>>,
-    layer_cache: Vec<Qwen4LayerCache>,
+    layer_cache: Vec<Qwen4LayerCache<'a>>,
+    tok_embd: TensorSlice<'a>,
+    ple_table: Option<TensorSlice<'a>>,
     hc_head_norm: Vec<f32>,
+    hc_head_down: TensorSlice<'a>,
+    hc_head_up: TensorSlice<'a>,
+    lm_head: TensorSlice<'a>,
     // Recurrent GDN state per layer (empty for full-attn layers).
     ssm_states: Vec<Vec<f32>>,
     conv_states: Vec<Vec<f32>>,
@@ -353,6 +396,16 @@ pub struct Qwen4ExpEngine<'a, B: ComputeBackend> {
     // PLE dilated causal conv history & token history.
     ple_conv_state: Vec<f32>,
     token_history: Vec<u32>,
+    // Reusable scratch buffers for zero-alloc decode.
+    sc_r_logits: Vec<f32>,
+    sc_exp_inter: Vec<f32>,
+    sc_exp_outs: Vec<f32>,
+    sc_q8k_cur: iq_quants::Q8KRow,
+    sc_q8k_exp: Vec<iq_quants::Q8KRow>,
+    sc_hc_xn: Vec<f32>,
+    sc_hc_lo: Vec<f32>,
+    sc_hc_gate: Vec<f32>,
+    sc_hc_mixed: Vec<f32>,
 }
 
 impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
@@ -388,6 +441,21 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
 
         let hc_head_norm = load_f32_tensor(gguf, "output_hc_norm.weight")
             .or_else(|_| load_f32_tensor(gguf, "hc_head_norm.weight"))?;
+        let (hd_name, hu_name) = if gguf.tensors.contains_key("output_hc_down.weight") {
+            ("output_hc_down.weight", "output_hc_up.weight")
+        } else {
+            ("hc_head_down.weight", "hc_head_up.weight")
+        };
+        let hc_head_down = fetch_slice(gguf, hd_name)?;
+        let hc_head_up = fetch_slice(gguf, hu_name)?;
+        let tok_embd = fetch_slice(gguf, "token_embd.weight")?;
+        let ple_table = fetch_slice(gguf, "per_layer_token_embd.weight").ok();
+        let lm_name = if gguf.tensors.contains_key("output.weight") {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let lm_head = fetch_slice(gguf, lm_name)?;
 
         let mut layer_cache = Vec::with_capacity(n_layers);
         let mut ssm_states = Vec::with_capacity(n_layers);
@@ -404,54 +472,111 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         for l in 0..n_layers {
             let hc_attn_norm = load_f32_tensor(gguf, &format!("blk.{l}.hc_attn_norm.weight"))?;
             let hc_ffn_norm = load_f32_tensor(gguf, &format!("blk.{l}.hc_ffn_norm.weight"))?;
+            let hc_attn_di = fetch_slice(gguf, &format!("blk.{l}.hc_attn_down_inject.weight")).ok();
+            let hc_attn_d = fetch_slice(gguf, &format!("blk.{l}.hc_attn_down.weight")).ok();
+            let hc_attn_u = fetch_slice(gguf, &format!("blk.{l}.hc_attn_up.weight"))?;
+            let hc_attn_inj = fetch_slice(gguf, &format!("blk.{l}.hc_attn_inject.weight")).ok();
+            let hc_ffn_di = fetch_slice(gguf, &format!("blk.{l}.hc_ffn_down_inject.weight")).ok();
+            let hc_ffn_d = fetch_slice(gguf, &format!("blk.{l}.hc_ffn_down.weight")).ok();
+            let hc_ffn_u = fetch_slice(gguf, &format!("blk.{l}.hc_ffn_up.weight"))?;
+            let hc_ffn_inj = fetch_slice(gguf, &format!("blk.{l}.hc_ffn_inject.weight")).ok();
             let is_recr = qcfg.recurrent_layers[l];
-            let (ssm_a, ssm_dt, ssm_conv_w, ssm_norm) = if is_recr {
-                (
-                    load_f32_tensor(gguf, &format!("blk.{l}.ssm_a"))?,
-                    load_f32_tensor(gguf, &format!("blk.{l}.ssm_dt.bias"))?,
-                    load_f32_tensor(gguf, &format!("blk.{l}.ssm_conv1d.weight"))?,
-                    load_f32_tensor(gguf, &format!("blk.{l}.ssm_norm.weight"))?,
-                )
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            };
-            let (attn_q_norm, attn_k_norm, idx_q_norm, idx_k_norm) = if !is_recr {
-                (
-                    load_f32_tensor(gguf, &format!("blk.{l}.attn_q_norm.weight"))?,
-                    load_f32_tensor(gguf, &format!("blk.{l}.attn_k_norm.weight"))?,
-                    load_f32_tensor(gguf, &format!("blk.{l}.indexer.q_norm.weight"))
-                        .unwrap_or_else(|_| vec![1.0f32; qcfg.indexer_key_len]),
-                    load_f32_tensor(gguf, &format!("blk.{l}.indexer.k_norm.weight"))
-                        .unwrap_or_else(|_| vec![1.0f32; qcfg.indexer_key_len]),
-                )
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            };
-            let (ple_conv_w, ple_norm_conv, ple_norm_key, ple_norm_query) = if qcfg.is_ple(l) {
-                (
-                    load_f32_tensor(gguf, &format!("blk.{l}.ple_conv1d.weight"))?,
-                    load_f32_tensor(gguf, &format!("blk.{l}.ple_norm_conv.weight"))?,
-                    load_f32_tensor(gguf, &format!("blk.{l}.ple_norm_key.weight"))?,
-                    load_f32_tensor(gguf, &format!("blk.{l}.ple_norm_query.weight"))?,
-                )
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            };
+            let (ssm_a, ssm_dt, ssm_conv_w, ssm_norm, attn_qkv_gate, ssm_beta_alpha, ssm_out) =
+                if is_recr {
+                    (
+                        load_f32_tensor(gguf, &format!("blk.{l}.ssm_a"))?,
+                        load_f32_tensor(gguf, &format!("blk.{l}.ssm_dt.bias"))?,
+                        load_f32_tensor(gguf, &format!("blk.{l}.ssm_conv1d.weight"))?,
+                        load_f32_tensor(gguf, &format!("blk.{l}.ssm_norm.weight"))?,
+                        Some(fetch_slice(gguf, &format!("blk.{l}.attn_qkv_gate.weight"))?),
+                        Some(fetch_slice(gguf, &format!("blk.{l}.ssm_beta_alpha.weight"))?),
+                        Some(fetch_slice(gguf, &format!("blk.{l}.ssm_out.weight"))?),
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None, None, None)
+                };
+            let (attn_q_norm, attn_k_norm, idx_q_norm, idx_k_norm, attn_q, attn_k, attn_v, attn_o, idx_k_proj, idx_q_proj) =
+                if !is_recr {
+                    (
+                        load_f32_tensor(gguf, &format!("blk.{l}.attn_q_norm.weight"))?,
+                        load_f32_tensor(gguf, &format!("blk.{l}.attn_k_norm.weight"))?,
+                        load_f32_tensor(gguf, &format!("blk.{l}.indexer.q_norm.weight"))
+                            .unwrap_or_else(|_| vec![1.0f32; qcfg.indexer_key_len]),
+                        load_f32_tensor(gguf, &format!("blk.{l}.indexer.k_norm.weight"))
+                            .unwrap_or_else(|_| vec![1.0f32; qcfg.indexer_key_len]),
+                        Some(fetch_slice(gguf, &format!("blk.{l}.attn_q.weight"))?),
+                        Some(fetch_slice(gguf, &format!("blk.{l}.attn_k.weight"))?),
+                        Some(fetch_slice(gguf, &format!("blk.{l}.attn_v.weight"))?),
+                        Some(fetch_slice(gguf, &format!("blk.{l}.attn_output.weight"))?),
+                        fetch_slice(gguf, &format!("blk.{l}.indexer.k_proj.weight")).ok(),
+                        fetch_slice(gguf, &format!("blk.{l}.indexer.q_proj.weight")).ok(),
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None, None, None, None, None, None)
+                };
+            let gate_inp = fetch_slice(gguf, &format!("blk.{l}.ffn_gate_inp.weight"))?;
+            let gate_exps = fetch_slice(gguf, &format!("blk.{l}.ffn_gate_exps.weight"))?;
+            let up_exps = fetch_slice(gguf, &format!("blk.{l}.ffn_up_exps.weight"))?;
+            let down_exps = fetch_slice(gguf, &format!("blk.{l}.ffn_down_exps.weight"))?;
+            let sh_gate = fetch_slice(gguf, &format!("blk.{l}.ffn_gate_shexp.weight")).ok();
+            let sh_up = fetch_slice(gguf, &format!("blk.{l}.ffn_up_shexp.weight")).ok();
+            let sh_down = fetch_slice(gguf, &format!("blk.{l}.ffn_down_shexp.weight")).ok();
+            let sh_gate_inp = fetch_slice(gguf, &format!("blk.{l}.ffn_gate_inp_shexp.weight")).ok();
+            let (ple_conv_w, ple_norm_conv, ple_norm_key, ple_norm_query, ple_key, ple_value) =
+                if qcfg.is_ple(l) {
+                    (
+                        load_f32_tensor(gguf, &format!("blk.{l}.ple_conv1d.weight"))?,
+                        load_f32_tensor(gguf, &format!("blk.{l}.ple_norm_conv.weight"))?,
+                        load_f32_tensor(gguf, &format!("blk.{l}.ple_norm_key.weight"))?,
+                        load_f32_tensor(gguf, &format!("blk.{l}.ple_norm_query.weight"))?,
+                        Some(fetch_slice(gguf, &format!("blk.{l}.ple_key.weight"))?),
+                        Some(fetch_slice(gguf, &format!("blk.{l}.ple_value.weight"))?),
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None, None)
+                };
             layer_cache.push(Qwen4LayerCache {
                 hc_attn_norm,
                 hc_ffn_norm,
+                hc_attn_di,
+                hc_attn_d,
+                hc_attn_u,
+                hc_attn_inj,
+                hc_ffn_di,
+                hc_ffn_d,
+                hc_ffn_u,
+                hc_ffn_inj,
                 ssm_a,
                 ssm_dt,
                 ssm_conv_w,
                 ssm_norm,
+                attn_qkv_gate,
+                ssm_beta_alpha,
+                ssm_out,
                 attn_q_norm,
                 attn_k_norm,
                 idx_q_norm,
                 idx_k_norm,
+                attn_q,
+                attn_k,
+                attn_v,
+                attn_o,
+                idx_k_proj,
+                idx_q_proj,
+                gate_inp,
+                gate_exps,
+                up_exps,
+                down_exps,
+                sh_gate,
+                sh_up,
+                sh_down,
+                sh_gate_inp,
                 ple_conv_w,
                 ple_norm_conv,
                 ple_norm_key,
                 ple_norm_query,
+                ple_key,
+                ple_value,
             });
             if is_recr {
                 ssm_states.push(vec![0.0f32; n_v * head_k * head_v]);
@@ -469,8 +594,12 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             Vec::new()
         };
 
+        let n_exp = qcfg.expert_count;
+        let top_k = qcfg.expert_used_count;
+        let exp_ffn = qcfg.expert_ffn_dim;
+        let hc_lr = qcfg.hc_low_rank;
+        let n_hc = qcfg.n_hc;
         Ok(Self {
-            gguf,
             config,
             qcfg,
             backend,
@@ -478,12 +607,28 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             kv_cache,
             attn_layer_map,
             layer_cache,
+            tok_embd,
+            ple_table,
             hc_head_norm,
+            hc_head_down,
+            hc_head_up,
+            lm_head,
             ssm_states,
             conv_states,
             idx_raw_k,
             ple_conv_state,
             token_history: Vec::new(),
+            sc_r_logits: vec![0.0f32; n_exp],
+            sc_exp_inter: vec![0.0f32; top_k * exp_ffn],
+            sc_exp_outs: vec![0.0f32; top_k * dim],
+            sc_q8k_cur: iq_quants::Q8KRow::with_capacity_cols(dim),
+            sc_q8k_exp: (0..top_k)
+                .map(|_| iq_quants::Q8KRow::with_capacity_cols(exp_ffn))
+                .collect(),
+            sc_hc_xn: vec![0.0f32; hc_dim],
+            sc_hc_lo: vec![0.0f32; hc_lr + n_hc],
+            sc_hc_gate: vec![0.0f32; hc_dim],
+            sc_hc_mixed: vec![0.0f32; dim],
         })
     }
 
@@ -500,7 +645,7 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
     }
 
     fn load_token_embd(&self, token_id: u32, out: &mut [f32]) -> Result<(), EngineError> {
-        let (raw, ty) = fetch_tensor(self.gguf, "token_embd.weight")?;
+        let (raw, ty) = (self.tok_embd.data, self.tok_embd.ty);
         let dim = self.qcfg.dim;
         let (be, bb) = ty.block_layout();
         let row_bytes = (dim as u64 / be * bb) as usize;
@@ -519,7 +664,10 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             return Ok(Vec::new());
         }
         let rows = ple_ngram_hash_indices(&self.qcfg, cur_token, &self.token_history);
-        let (raw, ty) = fetch_tensor(self.gguf, "per_layer_token_embd.weight")?;
+        let tbl = self
+            .ple_table
+            .ok_or_else(|| EngineError::MissingTensor("per_layer_token_embd.weight".to_string()))?;
+        let (raw, ty) = (tbl.data, tbl.ty);
         let (be, bb) = ty.block_layout();
         let row_bytes = (ple_dim as u64 / be * bb) as usize;
         let mut emb = vec![0.0f32; n_heads * ple_dim];
@@ -538,95 +686,73 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         Ok(emb)
     }
 
-    fn hc_mix(
-        &self,
+    fn hc_mix_cached(
+        &mut self,
         res_hc: &[f32],
         norm_w: &[f32],
-        down_inject_name: Option<&str>,
-        down_name: &str,
-        up_name: &str,
-        inject_name: Option<&str>,
-    ) -> Result<(Vec<f32>, Option<Vec<f32>>), EngineError> {
+        di: Option<TensorSlice<'a>>,
+        down: Option<TensorSlice<'a>>,
+        up: TensorSlice<'a>,
+        inj_w: Option<TensorSlice<'a>>,
+        inj_out: Option<&mut [f32]>,
+    ) -> Result<(), EngineError> {
         let dim = self.qcfg.dim;
         let hc = self.qcfg.n_hc;
         let hc_dim = dim * hc;
+        let lr = self.qcfg.hc_low_rank;
         let eps = self.qcfg.rms_norm_eps;
         let inv_hc = 1.0 / hc as f32;
 
-        let mut xn = vec![0.0f32; hc_dim];
-        grouped_rmsnorm(res_hc, norm_w, dim, hc, eps, &mut xn);
+        grouped_rmsnorm(res_hc, norm_w, dim, hc, eps, &mut self.sc_hc_xn);
 
-        let (lo, inject) = if let Some(di_name) = down_inject_name {
-            if self.gguf.tensors.contains_key(di_name) {
-                let (db, dt) = fetch_tensor(self.gguf, di_name)?;
-                let rows = self.qcfg.hc_low_rank + hc;
-                let mut buf = vec![0.0f32; rows];
-                self.backend
-                    .matvec(db, dt, rows, hc_dim, &xn, &mut buf)
-                    .map_err(|e| EngineError::Backend(e.to_string()))?;
-                for v in &mut buf {
-                    *v *= inv_hc;
-                }
-                let lo = buf[..self.qcfg.hc_low_rank].to_vec();
-                let inj = buf[self.qcfg.hc_low_rank..].to_vec();
-                (lo, Some(inj))
-            } else {
-                let (db, dt) = fetch_tensor(self.gguf, down_name)?;
-                let mut lo = vec![0.0f32; self.qcfg.hc_low_rank];
-                self.backend
-                    .matvec(db, dt, self.qcfg.hc_low_rank, hc_dim, &xn, &mut lo)
-                    .map_err(|e| EngineError::Backend(e.to_string()))?;
-                for v in &mut lo {
-                    *v *= inv_hc;
-                }
-                let inj = if let Some(iname) = inject_name {
-                    let (ib, it) = fetch_tensor(self.gguf, iname)?;
-                    let mut iv = vec![0.0f32; hc];
-                    self.backend
-                        .matvec(ib, it, hc, hc_dim, &xn, &mut iv)
-                        .map_err(|e| EngineError::Backend(e.to_string()))?;
-                    for v in &mut iv {
-                        *v *= inv_hc;
-                    }
-                    Some(iv)
-                } else {
-                    None
-                };
-                (lo, inj)
-            }
-        } else {
-            let (db, dt) = fetch_tensor(self.gguf, down_name)?;
-            let mut lo = vec![0.0f32; self.qcfg.hc_low_rank];
+        if let Some(d_di) = di {
+            let rows = lr + hc;
             self.backend
-                .matvec(db, dt, self.qcfg.hc_low_rank, hc_dim, &xn, &mut lo)
+                .matvec(d_di.data, d_di.ty, rows, hc_dim, &self.sc_hc_xn, &mut self.sc_hc_lo[..rows])
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
-            for v in &mut lo {
+            for v in &mut self.sc_hc_lo[..rows] {
                 *v *= inv_hc;
             }
-            (lo, None)
-        };
+            if let Some(dst) = inj_out {
+                dst.copy_from_slice(&self.sc_hc_lo[lr..lr + hc]);
+            }
+        } else if let Some(d_w) = down {
+            self.backend
+                .matvec(d_w.data, d_w.ty, lr, hc_dim, &self.sc_hc_xn, &mut self.sc_hc_lo[..lr])
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            for v in &mut self.sc_hc_lo[..lr] {
+                *v *= inv_hc;
+            }
+            if let (Some(iw), Some(dst)) = (inj_w, inj_out) {
+                self.backend
+                    .matvec(iw.data, iw.ty, hc, hc_dim, &self.sc_hc_xn, dst)
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                for v in dst.iter_mut() {
+                    *v *= inv_hc;
+                }
+            }
+        } else {
+            return Err(EngineError::MissingTensor("hc_down".to_string()));
+        }
 
-        let mut lo_silu = lo;
-        for v in &mut lo_silu {
+        for v in &mut self.sc_hc_lo[..lr] {
             *v = silu(*v);
         }
-        let (ub, ut) = fetch_tensor(self.gguf, up_name)?;
-        let mut gate = vec![0.0f32; hc_dim];
         self.backend
-            .matvec(ub, ut, hc_dim, self.qcfg.hc_low_rank, &lo_silu, &mut gate)
+            .matvec(up.data, up.ty, hc_dim, lr, &self.sc_hc_lo[..lr], &mut self.sc_hc_gate)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
 
-        let mut mixed = vec![0.0f32; dim];
+        self.sc_hc_mixed.fill(0.0);
         for c in 0..hc {
             let s = c * dim;
             for i in 0..dim {
-                mixed[i] += xn[s + i] * sigmoid(gate[s + i]);
+                self.sc_hc_mixed[i] += self.sc_hc_xn[s + i] * sigmoid(self.sc_hc_gate[s + i]);
             }
         }
-        for v in &mut mixed {
+        for v in &mut self.sc_hc_mixed {
             *v *= inv_hc;
         }
-        Ok((mixed, inject))
+        Ok(())
     }
 
     fn run_ple(&mut self, layer: usize, emb: &[f32], res_hc: &mut [f32]) -> Result<(), EngineError> {
@@ -636,8 +762,10 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         let eps = self.qcfg.rms_norm_eps;
         let lc = &self.layer_cache[layer];
 
-        let (kb, kt) = fetch_tensor(self.gguf, &format!("blk.{layer}.ple_key.weight"))?;
-        let (vb, vt) = fetch_tensor(self.gguf, &format!("blk.{layer}.ple_value.weight"))?;
+        let pk = lc.ple_key.ok_or_else(|| EngineError::MissingTensor("ple_key".to_string()))?;
+        let pv = lc.ple_value.ok_or_else(|| EngineError::MissingTensor("ple_value".to_string()))?;
+        let (kb, kt) = (pk.data, pk.ty);
+        let (vb, vt) = (pv.data, pv.ty);
         let mut key_raw = vec![0.0f32; hc_dim];
         let mut val = vec![0.0f32; dim];
         self.backend
@@ -716,21 +844,22 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         let hist = conv_k.saturating_sub(1);
         let eps = self.qcfg.rms_norm_eps;
 
-        let qkvz_name = format!("blk.{layer}.attn_qkv_gate.weight");
-        let (qb, qt) = fetch_tensor(self.gguf, &qkvz_name)?;
+        let lc = &self.layer_cache[layer];
+        let qkvz_t = lc.attn_qkv_gate.ok_or_else(|| EngineError::MissingTensor("attn_qkv_gate".to_string()))?;
+        let ba_t = lc.ssm_beta_alpha.ok_or_else(|| EngineError::MissingTensor("ssm_beta_alpha".to_string()))?;
         let mut qkvz = vec![0.0f32; conv_ch + value_dim];
-        self.backend
-            .matvec(qb, qt, conv_ch + value_dim, dim, cur, &mut qkvz)
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let mut ba = vec![0.0f32; n_v * 2];
+        {
+            let mut ops: [(&[u8], GgmlType, usize, &mut [f32]); 2] = [
+                (qkvz_t.data, qkvz_t.ty, conv_ch + value_dim, &mut qkvz),
+                (ba_t.data, ba_t.ty, n_v * 2, &mut ba),
+            ];
+            self.backend
+                .matvec_batch_same_x(cur, &mut ops)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
         let qkv = &qkvz[..conv_ch];
         let z = &qkvz[conv_ch..];
-
-        let ba_name = format!("blk.{layer}.ssm_beta_alpha.weight");
-        let (bab, bat) = fetch_tensor(self.gguf, &ba_name)?;
-        let mut ba = vec![0.0f32; n_v * 2];
-        self.backend
-            .matvec(bab, bat, n_v * 2, dim, cur, &mut ba)
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
         let beta_raw = &ba[..n_v];
         let alpha_raw = &ba[n_v..];
 
@@ -815,9 +944,9 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             }
         }
 
-        let (ob, ot) = fetch_tensor(self.gguf, &format!("blk.{layer}.ssm_out.weight"))?;
+        let out_t = lc.ssm_out.ok_or_else(|| EngineError::MissingTensor("ssm_out".to_string()))?;
         self.backend
-            .matvec(ob, ot, dim, value_dim, &y_norm, out)
+            .matvec(out_t.data, out_t.ty, dim, value_dim, &y_norm, out)
             .map_err(|e| EngineError::Backend(e.to_string()))
     }
 
@@ -840,21 +969,26 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         let rope_dim = self.qcfg.rope_dim;
         let rope_theta = self.qcfg.rope_theta;
 
-        let (qb, qt) = fetch_tensor(self.gguf, &format!("blk.{layer}.attn_q.weight"))?;
-        let (kb, kt) = fetch_tensor(self.gguf, &format!("blk.{layer}.attn_k.weight"))?;
-        let (vb, vt) = fetch_tensor(self.gguf, &format!("blk.{layer}.attn_v.weight"))?;
+        let lc = &self.layer_cache[layer];
+        let qt_s = lc.attn_q.ok_or_else(|| EngineError::MissingTensor("attn_q".to_string()))?;
+        let kt_s = lc.attn_k.ok_or_else(|| EngineError::MissingTensor("attn_k".to_string()))?;
+        let vt_s = lc.attn_v.ok_or_else(|| EngineError::MissingTensor("attn_v".to_string()))?;
+        let (qb, qt) = (qt_s.data, qt_s.ty);
+        let (kb, kt) = (kt_s.data, kt_s.ty);
+        let (vb, vt) = (vt_s.data, vt_s.ty);
         let mut q_full = vec![0.0f32; q_dim * 2];
         let mut k = vec![0.0f32; kv_dim];
         let mut v = vec![0.0f32; kv_dim];
-        self.backend
-            .matvec(qb, qt, q_dim * 2, dim, cur, &mut q_full)
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
-        self.backend
-            .matvec(kb, kt, kv_dim, dim, cur, &mut k)
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
-        self.backend
-            .matvec(vb, vt, kv_dim, dim, cur, &mut v)
-            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        {
+            let mut ops: [(&[u8], GgmlType, usize, &mut [f32]); 3] = [
+                (qb, qt, q_dim * 2, &mut q_full),
+                (kb, kt, kv_dim, &mut k),
+                (vb, vt, kv_dim, &mut v),
+            ];
+            self.backend
+                .matvec_batch_same_x(cur, &mut ops)
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+        }
 
         // Split interleaved [q | gate] per head.
         let mut q = vec![0.0f32; q_dim];
@@ -891,20 +1025,22 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         // Track raw indexer keys for QSA pooling when seq_len > indexer_top_k.
         let idx_dim = self.qcfg.indexer_key_len;
         let kpool = self.qcfg.compress_ratios.get(layer).copied().unwrap_or(0);
-        if kpool > 1 && self.gguf.tensors.contains_key(&format!("blk.{layer}.indexer.k_proj.weight")) {
-            let (ikb, ikt) = fetch_tensor(self.gguf, &format!("blk.{layer}.indexer.k_proj.weight"))?;
-            let mut k_raw = vec![0.0f32; idx_dim];
-            self.backend
-                .matvec(ikb, ikt, idx_dim, dim, cur, &mut k_raw)
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
-            self.idx_raw_k[layer].push(k_raw);
+        if kpool > 1 {
+            if let Some(ik) = lc.idx_k_proj {
+                let mut k_raw = vec![0.0f32; idx_dim];
+                self.backend
+                    .matvec(ik.data, ik.ty, idx_dim, dim, cur, &mut k_raw)
+                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                self.idx_raw_k[layer].push(k_raw);
+            }
         }
 
         let seq_len = pos + 1;
         let selected_cells: Option<Vec<usize>> = if kpool > 1 && seq_len > self.qcfg.indexer_top_k {
             let n_pool = seq_len / kpool;
             let n_idx_h = self.qcfg.indexer_heads;
-            let (iqb, iqt) = fetch_tensor(self.gguf, &format!("blk.{layer}.indexer.q_proj.weight"))?;
+            let iq_s = lc.idx_q_proj.ok_or_else(|| EngineError::MissingTensor("indexer.q_proj".to_string()))?;
+            let (iqb, iqt) = (iq_s.data, iq_s.ty);
             let mut iq = vec![0.0f32; n_idx_h * idx_dim];
             self.backend
                 .matvec(iqb, iqt, n_idx_h * idx_dim, dim, cur, &mut iq)
@@ -1010,104 +1146,164 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         for i in 0..q_dim {
             attn_out[i] *= sigmoid(gate[i]);
         }
-        let (ob, ot) = fetch_tensor(self.gguf, &format!("blk.{layer}.attn_output.weight"))?;
+        let ot_s = lc.attn_o.ok_or_else(|| EngineError::MissingTensor("attn_output".to_string()))?;
         self.backend
-            .matvec(ob, ot, dim, q_dim, &attn_out, out)
+            .matvec(ot_s.data, ot_s.ty, dim, q_dim, &attn_out, out)
             .map_err(|e| EngineError::Backend(e.to_string()))
     }
 
-    fn run_moe(&self, layer: usize, cur: &[f32], out: &mut [f32]) -> Result<(), EngineError> {
+    fn run_moe(&mut self, layer: usize, cur: &[f32], out: &mut [f32]) -> Result<(), EngineError> {
         let dim = self.qcfg.dim;
         let n_exp = self.qcfg.expert_count;
         let top_k = self.qcfg.expert_used_count;
         let exp_ffn = self.qcfg.expert_ffn_dim;
         let sh_ffn = self.qcfg.shared_ffn_dim;
+        let lc = &self.layer_cache[layer];
 
-        let (rb, rt) = fetch_tensor(self.gguf, &format!("blk.{layer}.ffn_gate_inp.weight"))?;
-        let mut r_logits = vec![0.0f32; n_exp];
+        let rb = lc.gate_inp;
         self.backend
-            .matvec(rb, rt, n_exp, dim, cur, &mut r_logits)
+            .matvec(rb.data, rb.ty, n_exp, dim, cur, &mut self.sc_r_logits)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
-        self.backend.softmax(&mut r_logits);
+        self.backend.softmax(&mut self.sc_r_logits);
 
-        let mut top: Vec<(usize, f32)> = r_logits.iter().copied().enumerate().collect();
-        top.sort_by(|a, b| b.1.total_cmp(&a.1));
-        top.truncate(top_k);
-        let w_sum: f32 = top.iter().map(|&(_, w)| w).sum::<f32>().max(1e-6);
+        // Partial top-k selection without allocating/sorting all 256 logits.
+        let mut top = [(0usize, f32::NEG_INFINITY); 16];
+        let tk = top_k.min(16);
+        for (i, &v) in self.sc_r_logits.iter().enumerate() {
+            if v > top[tk - 1].1 {
+                top[tk - 1] = (i, v);
+                let mut j = tk - 1;
+                while j > 0 && top[j].1 > top[j - 1].1 {
+                    top.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
+        }
+        let w_sum: f32 = top[..tk].iter().map(|&(_, w)| w).sum::<f32>().max(1e-6);
         let w_scale = self.qcfg.expert_weights_scale;
-        for (_, w) in &mut top {
-            *w = (*w / w_sum) * w_scale;
+        for item in &mut top[..tk] {
+            item.1 = (item.1 / w_sum) * w_scale;
         }
 
-        let (gb, gt) = fetch_tensor(self.gguf, &format!("blk.{layer}.ffn_gate_exps.weight"))?;
-        let (ub, ut) = fetch_tensor(self.gguf, &format!("blk.{layer}.ffn_up_exps.weight"))?;
-        let (db, dt) = fetch_tensor(self.gguf, &format!("blk.{layer}.ffn_down_exps.weight"))?;
+        // Quantize activation once to Q8_K for fast AVX2 integer expert matvecs.
+        iq_quants::quantize_row_q8_k_into(cur, &mut self.sc_q8k_cur);
+
+        let gb = lc.gate_exps.data;
+        let gt = lc.gate_exps.ty;
+        let ub = lc.up_exps.data;
+        let ut = lc.up_exps.ty;
+        let db = lc.down_exps.data;
+        let dt = lc.down_exps.ty;
         let gs = gb.len() / n_exp;
         let us = ub.len() / n_exp;
         let ds = db.len() / n_exp;
+        let (_, g_bb) = gt.block_layout();
+        let (_, u_bb) = ut.block_layout();
+        let (_, d_bb) = dt.block_layout();
+        let (g_be, _) = gt.block_layout();
+        let (u_be, _) = ut.block_layout();
+        let (d_be, _) = dt.block_layout();
+        let g_row_bytes = (dim as u64 / g_be * g_bb) as usize;
+        let u_row_bytes = (dim as u64 / u_be * u_bb) as usize;
+        let d_row_bytes = (exp_ffn as u64 / d_be * d_bb) as usize;
 
-        let mut exp_outs = vec![0.0f32; top_k * dim];
+        let q8k_cur = &self.sc_q8k_cur;
+        let exp_inter = &mut self.sc_exp_inter[..tk * exp_ffn];
+        let exp_outs = &mut self.sc_exp_outs[..tk * dim];
+        let q8k_exp = &mut self.sc_q8k_exp[..tk];
+        let sh_gate = lc.sh_gate;
+        let sh_up = lc.sh_up;
+        let sh_down = lc.sh_down;
+        let sh_gate_inp = lc.sh_gate_inp;
+
+        // Overlap shared expert (CUDA cached Q8_0) with 16-thread row-split CPU routed experts!
         let ((), sh_out) = rayon::join(
             || {
-                exp_outs
-                    .par_chunks_mut(dim)
+                // Phase 1: fused gate+up+SiLU split into 2 row chunks per expert (16 tasks on 16 threads).
+                let gu_chunk = (exp_ffn / 2).max(64);
+                exp_inter
+                    .par_chunks_mut(gu_chunk)
                     .enumerate()
-                    .for_each(|(slot, eo)| {
+                    .for_each(|(ti, dst)| {
+                        let chunks_per_exp = (exp_ffn + gu_chunk - 1) / gu_chunk;
+                        let slot = ti / chunks_per_exp;
+                        let c_idx = ti % chunks_per_exp;
+                        let r0 = c_idx * gu_chunk;
+                        let nr = dst.len();
                         let eid = top[slot].0;
-                        let mut g = vec![0.0f32; exp_ffn];
-                        let mut u = vec![0.0f32; exp_ffn];
-                        let _ = airtier_backend::matvec_serial(
-                            &gb[eid * gs..(eid + 1) * gs],
-                            gt,
-                            exp_ffn,
-                            dim,
-                            cur,
-                            &mut g,
-                        );
-                        let _ = airtier_backend::matvec_serial(
-                            &ub[eid * us..(eid + 1) * us],
-                            ut,
-                            exp_ffn,
-                            dim,
-                            cur,
-                            &mut u,
-                        );
-                        for i in 0..exp_ffn {
-                            g[i] = silu(g[i]) * u[i];
+                        let g_slice = &gb[eid * gs + r0 * g_row_bytes..eid * gs + (r0 + nr) * g_row_bytes];
+                        let u_slice = &ub[eid * us + r0 * u_row_bytes..eid * us + (r0 + nr) * u_row_bytes];
+                        let mut u_buf = [0.0f32; 512];
+                        let _ = airtier_backend::matvec_q8k_serial(g_slice, gt, nr, dim, cur, q8k_cur, dst);
+                        if nr <= u_buf.len() {
+                            let u_dst = &mut u_buf[..nr];
+                            let _ = airtier_backend::matvec_q8k_serial(u_slice, ut, nr, dim, cur, q8k_cur, u_dst);
+                            for i in 0..nr {
+                                dst[i] = silu(dst[i]) * u_dst[i];
+                            }
+                        } else {
+                            let mut uv = vec![0.0f32; nr];
+                            let _ = airtier_backend::matvec_q8k_serial(u_slice, ut, nr, dim, cur, q8k_cur, &mut uv);
+                            for i in 0..nr {
+                                dst[i] = silu(dst[i]) * uv[i];
+                            }
                         }
-                        let _ = airtier_backend::matvec_serial(
-                            &db[eid * ds..(eid + 1) * ds],
+                    });
+
+                // Quantize each expert's intermediate activation to Q8_K once.
+                q8k_exp
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(slot, qrow)| {
+                        iq_quants::quantize_row_q8_k_into(
+                            &exp_inter[slot * exp_ffn..(slot + 1) * exp_ffn],
+                            qrow,
+                        );
+                    });
+
+                // Phase 2: down projection split into 2 row chunks per expert (16 tasks on 16 threads).
+                let dn_chunk = (dim / 2).max(128);
+                exp_outs
+                    .par_chunks_mut(dn_chunk)
+                    .enumerate()
+                    .for_each(|(ti, dst)| {
+                        let chunks_per_exp = (dim + dn_chunk - 1) / dn_chunk;
+                        let slot = ti / chunks_per_exp;
+                        let c_idx = ti % chunks_per_exp;
+                        let r0 = c_idx * dn_chunk;
+                        let nr = dst.len();
+                        let eid = top[slot].0;
+                        let d_slice = &db[eid * ds + r0 * d_row_bytes..eid * ds + (r0 + nr) * d_row_bytes];
+                        let x_inter = &exp_inter[slot * exp_ffn..(slot + 1) * exp_ffn];
+                        let _ = airtier_backend::matvec_q8k_serial(
+                            d_slice,
                             dt,
-                            dim,
+                            nr,
                             exp_ffn,
-                            &g,
-                            eo,
+                            x_inter,
+                            &q8k_exp[slot],
+                            dst,
                         );
                     });
             },
             || -> Vec<f32> {
                 let mut sh = vec![0.0f32; dim];
-                let sh_g_name = format!("blk.{layer}.ffn_gate_shexp.weight");
-                let sh_u_name = format!("blk.{layer}.ffn_up_shexp.weight");
-                let sh_d_name = format!("blk.{layer}.ffn_down_shexp.weight");
-                let sh_gi_name = format!("blk.{layer}.ffn_gate_inp_shexp.weight");
-                if let (Ok((sgb, sgt)), Ok((sub, sut)), Ok((sdb, sdt))) = (
-                    fetch_tensor(self.gguf, &sh_g_name),
-                    fetch_tensor(self.gguf, &sh_u_name),
-                    fetch_tensor(self.gguf, &sh_d_name),
-                ) {
+                if let (Some(sg), Some(su), Some(sd)) = (sh_gate, sh_up, sh_down) {
                     let mut g = vec![0.0f32; sh_ffn];
                     let mut u = vec![0.0f32; sh_ffn];
-                    let _ = self.backend.matvec(sgb, sgt, sh_ffn, dim, cur, &mut g);
-                    let _ = self.backend.matvec(sub, sut, sh_ffn, dim, cur, &mut u);
+                    let mut ops: [(&[u8], GgmlType, usize, &mut [f32]); 2] = [
+                        (sg.data, sg.ty, sh_ffn, &mut g),
+                        (su.data, su.ty, sh_ffn, &mut u),
+                    ];
+                    let _ = self.backend.matvec_batch_same_x(cur, &mut ops);
                     for i in 0..sh_ffn {
                         g[i] = silu(g[i]) * u[i];
                     }
-                    let _ = self.backend.matvec(sdb, sdt, dim, sh_ffn, &g, &mut sh);
-                    if let Ok((sgib, sgit)) = fetch_tensor(self.gguf, &sh_gi_name) {
-                        let mut sg = [0.0f32; 1];
-                        let _ = self.cpu.matvec(sgib, sgit, 1, dim, cur, &mut sg);
-                        let g_s = sigmoid(sg[0]);
+                    let _ = self.backend.matvec(sd.data, sd.ty, dim, sh_ffn, &g, &mut sh);
+                    if let Some(sgi) = sh_gate_inp {
+                        let mut sgv = [0.0f32; 1];
+                        let _ = self.cpu.matvec(sgi.data, sgi.ty, 1, dim, cur, &mut sgv);
+                        let g_s = sigmoid(sgv[0]);
                         for v in &mut sh {
                             *v *= g_s;
                         }
@@ -1118,7 +1314,7 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         );
 
         out.copy_from_slice(&sh_out);
-        for (slot, &(_, w)) in top.iter().enumerate() {
+        for (slot, &(_, w)) in top[..tk].iter().enumerate() {
             let eo = &exp_outs[slot * dim..(slot + 1) * dim];
             for i in 0..dim {
                 out[i] += w * eo[i];
@@ -1160,6 +1356,8 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         }
 
         let mut sub_out = vec![0.0f32; dim];
+        let mut cur_buf = vec![0.0f32; dim];
+        let mut inj_buf = vec![0.0f32; hc];
         for l in 0..n_layers {
             if self.qcfg.is_ple(l) && !ple_emb.is_empty() {
                 let t = if prof { Some(std::time::Instant::now()) } else { None };
@@ -1168,79 +1366,58 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             }
 
             let t = if prof { Some(std::time::Instant::now()) } else { None };
-            let hc_attn_norm = self.layer_cache[l].hc_attn_norm.clone();
-            let (cur_attn, attn_inj) = self.hc_mix(
-                &res_hc,
-                &hc_attn_norm,
-                Some(&format!("blk.{l}.hc_attn_down_inject.weight")),
-                &format!("blk.{l}.hc_attn_down.weight"),
-                &format!("blk.{l}.hc_attn_up.weight"),
-                Some(&format!("blk.{l}.hc_attn_inject.weight")),
-            )?;
+            let (hc_di, hc_d, hc_u, hc_inj, hc_norm) = {
+                let lc = &self.layer_cache[l];
+                (lc.hc_attn_di, lc.hc_attn_d, lc.hc_attn_u, lc.hc_attn_inj, std::mem::take(&mut self.layer_cache[l].hc_attn_norm))
+            };
+            let res = self.hc_mix_cached(&res_hc, &hc_norm, hc_di, hc_d, hc_u, hc_inj, Some(&mut inj_buf));
+            self.layer_cache[l].hc_attn_norm = hc_norm;
+            res?;
+            cur_buf.copy_from_slice(&self.sc_hc_mixed);
             if let Some(t) = t { ns_hc += t.elapsed().as_nanos(); }
 
             sub_out.fill(0.0);
             if self.qcfg.recurrent_layers[l] {
                 let t = if prof { Some(std::time::Instant::now()) } else { None };
-                self.run_gdn(l, &cur_attn, &mut sub_out)?;
+                self.run_gdn(l, &cur_buf, &mut sub_out)?;
                 if let Some(t) = t { ns_gdn += t.elapsed().as_nanos(); }
             } else {
                 let t = if prof { Some(std::time::Instant::now()) } else { None };
                 let kv_layer = self.attn_layer_map[l].unwrap_or(0);
-                self.run_qsa_attn(l, kv_layer, block_table, pos, &cur_attn, &mut sub_out)?;
+                self.run_qsa_attn(l, kv_layer, block_table, pos, &cur_buf, &mut sub_out)?;
                 if let Some(t) = t { ns_qsa += t.elapsed().as_nanos(); }
             }
-            if let Some(ref inj) = attn_inj {
-                hc_combine(&mut res_hc, &sub_out, inj, dim, hc);
-            }
+            hc_combine(&mut res_hc, &sub_out, &inj_buf, dim, hc);
 
             let t = if prof { Some(std::time::Instant::now()) } else { None };
-            let hc_ffn_norm = self.layer_cache[l].hc_ffn_norm.clone();
-            let (cur_ffn, ffn_inj) = self.hc_mix(
-                &res_hc,
-                &hc_ffn_norm,
-                Some(&format!("blk.{l}.hc_ffn_down_inject.weight")),
-                &format!("blk.{l}.hc_ffn_down.weight"),
-                &format!("blk.{l}.hc_ffn_up.weight"),
-                Some(&format!("blk.{l}.hc_ffn_inject.weight")),
-            )?;
+            let (hc_di, hc_d, hc_u, hc_inj, hc_norm) = {
+                let lc = &self.layer_cache[l];
+                (lc.hc_ffn_di, lc.hc_ffn_d, lc.hc_ffn_u, lc.hc_ffn_inj, std::mem::take(&mut self.layer_cache[l].hc_ffn_norm))
+            };
+            let res = self.hc_mix_cached(&res_hc, &hc_norm, hc_di, hc_d, hc_u, hc_inj, Some(&mut inj_buf));
+            self.layer_cache[l].hc_ffn_norm = hc_norm;
+            res?;
+            cur_buf.copy_from_slice(&self.sc_hc_mixed);
             if let Some(t) = t { ns_hc += t.elapsed().as_nanos(); }
 
             sub_out.fill(0.0);
             let t = if prof { Some(std::time::Instant::now()) } else { None };
-            self.run_moe(l, &cur_ffn, &mut sub_out)?;
+            self.run_moe(l, &cur_buf, &mut sub_out)?;
             if let Some(t) = t { ns_moe += t.elapsed().as_nanos(); }
-            if let Some(ref inj) = ffn_inj {
-                hc_combine(&mut res_hc, &sub_out, inj, dim, hc);
-            }
+            hc_combine(&mut res_hc, &sub_out, &inj_buf, dim, hc);
         }
 
         // Final HC mixer replaces output_norm (no separate norm tensor).
-        let (head_down, head_up) = if self.gguf.tensors.contains_key("output_hc_down.weight") {
-            ("output_hc_down.weight", "output_hc_up.weight")
-        } else {
-            ("hc_head_down.weight", "hc_head_up.weight")
-        };
         let t = if prof { Some(std::time::Instant::now()) } else { None };
-        let (final_x, _) = self.hc_mix(
-            &res_hc,
-            &self.hc_head_norm.clone(),
-            None,
-            head_down,
-            head_up,
-            None,
-        )?;
+        let h_norm = std::mem::take(&mut self.hc_head_norm);
+        let res = self.hc_mix_cached(&res_hc, &h_norm, None, Some(self.hc_head_down), self.hc_head_up, None, None);
+        self.hc_head_norm = h_norm;
+        res?;
         if let Some(t) = t { ns_hc += t.elapsed().as_nanos(); }
-        let lm_name = if self.gguf.tensors.contains_key("output.weight") {
-            "output.weight"
-        } else {
-            "token_embd.weight"
-        };
-        let (lmb, lmt) = fetch_tensor(self.gguf, lm_name)?;
         let mut logits = vec![0.0f32; self.config.vocab_size];
         let t = if prof { Some(std::time::Instant::now()) } else { None };
         self.backend
-            .matvec(lmb, lmt, self.config.vocab_size, dim, &final_x, &mut logits)
+            .matvec(self.lm_head.data, self.lm_head.ty, self.config.vocab_size, dim, &self.sc_hc_mixed, &mut logits)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         if let Some(t) = t { ns_lm += t.elapsed().as_nanos(); }
         if let Some(t) = t_all {
