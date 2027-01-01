@@ -378,6 +378,16 @@ impl GgufFile {
         Some(&self.mmap[start..end])
     }
 
+    /// File offset of a tensor's raw data, for explicit `seek_read` SSD-tier reads.
+    /// Returns `None` if the tensor is not found or lives in a split shard.
+    pub fn tensor_file_offset(&self, name: &str) -> Option<u64> {
+        if self.tensor_to_shard.contains_key(name) {
+            return None;
+        }
+        let info = self.tensors.get(name)?;
+        Some(self.data_offset as u64 + info.offset as u64)
+    }
+
     /// Issue an OS virtual-memory prefetch hint for a byte range inside this mapped GGUF.
     /// Uses `PrefetchVirtualMemory` on Windows and `madvise(MADV_WILLNEED)` on Linux/macOS.
     pub fn prefetch_range(&self, offset: usize, len: usize) {
@@ -498,6 +508,11 @@ impl MultipartGguf {
     pub fn tensor_bytes(&self, name: &str) -> Option<&[u8]> {
         let &idx = self.tensor_to_shard.get(name)?;
         self.shards[idx].tensor_bytes(name)
+    }
+
+    /// File offset of a tensor's raw data. Not implemented for multipart shards (returns None).
+    pub fn tensor_file_offset(&self, _name: &str) -> Option<u64> {
+        None
     }
 
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {

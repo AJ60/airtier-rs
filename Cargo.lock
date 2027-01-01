@@ -53,6 +53,7 @@ dependencies = [
  "half",
  "rayon",
  "serde",
+ "sysinfo",
  "thiserror",
 ]
 

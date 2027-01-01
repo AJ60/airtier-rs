@@ -17,4 +17,5 @@ airtier-tier.workspace = true
 half.workspace = true
 rayon.workspace = true
 serde.workspace = true
+sysinfo.workspace = true
 thiserror.workspace = true
