@@ -66,7 +66,7 @@ fn model_fits_in_ram(path: &std::path::Path) -> bool {
 pub use tokenizer::{DecodeState, GgufTokenizer, TokenizerModel};
 pub use nemochonk::{NemochonkConfig, NemochonkLayerKind};
 pub use qwen35::{PrismHadamard, Qwen35Config, Qwen35Engine};
-pub use qwen4exp::Qwen4ExpConfig;
+pub use qwen4exp::{Qwen4ExpConfig, Qwen4ExpEngine};
 
 use crate::expert_store::ExpertStore;
 use crate::gdp::{gdp_ssm_forward, gdp_ssm_forward_batch};
@@ -195,7 +195,16 @@ impl ModelConfig {
                 None => 0,
             }
         } else {
-            get_u64("feed_forward_length")?
+            gguf.metadata
+                .get(&format!("{arch}.feed_forward_length"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    // Pure-MoE models like `qwen4exp` omit dense `feed_forward_length`.
+                    gguf.metadata
+                        .get(&format!("{arch}.expert_feed_forward_length"))
+                        .and_then(|v| v.as_u64())
+                })
+                .unwrap_or(0) as usize
         };
         let n_heads: usize = if is_nemo {
             gguf.metadata

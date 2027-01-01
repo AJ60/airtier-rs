@@ -2,7 +2,7 @@ use airtier_backend::CpuBackend;
 use airtier_core::{DType, ModelSpec};
 use airtier_engine::speculative::{NgramDrafter, SpeculativeStats, verify_draft_greedy};
 use airtier_engine::ssd_ngram::SsdNgramIndex;
-use airtier_engine::{ForwardEngine, GgufTokenizer, NemochonkEngine, Qwen35Engine, SamplingParams, TransformerEngine, sample_token};
+use airtier_engine::{ForwardEngine, GgufTokenizer, NemochonkEngine, Qwen35Engine, Qwen4ExpEngine, SamplingParams, TransformerEngine, sample_token};
 use airtier_format::safetensors::SafetensorsFile;
 use airtier_format::{GgufFile, MultipartGguf};
 use airtier_kv::KvPrecision;
@@ -443,21 +443,6 @@ fn main() -> Result<()> {
         } => {
             let gguf = GgufFile::open_auto_split(&path)
                 .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
-            if let Some(q4) = airtier_engine::Qwen4ExpConfig::from_gguf(&gguf) {
-                anyhow::bail!(
-                    "qwen4exp ({} main layers: {} GDN + {} full-attn, {} NextN, HC={}x{}, MoE {}x{}, PLE layers={:?}) metadata parsed OK, \
-                     but the qwen4exp forward pass (Hyper-Connections GatedResidual, fused GDN, QSA indexer, PLE IQ4_NL table) is not yet implemented.",
-                    q4.n_layers,
-                    q4.n_recurrent(),
-                    q4.n_full_attn(),
-                    q4.nextn_predict_layers,
-                    q4.n_hc,
-                    q4.hc_low_rank,
-                    q4.expert_count,
-                    q4.expert_used_count,
-                    q4.ple_layers
-                );
-            }
             if gguf.shard_count() > 1 {
                 eprintln!("[airtier] opened {} split GGUF shards", gguf.shard_count());
             }
@@ -557,6 +542,39 @@ fn main() -> Result<()> {
                             .metadata
                             .get("general.architecture")
                             .and_then(|v| v.as_str())
+                            == Some("qwen4exp")
+                        {
+                            let mut engine = Qwen4ExpEngine::new(
+                                &gguf,
+                                cuda,
+                                max_tokens + 2048,
+                                kv_precision,
+                            )?;
+                            log_cuda_init(engine.backend(), &path);
+                            let tokenizer =
+                                GgufTokenizer::from_gguf(&gguf, engine.config());
+                            let prompt = if chat {
+                                wrap_chat_prompt(&tokenizer, &prompt, system.as_deref())
+                            } else {
+                                prompt
+                            };
+                            run_generation(
+                                &mut engine as &mut dyn ForwardEngine,
+                                &tokenizer,
+                                &prompt,
+                                max_tokens,
+                                params,
+                                kv_precision,
+                                "CUDA",
+                                spec_mode,
+                                draft_k,
+                                repeat_penalty,
+                            )?;
+                            return Ok(());
+                        } else if gguf
+                            .metadata
+                            .get("general.architecture")
+                            .and_then(|v| v.as_str())
                             == Some("qwen35")
                         {
                             let mut engine = Qwen35Engine::new(
@@ -649,6 +667,36 @@ fn main() -> Result<()> {
                 if let Some(ref mg) = mtp_gguf {
                     engine.attach_mtp(mg, max_tokens + 2048, kv_precision)?;
                 }
+                let tokenizer = GgufTokenizer::from_gguf(&gguf, engine.config());
+                let prompt = if chat {
+                    wrap_chat_prompt(&tokenizer, &prompt, system.as_deref())
+                } else {
+                    prompt
+                };
+                run_generation(
+                    &mut engine as &mut dyn ForwardEngine,
+                    &tokenizer,
+                    &prompt,
+                    max_tokens,
+                    params,
+                    kv_precision,
+                    "CPU",
+                    spec_mode,
+                    draft_k,
+                    repeat_penalty,
+                )?;
+            } else if gguf
+                .metadata
+                .get("general.architecture")
+                .and_then(|v| v.as_str())
+                == Some("qwen4exp")
+            {
+                let mut engine = Qwen4ExpEngine::new(
+                    &gguf,
+                    CpuBackend::new(),
+                    max_tokens + 2048,
+                    kv_precision,
+                )?;
                 let tokenizer = GgufTokenizer::from_gguf(&gguf, engine.config());
                 let prompt = if chat {
                     wrap_chat_prompt(&tokenizer, &prompt, system.as_deref())
@@ -1834,7 +1882,7 @@ fn vram_policy_experts_only(raw: &str, gguf: &GgufFile, cli_vram_mb: Option<usiz
             let trunk_bytes: u64 = gguf
                 .tensors
                 .iter()
-                .filter(|(n, _)| !n.contains("_exps."))
+                .filter(|(n, _)| !n.contains("_exps.") && !n.starts_with("per_layer_token_embd."))
                 .map(|(_, info)| {
                     info.ggml_type
                         .byte_size(info.dims.iter().product())
