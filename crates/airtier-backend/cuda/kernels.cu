@@ -252,6 +252,10 @@ void* airtier_cuda_upload(const void* h_src, size_t bytes) {
         cudaFree(d_ptr);
         return nullptr;
     }
+    if (cudaStreamSynchronize(0) != cudaSuccess) {
+        cudaFree(d_ptr);
+        return nullptr;
+    }
     return d_ptr;
 }
 
@@ -260,9 +264,11 @@ void airtier_cuda_free(void* d_ptr) {
 }
 
 // Copy host bytes into an already-allocated device buffer (0 = success).
+// Synchronize stream 0 so non-blocking `g_stream` kernels cannot observe partial uploads.
 int airtier_cuda_upload_into(void* d_ptr, const void* h_src, size_t bytes) {
     if (!d_ptr || !h_src) return -1;
-    return cudaMemcpy(d_ptr, h_src, bytes, cudaMemcpyHostToDevice) == cudaSuccess ? 0 : -1;
+    if (cudaMemcpy(d_ptr, h_src, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return -1;
+    return cudaStreamSynchronize(0) == cudaSuccess ? 0 : -1;
 }
 
 void* airtier_cuda_alloc(size_t bytes) {
@@ -4044,5 +4050,187 @@ int airtier_cuda_moe_batch_gpu(
 // ============================================================================
 
 #include "kernels_gdp.cuh"
+
+// ============================================================================
+// Fused Hyper-Connections mixer for qwen4exp (grouped RMSNorm -> down_inject
+// -> scale+SiLU -> up [specialized Q6_K cols=256] -> sigmoid+mean across hc).
+// Cuts 2 sync roundtrips + 2x32 KiB H2D/D2H transfers per call to 1 roundtrip.
+// ============================================================================
+
+__global__ void k_qwen4_grouped_rmsnorm(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int dim,
+    float eps
+) {
+    int c = blockIdx.x;
+    int tid = threadIdx.x;
+    const float* xc = x + (size_t)c * dim;
+    const float* wc = w + (size_t)c * dim;
+    float* oc = out + (size_t)c * dim;
+
+    float ss = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = xc[i];
+        ss += v * v;
+    }
+    float total = block_reduce_sum_warp(ss);
+    __shared__ float s_inv;
+    if (tid == 0) {
+        s_inv = rsqrtf(total / (float)dim + eps);
+    }
+    __syncthreads();
+    float inv = s_inv;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        oc[i] = xc[i] * inv * wc[i];
+    }
+}
+
+__global__ void k_qwen4_scale_silu(
+    float* __restrict__ lo,
+    float* __restrict__ inj_out,
+    int lr,
+    int n_hc,
+    float inv_hc
+) {
+    int tid = threadIdx.x;
+    for (int i = tid; i < lr; i += blockDim.x) {
+        float v = lo[i] * inv_hc;
+        lo[i] = v / (1.0f + expf(-v));
+    }
+    if (inj_out != nullptr && tid < n_hc) {
+        inj_out[tid] = lo[lr + tid] * inv_hc;
+    }
+}
+
+// Specialized for cols == 256 (1 Q6_K super-block = 210 B/row).
+// 128 threads/block = 16 groups of 8 lanes; 1 group per row, 1 lane per 32-elem sub-block.
+__global__ void k_qwen4_hc_up_q6k_256(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ lo,
+    float* __restrict__ gate,
+    int rows
+) {
+    __shared__ float s_lo[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        s_lo[i] = lo[i];
+    }
+    __syncthreads();
+
+    int gid = threadIdx.x >> 3;
+    int sb = threadIdx.x & 7;
+    int r = blockIdx.x * 16 + gid;
+    if (r >= rows) return;
+
+    const uint8_t* b = w + (size_t)r * 210;
+    uint16_t raw_d = (uint16_t)b[208] | ((uint16_t)b[209] << 8);
+    float d = __half2float(*reinterpret_cast<const __half*>(&raw_d));
+
+    int half_idx = sb >> 2;
+    int q_idx = sb & 3;
+    const uint8_t* ql = b + half_idx * 64 + ((q_idx & 1) ? 32 : 0);
+    const uint8_t* qh = b + 128 + half_idx * 32;
+    const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192 + half_idx * 8 + q_idx * 2);
+    int ql_shift = (q_idx >= 2) ? 4 : 0;
+    int qh_shift = q_idx * 2;
+    const float* xp = s_lo + sb * 32;
+
+    float a_lo = 0.0f, a_hi = 0.0f;
+    #pragma unroll
+    for (int l = 0; l < 16; ++l) {
+        int q = ((int)(((ql[l] >> ql_shift) & 0x0Fu) | (((qh[l] >> qh_shift) & 3u) << 4))) - 32;
+        a_lo += (float)q * xp[l];
+    }
+    #pragma unroll
+    for (int l = 16; l < 32; ++l) {
+        int q = ((int)(((ql[l] >> ql_shift) & 0x0Fu) | (((qh[l] >> qh_shift) & 3u) << 4))) - 32;
+        a_hi += (float)q * xp[l];
+    }
+    // Single row per 8 lanes -> no cross-lane reduction needed; write directly to gate[r]!
+    float val = d * ((float)sc[0] * a_lo + (float)sc[1] * a_hi);
+    val += __shfl_down_sync(0xFFFFFFFFu, val, 4);
+    val += __shfl_down_sync(0xFFFFFFFFu, val, 2);
+    val += __shfl_down_sync(0xFFFFFFFFu, val, 1);
+    if (sb == 0) {
+        gate[r] = val;
+    }
+}
+
+__global__ void k_qwen4_hc_gate_mean(
+    const float* __restrict__ xn,
+    const float* __restrict__ gate,
+    float* __restrict__ mixed,
+    int dim,
+    int n_hc,
+    float inv_hc
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    float acc = 0.0f;
+    for (int c = 0; c < n_hc; ++c) {
+        int idx = c * dim + i;
+        float g = 1.0f / (1.0f + expf(-gate[idx]));
+        acc += xn[idx] * g;
+    }
+    mixed[i] = acc * inv_hc;
+}
+
+int airtier_cuda_qwen4_hc_mix_dev(
+    const void* d_norm_w,
+    const void* d_down_w,
+    int ty_down,
+    const void* d_up_w,
+    int ty_up,
+    void* d_res_buf,
+    void* d_work_buf,
+    const float* h_res_hc,
+    float* h_mixed,
+    float* h_inj,
+    int dim,
+    int n_hc,
+    int lr,
+    int has_inj,
+    float eps
+) {
+    int hc_dim = dim * n_hc;
+    int rows_d = has_inj ? (lr + n_hc) : lr;
+    float inv_hc = 1.0f / (float)n_hc;
+
+    float* d_res = (float*)d_res_buf;
+    float* d_xn = (float*)d_work_buf;
+    float* d_gate = d_xn + hc_dim;
+    float* d_lo = d_gate + hc_dim;
+    float* d_out = d_lo + rows_d; // [mixed (dim) | inj (n_hc)]
+    float* d_inj = has_inj ? (d_out + dim) : nullptr;
+
+    if (cudaMemcpyAsync(d_res, h_res_hc, (size_t)hc_dim * sizeof(float), cudaMemcpyHostToDevice, g_stream) != cudaSuccess) {
+        return -1;
+    }
+    k_qwen4_grouped_rmsnorm<<<n_hc, 256, 0, g_stream>>>(d_res, (const float*)d_norm_w, d_xn, dim, eps);
+    if (airtier_cuda_matvec_dev_no_host(d_down_w, ty_down, d_xn, d_lo, rows_d, hc_dim) != 0) {
+        return -2;
+    }
+    k_qwen4_scale_silu<<<1, 256, 0, g_stream>>>(d_lo, d_inj, lr, n_hc, inv_hc);
+    if (ty_up == 4 && lr == 256) {
+        k_qwen4_hc_up_q6k_256<<<(hc_dim + 15) / 16, 128, 0, g_stream>>>((const uint8_t*)d_up_w, d_lo, d_gate, hc_dim);
+    } else if (airtier_cuda_matvec_dev_no_host(d_up_w, ty_up, d_lo, d_gate, hc_dim, lr) != 0) {
+        return -3;
+    }
+    k_qwen4_hc_gate_mean<<<(dim + 255) / 256, 256, 0, g_stream>>>(d_xn, d_gate, d_out, dim, n_hc, inv_hc);
+
+    if (cudaMemcpyAsync(h_mixed, d_out, (size_t)dim * sizeof(float), cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) {
+        return -4;
+    }
+    if (has_inj && h_inj != nullptr) {
+        if (cudaMemcpyAsync(h_inj, d_inj, (size_t)n_hc * sizeof(float), cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) {
+            return -4;
+        }
+    }
+    if (cudaStreamSynchronize(g_stream) != cudaSuccess) {
+        return -5;
+    }
+    return 0;
+}
 
 } // extern "C"

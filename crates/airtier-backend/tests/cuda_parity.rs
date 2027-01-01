@@ -1284,3 +1284,186 @@ mod gdp_sync_tests {
         eprintln!("OK: gdp_batch_snaps_parity nb={nb}");
     }
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn qwen4_hc_mix_parity() {
+    use airtier_backend::cuda::CudaBackend;
+    use airtier_backend::{ComputeBackend, CpuBackend};
+    use airtier_format::GgmlType;
+
+    let cuda = match CudaBackend::new(64 * 1024 * 1024) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let cpu = CpuBackend::new();
+    let dim = 256usize;
+    let n_hc = 4usize;
+    let hc_dim = dim * n_hc; // 1024
+    let lr = 256usize;
+    let eps = 1e-6f32;
+    let inv_hc = 1.0 / n_hc as f32;
+
+    let res_hc: Vec<f32> = (0..hc_dim)
+        .map(|i| ((i as f32) * 0.071).sin() * 1.4 + ((i as f32) * 0.019).cos() * 0.5)
+        .collect();
+    let norm_w: Vec<f32> = (0..hc_dim)
+        .map(|i| 0.8 + ((i as f32) * 0.033).sin() * 0.3)
+        .collect();
+
+    // down_inject: Q8_0 [hc_dim, lr + n_hc]
+    let rows_d = lr + n_hc;
+    let q8_blocks_per_row = hc_dim / 32;
+    let mut down = vec![0u8; rows_d * q8_blocks_per_row * 34];
+    for r in 0..rows_d {
+        for b in 0..q8_blocks_per_row {
+            let off = (r * q8_blocks_per_row + b) * 34;
+            let d = half::f16::from_f32(0.01 + ((r + b) % 5) as f32 * 0.005).to_le_bytes();
+            down[off..off + 2].copy_from_slice(&d);
+            for j in 0..32 {
+                down[off + 2 + j] = (((r * 13 + b * 7 + j * 11) % 31) as i8 - 15) as u8;
+            }
+        }
+    }
+
+    // up: Q6_K [lr=256, hc_dim] (1 super-block = 210 B/row) -> exercises specialized kernel!
+    let mut up_q6k = vec![0u8; hc_dim * 210];
+    for r in 0..hc_dim {
+        let off = r * 210;
+        let d = half::f16::from_f32(0.004 + (r % 7) as f32 * 0.001).to_le_bytes();
+        up_q6k[off + 208..off + 210].copy_from_slice(&d);
+        for j in 0..192 {
+            up_q6k[off + j] = ((r * 37 + j * 17 + 5) & 0xFF) as u8;
+        }
+        for j in 0..16 {
+            up_q6k[off + 192 + j] = (((r * 5 + j * 3) % 15) as i8 - 7) as u8;
+        }
+    }
+
+    // CPU reference
+    let mut xn = vec![0.0f32; hc_dim];
+    for c in 0..n_hc {
+        let s = c * dim;
+        let ss: f32 = res_hc[s..s + dim].iter().map(|&v| v * v).sum();
+        let inv = 1.0 / (ss / dim as f32 + eps).sqrt();
+        for i in 0..dim {
+            xn[s + i] = res_hc[s + i] * inv * norm_w[s + i];
+        }
+    }
+    let mut lo_inj = vec![0.0f32; rows_d];
+    cpu.matvec(&down, GgmlType::Q8_0, rows_d, hc_dim, &xn, &mut lo_inj).unwrap();
+    for v in &mut lo_inj {
+        *v *= inv_hc;
+    }
+    let ref_inj = lo_inj[lr..].to_vec();
+    let mut lo_silu = lo_inj[..lr].to_vec();
+    for v in &mut lo_silu {
+        *v = *v / (1.0 + (-*v).exp());
+    }
+    let mut gate = vec![0.0f32; hc_dim];
+    cpu.matvec(&up_q6k, GgmlType::Q6K, hc_dim, lr, &lo_silu, &mut gate).unwrap();
+    let mut ref_mixed = vec![0.0f32; dim];
+    for c in 0..n_hc {
+        let s = c * dim;
+        for i in 0..dim {
+            let g = 1.0 / (1.0 + (-gate[s + i]).exp());
+            ref_mixed[i] += xn[s + i] * g;
+        }
+    }
+    for v in &mut ref_mixed {
+        *v *= inv_hc;
+    }
+
+    // GPU fused call
+    let mut gpu_mixed = vec![0.0f32; dim];
+    let mut gpu_inj = vec![0.0f32; n_hc];
+    cuda.try_qwen4_hc_mix(
+        &res_hc,
+        &norm_w,
+        (&down, GgmlType::Q8_0),
+        (&up_q6k, GgmlType::Q6K),
+        dim,
+        n_hc,
+        lr,
+        eps,
+        &mut gpu_mixed,
+        Some(&mut gpu_inj),
+    )
+    .expect("CUDA try_qwen4_hc_mix returned None")
+    .expect("CUDA try_qwen4_hc_mix failed");
+
+    let max_m = ref_mixed
+        .iter()
+        .zip(gpu_mixed.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let max_i = ref_inj
+        .iter()
+        .zip(gpu_inj.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_m < 1e-4, "qwen4_hc_mix mixed max_err={max_m}");
+    assert!(max_i < 1e-4, "qwen4_hc_mix inj max_err={max_i}");
+
+    // Case 2: exact Qwen4-35B-A3B final head dimensions (dim=2048, n_hc=4, lr=256, Q8_0 down + Q8_0 up, no inject).
+    let dim2 = 2048usize;
+    let hc_dim2 = dim2 * n_hc; // 8192
+    let res2: Vec<f32> = (0..hc_dim2).map(|i| ((i as f32) * 0.031).sin() * 1.2).collect();
+    let nw2: Vec<f32> = (0..hc_dim2).map(|i| 1.0 + ((i as f32) * 0.017).cos() * 0.5).collect();
+    let mut down2 = vec![0u8; lr * (hc_dim2 / 32) * 34];
+    for r in 0..lr {
+        for b in 0..(hc_dim2 / 32) {
+            let off = (r * (hc_dim2 / 32) + b) * 34;
+            down2[off..off + 2].copy_from_slice(&half::f16::from_f32(0.003).to_le_bytes());
+            for j in 0..32 {
+                down2[off + 2 + j] = (((r * 11 + b * 5 + j * 7) % 29) as i8 - 14) as u8;
+            }
+        }
+    }
+    let mut up2 = vec![0u8; hc_dim2 * (lr / 32) * 34];
+    for r in 0..hc_dim2 {
+        for b in 0..(lr / 32) {
+            let off = (r * (lr / 32) + b) * 34;
+            up2[off..off + 2].copy_from_slice(&half::f16::from_f32(0.008).to_le_bytes());
+            for j in 0..32 {
+                up2[off + 2 + j] = (((r * 13 + b * 3 + j * 9) % 29) as i8 - 14) as u8;
+            }
+        }
+    }
+    let mut xn2 = vec![0.0f32; hc_dim2];
+    for c in 0..n_hc {
+        let s = c * dim2;
+        let ss: f32 = res2[s..s + dim2].iter().map(|&v| v * v).sum();
+        let inv = 1.0 / (ss / dim2 as f32 + eps).sqrt();
+        for i in 0..dim2 {
+            xn2[s + i] = res2[s + i] * inv * nw2[s + i];
+        }
+    }
+    let mut lo2 = vec![0.0f32; lr];
+    cpu.matvec(&down2, GgmlType::Q8_0, lr, hc_dim2, &xn2, &mut lo2).unwrap();
+    for v in &mut lo2 {
+        let s = *v * inv_hc;
+        *v = s / (1.0 + (-s).exp());
+    }
+    let mut g2 = vec![0.0f32; hc_dim2];
+    cpu.matvec(&up2, GgmlType::Q8_0, hc_dim2, lr, &lo2, &mut g2).unwrap();
+    let mut ref_m2 = vec![0.0f32; dim2];
+    for c in 0..n_hc {
+        let s = c * dim2;
+        for i in 0..dim2 {
+            ref_m2[i] += xn2[s + i] * (1.0 / (1.0 + (-g2[s + i]).exp()));
+        }
+    }
+    for v in &mut ref_m2 {
+        *v *= inv_hc;
+    }
+    let mut gpu_m2 = vec![0.0f32; dim2];
+    cuda.try_qwen4_hc_mix(
+        &res2, &nw2, (&down2, GgmlType::Q8_0), (&up2, GgmlType::Q8_0),
+        dim2, n_hc, lr, eps, &mut gpu_m2, None,
+    )
+    .expect("case 2 None")
+    .expect("case 2 Err");
+    let max_m2 = ref_m2.iter().zip(gpu_m2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_m2 < 1e-4, "qwen4_hc_mix case2 (dim=2048 Q8_0) max_err={max_m2}");
+}

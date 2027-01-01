@@ -97,6 +97,23 @@ unsafe extern "C" {
         rows: i32,
         cols: i32,
     ) -> i32;
+    fn airtier_cuda_qwen4_hc_mix_dev(
+        d_norm_w: *const c_void,
+        d_down_w: *const c_void,
+        ty_down: i32,
+        d_up_w: *const c_void,
+        ty_up: i32,
+        d_res_buf: *mut c_void,
+        d_work_buf: *mut c_void,
+        h_res_hc: *const f32,
+        h_mixed: *mut f32,
+        h_inj: *mut f32,
+        dim: i32,
+        n_hc: i32,
+        lr: i32,
+        has_inj: i32,
+        eps: f32,
+    ) -> i32;
     fn airtier_cuda_gdp_step_dev(
         d_q_w: *const c_void, ty_q: i32,
         d_k_w: *const c_void, ty_k: i32,
@@ -1355,6 +1372,24 @@ impl ComputeBackend for CudaBackend {
         )
     }
 
+    fn try_qwen4_hc_mix(
+        &self,
+        res_hc: &[f32],
+        norm_w: &[f32],
+        down_w: (&[u8], GgmlType),
+        up_w: (&[u8], GgmlType),
+        dim: usize,
+        n_hc: usize,
+        lr: usize,
+        eps: f32,
+        mixed_out: &mut [f32],
+        inj_out: Option<&mut [f32]>,
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_qwen4_hc_mix(
+            self, res_hc, norm_w, down_w, up_w, dim, n_hc, lr, eps, mixed_out, inj_out,
+        )
+    }
+
     fn sync_gdp_state_from_host(&self, ssm_state: &[f32], conv_state: &[f32]) -> bool {
         let mut cache = match self.cache.lock() {
             Ok(c) => c,
@@ -1404,6 +1439,83 @@ impl CudaBackend {
 
     pub fn budget_bytes_for_log(&self) -> usize {
         self.cache.lock().map(|c| c.budget_bytes).unwrap_or(0)
+    }
+
+    fn try_qwen4_hc_mix(
+        &self,
+        res_hc: &[f32],
+        norm_w: &[f32],
+        down_w: (&[u8], GgmlType),
+        up_w: (&[u8], GgmlType),
+        dim: usize,
+        n_hc: usize,
+        lr: usize,
+        eps: f32,
+        mixed_out: &mut [f32],
+        inj_out: Option<&mut [f32]>,
+    ) -> Option<Result<(), BackendError>> {
+        if self.trunk_cpu.load(Ordering::Relaxed) {
+            return None;
+        }
+        let ty_down = ggml_to_cuda_ty(down_w.1)?;
+        let ty_up = ggml_to_cuda_ty(up_w.1)?;
+        let hc_dim = dim * n_hc;
+        let has_inj = inj_out.is_some();
+        let rows_d = if has_inj { lr + n_hc } else { lr };
+        if res_hc.len() != hc_dim || norm_w.len() != hc_dim || mixed_out.len() != dim {
+            return Some(Err(BackendError::ShapeMismatch {
+                expected: hc_dim,
+                got: res_hc.len(),
+            }));
+        }
+        if let Some(ref inj) = inj_out {
+            if inj.len() != n_hc {
+                return Some(Err(BackendError::ShapeMismatch {
+                    expected: n_hc,
+                    got: inj.len(),
+                }));
+            }
+        }
+        let norm_bytes = unsafe {
+            std::slice::from_raw_parts(norm_w.as_ptr() as *const u8, norm_w.len() * 4)
+        };
+        let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
+        let mut cache = self.cache.lock().ok()?;
+        let d_norm = cache.get_or_upload(norm_bytes)?;
+        let d_down = cache.get_or_upload(down_w.0)?;
+        let d_up = cache.get_or_upload(up_w.0)?;
+        let res_bytes = hc_dim * 4;
+        let work_bytes = (2 * hc_dim + rows_d + dim + n_hc) * 4;
+        let (d_res, d_work) = cache.ensure_scratch(res_bytes, work_bytes)?;
+        let inj_ptr = match inj_out {
+            Some(s) => s.as_mut_ptr(),
+            None => std::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            airtier_cuda_qwen4_hc_mix_dev(
+                d_norm,
+                d_down,
+                ty_down,
+                d_up,
+                ty_up,
+                d_res,
+                d_work,
+                res_hc.as_ptr(),
+                mixed_out.as_mut_ptr(),
+                inj_ptr,
+                dim as i32,
+                n_hc as i32,
+                lr as i32,
+                if has_inj { 1 } else { 0 },
+                eps,
+            )
+        };
+        if rc == 0 {
+            Some(Ok(()))
+        } else {
+            eprintln!("[airtier:CUDA] airtier_cuda_qwen4_hc_mix_dev failed (rc={rc}), falling back");
+            None
+        }
     }
 
     /// Returns true if `weight` is already resident in VRAM (never uploads or evicts).

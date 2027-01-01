@@ -739,6 +739,25 @@ pub trait ComputeBackend: Send + Sync {
         None
     }
 
+    /// Fused `qwen4exp` Hyper-Connections mixer (grouped RMSNorm -> down_inject -> scale+SiLU -> up -> sigmoid+mean).
+    /// Returns `None` on CPU backend so callers fall back to the exact reference path.
+    #[allow(clippy::too_many_arguments)]
+    fn try_qwen4_hc_mix(
+        &self,
+        _res_hc: &[f32],
+        _norm_w: &[f32],
+        _down_w: (&[u8], GgmlType),
+        _up_w: (&[u8], GgmlType),
+        _dim: usize,
+        _n_hc: usize,
+        _lr: usize,
+        _eps: f32,
+        _mixed_out: &mut [f32],
+        _inj_out: Option<&mut [f32]>,
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
     /// Upload a full layer's weight slices to VRAM (CUDA only). Returns true on success.
     fn upload_layer(&self, _layer: &str, _tensors: &[(String, &[u8], GgmlType)]) -> bool {
         false

@@ -694,6 +694,44 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         down: Option<TensorSlice<'a>>,
         up: TensorSlice<'a>,
         inj_w: Option<TensorSlice<'a>>,
+        mut inj_out: Option<&mut [f32]>,
+    ) -> Result<(), EngineError> {
+        let dim = self.qcfg.dim;
+        let hc = self.qcfg.n_hc;
+        let lr = self.qcfg.hc_low_rank;
+        let eps = self.qcfg.rms_norm_eps;
+
+        // Fast fused CUDA path: 1 H2D + 1 D2H sync (vs 2 syncs + CPU norms/activations)
+        // plus specialized Q6_K cols=256 kernel with 100% warp lane utilization.
+        let fused_down = if inj_out.is_some() { di } else { down };
+        if let Some(d_w) = fused_down {
+            if let Some(res) = self.backend.try_qwen4_hc_mix(
+                res_hc,
+                norm_w,
+                (d_w.data, d_w.ty),
+                (up.data, up.ty),
+                dim,
+                hc,
+                lr,
+                eps,
+                &mut self.sc_hc_mixed,
+                inj_out.as_deref_mut(),
+            ) {
+                return res.map_err(|e| EngineError::Backend(e.to_string()));
+            }
+        }
+
+        self.hc_mix_fallback(res_hc, norm_w, di, down, up, inj_w, inj_out)
+    }
+
+    fn hc_mix_fallback(
+        &mut self,
+        res_hc: &[f32],
+        norm_w: &[f32],
+        di: Option<TensorSlice<'a>>,
+        down: Option<TensorSlice<'a>>,
+        up: TensorSlice<'a>,
+        inj_w: Option<TensorSlice<'a>>,
         inj_out: Option<&mut [f32]>,
     ) -> Result<(), EngineError> {
         let dim = self.qcfg.dim;
