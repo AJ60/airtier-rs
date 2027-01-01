@@ -114,6 +114,24 @@ unsafe extern "C" {
         has_inj: i32,
         eps: f32,
     ) -> i32;
+    fn airtier_cuda_qwen4_moe_pinned_dev(
+        d_sg: *const c_void, ty_sg: i32,
+        d_su: *const c_void, ty_su: i32,
+        d_sd: *const c_void, ty_sd: i32,
+        sh_ffn: i32,
+        d_g_ptrs: *const *const c_void,
+        d_u_ptrs: *const *const c_void,
+        d_d_ptrs: *const *const c_void,
+        ty_g: i32, ty_u: i32, ty_d: i32,
+        n_gpu: i32,
+        dim: i32,
+        exp_ffn: i32,
+        d_x_buf: *mut c_void,
+        d_work_buf: *mut c_void,
+        h_cur: *const f32,
+        h_sh_out: *mut f32,
+        h_gpu_outs: *mut f32,
+    ) -> i32;
     fn airtier_cuda_gdp_step_dev(
         d_q_w: *const c_void, ty_q: i32,
         d_k_w: *const c_void, ty_k: i32,
@@ -1390,6 +1408,23 @@ impl ComputeBackend for CudaBackend {
         )
     }
 
+    fn try_qwen4_moe_pinned(
+        &self,
+        shared: Option<(&[u8], GgmlType, &[u8], GgmlType, &[u8], GgmlType, usize, &mut [f32])>,
+        experts: &[(&[u8], &[u8], &[u8])],
+        ty_g: GgmlType,
+        ty_u: GgmlType,
+        ty_d: GgmlType,
+        dim: usize,
+        exp_ffn: usize,
+        cur: &[f32],
+        gpu_outs: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        CudaBackend::try_qwen4_moe_pinned(
+            self, shared, experts, ty_g, ty_u, ty_d, dim, exp_ffn, cur, gpu_outs,
+        )
+    }
+
     fn sync_gdp_state_from_host(&self, ssm_state: &[f32], conv_state: &[f32]) -> bool {
         let mut cache = match self.cache.lock() {
             Ok(c) => c,
@@ -1514,6 +1549,74 @@ impl CudaBackend {
             Some(Ok(()))
         } else {
             eprintln!("[airtier:CUDA] airtier_cuda_qwen4_hc_mix_dev failed (rc={rc}), falling back");
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_qwen4_moe_pinned(
+        &self,
+        shared: Option<(&[u8], GgmlType, &[u8], GgmlType, &[u8], GgmlType, usize, &mut [f32])>,
+        experts: &[(&[u8], &[u8], &[u8])],
+        ty_g: GgmlType,
+        ty_u: GgmlType,
+        ty_d: GgmlType,
+        dim: usize,
+        exp_ffn: usize,
+        cur: &[f32],
+        gpu_outs: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        if self.trunk_cpu.load(Ordering::Relaxed) || experts.len() > 16 {
+            return None;
+        }
+        let ty_gc = ggml_to_cuda_ty(ty_g)?;
+        let ty_uc = ggml_to_cuda_ty(ty_u)?;
+        let ty_dc = ggml_to_cuda_ty(ty_d)?;
+        let _stream_guard = GLOBAL_STREAM_LOCK.lock().ok()?;
+        let mut cache = self.cache.lock().ok()?;
+
+        let (d_sg, ty_sg, d_su, ty_su, d_sd, ty_sd, sh_ffn, h_sh_ptr) = match shared {
+            Some((sg, sgt, su, sut, sd, sdt, sf, sh_out)) => {
+                let sgc = ggml_to_cuda_ty(sgt)?;
+                let suc = ggml_to_cuda_ty(sut)?;
+                let sdc = ggml_to_cuda_ty(sdt)?;
+                let p_sg = cache.get_or_upload(sg)?;
+                let p_su = cache.get_or_upload(su)?;
+                let p_sd = cache.get_or_upload(sd)?;
+                (p_sg as *const c_void, sgc, p_su as *const c_void, suc, p_sd as *const c_void, sdc, sf, sh_out.as_mut_ptr())
+            }
+            None => (std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), 0, 0, std::ptr::null_mut()),
+        };
+
+        let mut g_ptrs = [std::ptr::null::<c_void>(); 16];
+        let mut u_ptrs = [std::ptr::null::<c_void>(); 16];
+        let mut d_ptrs = [std::ptr::null::<c_void>(); 16];
+        for (i, &(gb, ub, db)) in experts.iter().enumerate() {
+            // Experts are strictly pre-pinned; never trigger uploads/evictions here.
+            let (pg, _) = cache.weights.get(&(gb.as_ptr() as usize))?;
+            let (pu, _) = cache.weights.get(&(ub.as_ptr() as usize))?;
+            let (pd, _) = cache.weights.get(&(db.as_ptr() as usize))?;
+            g_ptrs[i] = pg.0 as *const c_void;
+            u_ptrs[i] = pu.0 as *const c_void;
+            d_ptrs[i] = pd.0 as *const c_void;
+        }
+        let max_ffn = sh_ffn.max(exp_ffn);
+        let x_bytes = dim * 4;
+        let work_bytes = (2 * max_ffn + if sh_ffn > 0 { dim } else { 0 } + experts.len() * dim) * 4;
+        let (d_x, d_work) = cache.ensure_scratch(x_bytes, work_bytes)?;
+        let h_gpu_ptr = if experts.is_empty() { std::ptr::null_mut() } else { gpu_outs.as_mut_ptr() };
+        let rc = unsafe {
+            airtier_cuda_qwen4_moe_pinned_dev(
+                d_sg, ty_sg, d_su, ty_su, d_sd, ty_sd, sh_ffn as i32,
+                g_ptrs.as_ptr(), u_ptrs.as_ptr(), d_ptrs.as_ptr(),
+                ty_gc, ty_uc, ty_dc,
+                experts.len() as i32, dim as i32, exp_ffn as i32,
+                d_x, d_work, cur.as_ptr(), h_sh_ptr, h_gpu_ptr,
+            )
+        };
+        if rc == 0 {
+            Some(Ok(()))
+        } else {
             None
         }
     }

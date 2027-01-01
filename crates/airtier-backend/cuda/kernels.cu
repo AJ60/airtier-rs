@@ -4233,4 +4233,78 @@ int airtier_cuda_qwen4_hc_mix_dev(
     return 0;
 }
 
+// ============================================================================
+// Batched SwiGLU shared + VRAM-pinned routed experts for qwen4exp.
+// Launches ALL pinned experts + shared expert in ONE H2D + ONE D2H sync!
+// ============================================================================
+
+__global__ void k_qwen4_swiglu_inplace(float* __restrict__ g, const float* __restrict__ u, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float gv = g[i];
+        g[i] = (gv / (1.0f + expf(-gv))) * u[i];
+    }
+}
+
+int airtier_cuda_qwen4_moe_pinned_dev(
+    const void* d_sg, int ty_sg,
+    const void* d_su, int ty_su,
+    const void* d_sd, int ty_sd,
+    int sh_ffn,
+    const void* const* d_g_ptrs,
+    const void* const* d_u_ptrs,
+    const void* const* d_d_ptrs,
+    int ty_g, int ty_u, int ty_d,
+    int n_gpu,
+    int dim,
+    int exp_ffn,
+    void* d_x_buf,
+    void* d_work_buf,
+    const float* h_cur,
+    float* h_sh_out,
+    float* h_gpu_outs
+) {
+    if (n_gpu > 16) return -1;
+    float* d_x = (float*)d_x_buf;
+    int max_ffn = sh_ffn > exp_ffn ? sh_ffn : exp_ffn;
+    // Layout of d_work_buf: [g (max_ffn) | u (max_ffn) | sh_out (dim) | gpu_outs (n_gpu * dim)]
+    float* d_g = (float*)d_work_buf;
+    float* d_u = d_g + max_ffn;
+    float* d_sh_out = d_u + max_ffn;
+    float* d_gpu_outs = d_sh_out + (sh_ffn > 0 ? dim : 0);
+
+    if (cudaMemcpyAsync(d_x, h_cur, (size_t)dim * sizeof(float), cudaMemcpyHostToDevice, g_stream) != cudaSuccess) {
+        return -1;
+    }
+
+    if (sh_ffn > 0 && d_sg != nullptr && d_su != nullptr && d_sd != nullptr) {
+        if (airtier_cuda_matvec_dev_no_host(d_sg, ty_sg, d_x, d_g, sh_ffn, dim) != 0) return -2;
+        if (airtier_cuda_matvec_dev_no_host(d_su, ty_su, d_x, d_u, sh_ffn, dim) != 0) return -2;
+        k_qwen4_swiglu_inplace<<<(sh_ffn + 255) / 256, 256, 0, g_stream>>>(d_g, d_u, sh_ffn);
+        if (airtier_cuda_matvec_dev_no_host(d_sd, ty_sd, d_g, d_sh_out, dim, sh_ffn) != 0) return -2;
+    }
+
+    for (int j = 0; j < n_gpu; ++j) {
+        if (airtier_cuda_matvec_dev_no_host(d_g_ptrs[j], ty_g, d_x, d_g, exp_ffn, dim) != 0) return -3;
+        if (airtier_cuda_matvec_dev_no_host(d_u_ptrs[j], ty_u, d_x, d_u, exp_ffn, dim) != 0) return -3;
+        k_qwen4_swiglu_inplace<<<(exp_ffn + 255) / 256, 256, 0, g_stream>>>(d_g, d_u, exp_ffn);
+        if (airtier_cuda_matvec_dev_no_host(d_d_ptrs[j], ty_d, d_g, d_gpu_outs + (size_t)j * dim, dim, exp_ffn) != 0) return -3;
+    }
+
+    if (sh_ffn > 0 && h_sh_out != nullptr) {
+        if (cudaMemcpyAsync(h_sh_out, d_sh_out, (size_t)dim * sizeof(float), cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) {
+            return -4;
+        }
+    }
+    if (n_gpu > 0 && h_gpu_outs != nullptr) {
+        if (cudaMemcpyAsync(h_gpu_outs, d_gpu_outs, (size_t)n_gpu * dim * sizeof(float), cudaMemcpyDeviceToHost, g_stream) != cudaSuccess) {
+            return -4;
+        }
+    }
+    if (cudaStreamSynchronize(g_stream) != cudaSuccess) {
+        return -5;
+    }
+    return 0;
+}
+
 } // extern "C"

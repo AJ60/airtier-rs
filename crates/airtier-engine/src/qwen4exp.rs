@@ -406,6 +406,13 @@ pub struct Qwen4ExpEngine<'a, B: ComputeBackend> {
     sc_hc_lo: Vec<f32>,
     sc_hc_gate: Vec<f32>,
     sc_hc_mixed: Vec<f32>,
+    // Hot-expert VRAM pinning state (populated after trunk warms up on token 0).
+    exp_heat: Vec<Vec<u32>>,
+    exp_pinned: Vec<Vec<bool>>,
+    exp_pin_hits: u64,
+    exp_pin_total: u64,
+    exp_pinned_count: usize,
+    tokens_seen: usize,
 }
 
 impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
@@ -629,6 +636,12 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             sc_hc_lo: vec![0.0f32; hc_lr + n_hc],
             sc_hc_gate: vec![0.0f32; hc_dim],
             sc_hc_mixed: vec![0.0f32; dim],
+            exp_heat: vec![vec![0u32; n_exp]; n_layers],
+            exp_pinned: vec![vec![false; n_exp]; n_layers],
+            exp_pin_hits: 0,
+            exp_pin_total: 0,
+            exp_pinned_count: 0,
+            tokens_seen: 0,
         })
     }
 
@@ -1254,90 +1267,167 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
         let sh_down = lc.sh_down;
         let sh_gate_inp = lc.sh_gate_inp;
 
-        // Overlap shared expert (CUDA cached Q8_0) with 16-thread row-split CPU routed experts!
+        // Partition active experts into VRAM-pinned (GPU) vs CPU, and promote hot experts
+        // once token 0 has finished uploading the 2.01 GiB trunk.
+        let mut cpu_slots = [0usize; 16];
+        let mut gpu_slots = [0usize; 16];
+        let mut n_cpu = 0usize;
+        let mut n_gpu = 0usize;
+        let can_pin = self.tokens_seen >= 1 && std::env::var("AIRTIER_Q4_PIN").as_deref() != Ok("0");
+        let exp_bytes = gs + us + ds;
+        const VRAM_RESERVE: usize = 256 * 1024 * 1024;
+        for slot in 0..tk {
+            let eid = top[slot].0;
+            self.exp_pin_total += 1;
+            let h = self.exp_heat[layer][eid].saturating_add(1);
+            self.exp_heat[layer][eid] = h;
+            let mut pinned = self.exp_pinned[layer][eid];
+            if !pinned && can_pin && h >= 2 && self.backend.remaining_vram_bytes() >= exp_bytes + VRAM_RESERVE {
+                let g_ok = self.backend.cache_weight_if_fits(&gb[eid * gs..(eid + 1) * gs]);
+                let u_ok = g_ok && self.backend.cache_weight_if_fits(&ub[eid * us..(eid + 1) * us]);
+                let d_ok = u_ok && self.backend.cache_weight_if_fits(&db[eid * ds..(eid + 1) * ds]);
+                if d_ok {
+                    self.exp_pinned[layer][eid] = true;
+                    self.exp_pinned_count += 1;
+                    pinned = true;
+                } else {
+                    if g_ok {
+                        self.backend.free_weight(&gb[eid * gs..(eid + 1) * gs]);
+                    }
+                    if u_ok {
+                        self.backend.free_weight(&ub[eid * us..(eid + 1) * us]);
+                    }
+                }
+            }
+            if pinned {
+                self.exp_pin_hits += 1;
+                gpu_slots[n_gpu] = slot;
+                n_gpu += 1;
+            } else {
+                cpu_slots[n_cpu] = slot;
+                n_cpu += 1;
+            }
+        }
+        let cpu_slots = &cpu_slots[..n_cpu];
+        let gpu_slots = &gpu_slots[..n_gpu];
+
+        // Overlap shared expert + VRAM-pinned routed experts (CUDA) with CPU routed experts!
         let ((), sh_out) = rayon::join(
             || {
-                // Phase 1: fused gate+up+SiLU split into 2 row chunks per expert (16 tasks on 16 threads).
+                if n_cpu == 0 {
+                    return;
+                }
+                // Phase 1: fused gate+up+SiLU split into 2 row chunks per CPU expert (up to 16 tasks).
                 let gu_chunk = (exp_ffn / 2).max(64);
-                exp_inter
-                    .par_chunks_mut(gu_chunk)
-                    .enumerate()
-                    .for_each(|(ti, dst)| {
-                        let chunks_per_exp = (exp_ffn + gu_chunk - 1) / gu_chunk;
-                        let slot = ti / chunks_per_exp;
-                        let c_idx = ti % chunks_per_exp;
-                        let r0 = c_idx * gu_chunk;
-                        let nr = dst.len();
-                        let eid = top[slot].0;
-                        let g_slice = &gb[eid * gs + r0 * g_row_bytes..eid * gs + (r0 + nr) * g_row_bytes];
-                        let u_slice = &ub[eid * us + r0 * u_row_bytes..eid * us + (r0 + nr) * u_row_bytes];
-                        let mut u_buf = [0.0f32; 512];
-                        let _ = airtier_backend::matvec_q8k_serial(g_slice, gt, nr, dim, cur, q8k_cur, dst);
-                        if nr <= u_buf.len() {
-                            let u_dst = &mut u_buf[..nr];
-                            let _ = airtier_backend::matvec_q8k_serial(u_slice, ut, nr, dim, cur, q8k_cur, u_dst);
-                            for i in 0..nr {
-                                dst[i] = silu(dst[i]) * u_dst[i];
-                            }
-                        } else {
-                            let mut uv = vec![0.0f32; nr];
-                            let _ = airtier_backend::matvec_q8k_serial(u_slice, ut, nr, dim, cur, q8k_cur, &mut uv);
-                            for i in 0..nr {
-                                dst[i] = silu(dst[i]) * uv[i];
-                            }
-                        }
-                    });
+                let chunks_per_exp = (exp_ffn + gu_chunk - 1) / gu_chunk;
+                let inter_ptr = exp_inter.as_mut_ptr() as usize;
+                let q8_ptrs: Vec<usize> = q8k_exp.iter_mut().map(|q| q as *mut iq_quants::Q8KRow as usize).collect();
 
-                // Quantize each expert's intermediate activation to Q8_K once.
-                q8k_exp
-                    .par_iter_mut()
-                    .enumerate()
-                    .for_each(|(slot, qrow)| {
-                        iq_quants::quantize_row_q8_k_into(
-                            &exp_inter[slot * exp_ffn..(slot + 1) * exp_ffn],
-                            qrow,
-                        );
-                    });
-
-                // Phase 2: down projection split into 2 row chunks per expert (16 tasks on 16 threads).
-                let dn_chunk = (dim / 2).max(128);
-                exp_outs
-                    .par_chunks_mut(dn_chunk)
-                    .enumerate()
-                    .for_each(|(ti, dst)| {
-                        let chunks_per_exp = (dim + dn_chunk - 1) / dn_chunk;
-                        let slot = ti / chunks_per_exp;
-                        let c_idx = ti % chunks_per_exp;
-                        let r0 = c_idx * dn_chunk;
-                        let nr = dst.len();
-                        let eid = top[slot].0;
-                        let d_slice = &db[eid * ds + r0 * d_row_bytes..eid * ds + (r0 + nr) * d_row_bytes];
-                        let x_inter = &exp_inter[slot * exp_ffn..(slot + 1) * exp_ffn];
-                        let _ = airtier_backend::matvec_q8k_serial(
-                            d_slice,
-                            dt,
+                let n_gu_tasks = n_cpu * chunks_per_exp;
+                (0..n_gu_tasks).into_par_iter().for_each(|ti| {
+                    let ci = ti / chunks_per_exp;
+                    let c_idx = ti % chunks_per_exp;
+                    let slot = cpu_slots[ci];
+                    let eid = top[slot].0;
+                    let r0 = c_idx * gu_chunk;
+                    let nr = gu_chunk.min(exp_ffn - r0);
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (inter_ptr as *mut f32).add(slot * exp_ffn + r0),
                             nr,
-                            exp_ffn,
-                            x_inter,
-                            &q8k_exp[slot],
-                            dst,
-                        );
-                    });
-            },
-            || -> Vec<f32> {
-                let mut sh = vec![0.0f32; dim];
-                if let (Some(sg), Some(su), Some(sd)) = (sh_gate, sh_up, sh_down) {
-                    let mut g = vec![0.0f32; sh_ffn];
-                    let mut u = vec![0.0f32; sh_ffn];
-                    let mut ops: [(&[u8], GgmlType, usize, &mut [f32]); 2] = [
-                        (sg.data, sg.ty, sh_ffn, &mut g),
-                        (su.data, su.ty, sh_ffn, &mut u),
-                    ];
-                    let _ = self.backend.matvec_batch_same_x(cur, &mut ops);
-                    for i in 0..sh_ffn {
-                        g[i] = silu(g[i]) * u[i];
+                        )
+                    };
+                    let g_slice = &gb[eid * gs + r0 * g_row_bytes..eid * gs + (r0 + nr) * g_row_bytes];
+                    let u_slice = &ub[eid * us + r0 * u_row_bytes..eid * us + (r0 + nr) * u_row_bytes];
+                    let mut u_buf = [0.0f32; 512];
+                    let _ = airtier_backend::matvec_q8k_serial(g_slice, gt, nr, dim, cur, q8k_cur, dst);
+                    if nr <= u_buf.len() {
+                        let u_dst = &mut u_buf[..nr];
+                        let _ = airtier_backend::matvec_q8k_serial(u_slice, ut, nr, dim, cur, q8k_cur, u_dst);
+                        for i in 0..nr {
+                            dst[i] = silu(dst[i]) * u_dst[i];
+                        }
+                    } else {
+                        let mut uv = vec![0.0f32; nr];
+                        let _ = airtier_backend::matvec_q8k_serial(u_slice, ut, nr, dim, cur, q8k_cur, &mut uv);
+                        for i in 0..nr {
+                            dst[i] = silu(dst[i]) * uv[i];
+                        }
                     }
-                    let _ = self.backend.matvec(sd.data, sd.ty, dim, sh_ffn, &g, &mut sh);
+                });
+
+                // Quantize each CPU expert's intermediate activation to Q8_K once.
+                cpu_slots.par_iter().for_each(|&slot| {
+                    let x_inter = unsafe {
+                        std::slice::from_raw_parts(
+                            (inter_ptr as *const f32).add(slot * exp_ffn),
+                            exp_ffn,
+                        )
+                    };
+                    let qrow = unsafe { &mut *(q8_ptrs[slot] as *mut iq_quants::Q8KRow) };
+                    iq_quants::quantize_row_q8_k_into(x_inter, qrow);
+                });
+
+                // Phase 2: down projection split into 2 row chunks per CPU expert.
+                let dn_chunk = (dim / 2).max(128);
+                let dn_chunks_per_exp = (dim + dn_chunk - 1) / dn_chunk;
+                let outs_ptr = exp_outs.as_mut_ptr() as usize;
+                let n_dn_tasks = n_cpu * dn_chunks_per_exp;
+                (0..n_dn_tasks).into_par_iter().for_each(|ti| {
+                    let ci = ti / dn_chunks_per_exp;
+                    let c_idx = ti % dn_chunks_per_exp;
+                    let slot = cpu_slots[ci];
+                    let eid = top[slot].0;
+                    let r0 = c_idx * dn_chunk;
+                    let nr = dn_chunk.min(dim - r0);
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (outs_ptr as *mut f32).add(slot * dim + r0),
+                            nr,
+                        )
+                    };
+                    let x_inter = unsafe {
+                        std::slice::from_raw_parts(
+                            (inter_ptr as *const f32).add(slot * exp_ffn),
+                            exp_ffn,
+                        )
+                    };
+                    let qrow = unsafe { &*(q8_ptrs[slot] as *const iq_quants::Q8KRow) };
+                    let d_slice = &db[eid * ds + r0 * d_row_bytes..eid * ds + (r0 + nr) * d_row_bytes];
+                    let _ = airtier_backend::matvec_q8k_serial(d_slice, dt, nr, exp_ffn, x_inter, qrow, dst);
+                });
+            },
+            || -> (Vec<f32>, Vec<(usize, Vec<f32>)>) {
+                let mut sh = vec![0.0f32; dim];
+                let mut gpu_exp_slices: Vec<(&[u8], &[u8], &[u8])> = Vec::with_capacity(n_gpu);
+                for &slot in gpu_slots {
+                    let eid = top[slot].0;
+                    gpu_exp_slices.push((
+                        &gb[eid * gs..(eid + 1) * gs],
+                        &ub[eid * us..(eid + 1) * us],
+                        &db[eid * ds..(eid + 1) * ds],
+                    ));
+                }
+                let mut gpu_flat = vec![0.0f32; n_gpu * dim];
+                let shared_arg = match (sh_gate, sh_up, sh_down) {
+                    (Some(sg), Some(su), Some(sd)) => {
+                        Some((sg.data, sg.ty, su.data, su.ty, sd.data, sd.ty, sh_ffn, sh.as_mut_slice()))
+                    }
+                    _ => None,
+                };
+                let fused_ok = matches!(
+                    self.backend.try_qwen4_moe_pinned(
+                        shared_arg,
+                        &gpu_exp_slices,
+                        gt, ut, dt,
+                        dim, exp_ffn,
+                        cur,
+                        &mut gpu_flat,
+                    ),
+                    Some(Ok(()))
+                );
+                let mut gpu_res = Vec::with_capacity(n_gpu);
+                if fused_ok {
                     if let Some(sgi) = sh_gate_inp {
                         let mut sgv = [0.0f32; 1];
                         let _ = self.cpu.matvec(sgi.data, sgi.ty, 1, dim, cur, &mut sgv);
@@ -1346,11 +1436,53 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                             *v *= g_s;
                         }
                     }
+                    for (j, &slot) in gpu_slots.iter().enumerate() {
+                        gpu_res.push((slot, gpu_flat[j * dim..(j + 1) * dim].to_vec()));
+                    }
+                } else {
+                    if let (Some(sg), Some(su), Some(sd)) = (sh_gate, sh_up, sh_down) {
+                        let mut g = vec![0.0f32; sh_ffn];
+                        let mut u = vec![0.0f32; sh_ffn];
+                        let mut ops: [(&[u8], GgmlType, usize, &mut [f32]); 2] = [
+                            (sg.data, sg.ty, sh_ffn, &mut g),
+                            (su.data, su.ty, sh_ffn, &mut u),
+                        ];
+                        let _ = self.backend.matvec_batch_same_x(cur, &mut ops);
+                        for i in 0..sh_ffn {
+                            g[i] = silu(g[i]) * u[i];
+                        }
+                        let _ = self.backend.matvec(sd.data, sd.ty, dim, sh_ffn, &g, &mut sh);
+                        if let Some(sgi) = sh_gate_inp {
+                            let mut sgv = [0.0f32; 1];
+                            let _ = self.cpu.matvec(sgi.data, sgi.ty, 1, dim, cur, &mut sgv);
+                            let g_s = sigmoid(sgv[0]);
+                            for v in &mut sh {
+                                *v *= g_s;
+                            }
+                        }
+                    }
+                    for &(g_slice, u_slice, d_slice) in &gpu_exp_slices {
+                        let mut g = vec![0.0f32; exp_ffn];
+                        let mut u = vec![0.0f32; exp_ffn];
+                        let mut eo = vec![0.0f32; dim];
+                        let _ = airtier_backend::matvec_q8k_serial(g_slice, gt, exp_ffn, dim, cur, q8k_cur, &mut g);
+                        let _ = airtier_backend::matvec_q8k_serial(u_slice, ut, exp_ffn, dim, cur, q8k_cur, &mut u);
+                        for i in 0..exp_ffn {
+                            g[i] = silu(g[i]) * u[i];
+                        }
+                        let _ = airtier_backend::matvec_serial(d_slice, dt, dim, exp_ffn, &g, &mut eo);
+                        let slot = gpu_slots[gpu_res.len()];
+                        gpu_res.push((slot, eo));
+                    }
                 }
-                sh
+                (sh, gpu_res)
             },
         );
 
+        let (sh_out, gpu_res) = sh_out;
+        for (slot, eo) in gpu_res {
+            exp_outs[slot * dim..(slot + 1) * dim].copy_from_slice(&eo);
+        }
         out.copy_from_slice(&sh_out);
         for (slot, &(_, w)) in top[..tk].iter().enumerate() {
             let eo = &exp_outs[slot * dim..(slot + 1) * dim];
@@ -1459,8 +1591,13 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         if let Some(t) = t { ns_lm += t.elapsed().as_nanos(); }
         if let Some(t) = t_all {
+            let hit_pct = if self.exp_pin_total > 0 {
+                100.0 * self.exp_pin_hits as f64 / self.exp_pin_total as f64
+            } else {
+                0.0
+            };
             eprintln!(
-                "[q4-prof pos={pos}] tot={:.1}ms ple={:.1} hc={:.1} gdn={:.1} qsa={:.1} moe={:.1} lm={:.1}",
+                "[q4-prof pos={pos}] tot={:.1}ms ple={:.1} hc={:.1} gdn={:.1} qsa={:.1} moe={:.1} lm={:.1} pin={} ({:.1}%)",
                 t.elapsed().as_secs_f64() * 1e3,
                 ns_ple as f64 / 1e6,
                 ns_hc as f64 / 1e6,
@@ -1468,8 +1605,11 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
                 ns_qsa as f64 / 1e6,
                 ns_moe as f64 / 1e6,
                 ns_lm as f64 / 1e6,
+                self.exp_pinned_count,
+                hit_pct,
             );
         }
+        self.tokens_seen += 1;
         Ok(logits)
     }
 }

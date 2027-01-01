@@ -758,6 +758,23 @@ pub trait ComputeBackend: Send + Sync {
         None
     }
 
+    /// Batched single-sync CUDA launcher for `qwen4exp` shared + VRAM-pinned SwiGLU experts.
+    #[allow(clippy::too_many_arguments)]
+    fn try_qwen4_moe_pinned(
+        &self,
+        _shared: Option<(&[u8], GgmlType, &[u8], GgmlType, &[u8], GgmlType, usize, &mut [f32])>,
+        _experts: &[(&[u8], &[u8], &[u8])],
+        _ty_g: GgmlType,
+        _ty_u: GgmlType,
+        _ty_d: GgmlType,
+        _dim: usize,
+        _exp_ffn: usize,
+        _cur: &[f32],
+        _gpu_outs: &mut [f32],
+    ) -> Option<Result<(), BackendError>> {
+        None
+    }
+
     /// Upload a full layer's weight slices to VRAM (CUDA only). Returns true on success.
     fn upload_layer(&self, _layer: &str, _tensors: &[(String, &[u8], GgmlType)]) -> bool {
         false
