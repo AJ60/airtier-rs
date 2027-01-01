@@ -1323,6 +1323,7 @@ impl<'a, B: ComputeBackend> Qwen35Engine<'a, B> {
                 vec![EngineSnapshot {
                     ssm_states: self.ssm_states.clone(),
                     conv_states: self.conv_states.clone(),
+                    extra: None,
                 }]
             } else {
                 Vec::new()
@@ -1393,6 +1394,7 @@ impl<'a, B: ComputeBackend> Qwen35Engine<'a, B> {
                 .map(|_| EngineSnapshot {
                     ssm_states: vec![Vec::new(); n_layers],
                     conv_states: vec![Vec::new(); n_layers],
+                    extra: None,
                 })
                 .collect()
         } else {
@@ -1745,6 +1747,7 @@ impl<'a, B: ComputeBackend> ForwardEngine for Qwen35Engine<'a, B> {
         Some(EngineSnapshot {
             ssm_states: self.ssm_states.clone(),
             conv_states: self.conv_states.clone(),
+            extra: None,
         })
     }
     fn restore_state(&mut self, snap: &EngineSnapshot) {

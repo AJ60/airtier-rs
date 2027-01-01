@@ -191,7 +191,13 @@ pub fn plan_placement(profile: &HardwareProfile, model: ModelSpec) -> PlacementP
     };
 
     if model.kv_dtype == DType::F16 || model.kv_dtype == DType::BF16 {
-        notes.push("Tip: switch KV cache to q8_0 or q4_0 to fit even longer agentic contexts in RAM.".to_string());
+        notes.push("Tip: switch KV cache to kivi4, turboquant3, q8_0, or q4_0 to fit longer contexts in RAM.".to_string());
+    }
+    if cfg!(target_os = "windows") && !profile.gpus.is_empty() {
+        notes.push(
+            "Windows WDDM note: CUDA context init reserves ~400-650 MiB beyond pre-init nvidia-smi free VRAM."
+                .to_string(),
+        );
     }
     if estimated_decode_tok_s < 2.0 {
         notes.push("Warning: predicted decode speed is <2 tok/s — avoid for long multi-turn agent loops.".to_string());

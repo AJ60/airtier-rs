@@ -1349,6 +1349,10 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(1);
+        let expert_limit: usize = std::env::var("AIRTIER_EXPERT_LIMIT")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(usize::MAX);
         for slot in 0..tk {
             let eid = top[slot].0;
             self.exp_pin_total += 1;
@@ -1356,7 +1360,9 @@ impl<'a, B: ComputeBackend> Qwen4ExpEngine<'a, B> {
             self.exp_heat[layer][eid] = h;
             let mut pinned = self.exp_pinned[layer][eid];
             if !pinned && can_pin && h >= 2 {
-                if self.backend.remaining_vram_bytes() >= exp_bytes + VRAM_RESERVE {
+                if self.exp_pinned_count < expert_limit
+                    && self.backend.remaining_vram_bytes() >= exp_bytes + VRAM_RESERVE
+                {
                     let g_ok = self.backend.cache_weight_if_fits(&gb[eid * gs..(eid + 1) * gs]);
                     let u_ok = g_ok && self.backend.cache_weight_if_fits(&ub[eid * us..(eid + 1) * us]);
                     let d_ok = u_ok && self.backend.cache_weight_if_fits(&db[eid * ds..(eid + 1) * ds]);
@@ -2154,9 +2160,21 @@ impl<'a, B: ComputeBackend> ForwardEngine for Qwen4ExpEngine<'a, B> {
                 self.backend.sync_gdp_state_to_host(ssm, conv);
             }
         }
+        let kv_dim = self.qcfg.n_kv_heads * self.qcfg.head_dim;
+        let kv_hist_tokens = self
+            .k_hist_ram
+            .first()
+            .map_or(0, |v| if kv_dim > 0 { v.len() / kv_dim } else { 0 });
+        let idx_raw_k_lens = self.idx_raw_k.iter().map(|v| v.len()).collect();
         Some(EngineSnapshot {
             ssm_states: self.ssm_states.clone(),
             conv_states: self.conv_states.clone(),
+            extra: Some(crate::Qwen4SnapExtra {
+                ple_conv_state: self.ple_conv_state.clone(),
+                token_history_len: self.token_history.len(),
+                kv_hist_tokens,
+                idx_raw_k_lens,
+            }),
         })
     }
     fn restore_state(&mut self, snap: &EngineSnapshot) {
@@ -2173,6 +2191,27 @@ impl<'a, B: ComputeBackend> ForwardEngine for Qwen4ExpEngine<'a, B> {
         for (ssm, conv) in self.ssm_states.iter().zip(self.conv_states.iter()) {
             if !ssm.is_empty() && !conv.is_empty() {
                 self.backend.sync_gdp_state_from_host(ssm, conv);
+            }
+        }
+        if let Some(ex) = &snap.extra {
+            if self.ple_conv_state.len() == ex.ple_conv_state.len() {
+                self.ple_conv_state.copy_from_slice(&ex.ple_conv_state);
+            }
+            self.token_history.truncate(ex.token_history_len);
+            let kv_dim = self.qcfg.n_kv_heads * self.qcfg.head_dim;
+            let keep = ex.kv_hist_tokens * kv_dim;
+            for k in &mut self.k_hist_ram {
+                if k.len() > keep {
+                    k.truncate(keep);
+                }
+            }
+            for v in &mut self.v_hist_ram {
+                if v.len() > keep {
+                    v.truncate(keep);
+                }
+            }
+            for (dst, &len) in self.idx_raw_k.iter_mut().zip(ex.idx_raw_k_lens.iter()) {
+                dst.truncate(len);
             }
         }
     }

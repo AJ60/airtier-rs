@@ -382,9 +382,19 @@ pub struct LayerCache {
 
 /// O(1) recurrent state snapshot used for exact speculative-decoding rollback.
 #[derive(Debug, Clone)]
+pub struct Qwen4SnapExtra {
+    pub ple_conv_state: Vec<f32>,
+    pub token_history_len: usize,
+    pub kv_hist_tokens: usize,
+    pub idx_raw_k_lens: Vec<usize>,
+}
+
+/// Snapshot of recurrent layer state (SSM + causal conv) for exact speculative rollback.
+#[derive(Debug, Clone)]
 pub struct EngineSnapshot {
     ssm_states: Vec<Vec<f32>>,
     conv_states: Vec<Vec<f32>>,
+    extra: Option<Qwen4SnapExtra>,
 }
 
 /// Trait implemented by both `TransformerEngine` and `NemochonkEngine` so the CLI
@@ -498,6 +508,7 @@ impl<'a, B: ComputeBackend> ForwardEngine for NemochonkEngine<'a, B> {
         Some(EngineSnapshot {
             ssm_states: self.ssm_states.clone(),
             conv_states: self.conv_states.clone(),
+            extra: None,
         })
     }
     fn restore_state(&mut self, snap: &EngineSnapshot) {
@@ -2544,6 +2555,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 vec![EngineSnapshot {
                     ssm_states: self.ssm_states.clone(),
                     conv_states: self.conv_states.clone(),
+                    extra: None,
                 }]
             } else {
                 Vec::new()
@@ -2601,6 +2613,7 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
                 self.batch_snaps.push(EngineSnapshot {
                     ssm_states: self.ssm_states.iter().map(|v| vec![0.0f32; v.len()]).collect(),
                     conv_states: self.conv_states.iter().map(|v| vec![0.0f32; v.len()]).collect(),
+                    extra: None,
                 });
             }
         }
@@ -3721,7 +3734,11 @@ impl<'a, B: ComputeBackend> NemochonkEngine<'a, B> {
         ds: usize,
         active_eids: &[usize],
     ) -> bool {
-        if self.backend.remaining_vram_bytes() >= us + ds {
+        let expert_limit: usize = std::env::var("AIRTIER_EXPERT_LIMIT")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(usize::MAX);
+        if self.exp_vram_pinned < expert_limit && self.backend.remaining_vram_bytes() >= us + ds {
             if self.backend.cache_weight_if_fits(up_s) {
                 if self.backend.cache_weight_if_fits(dn_s) {
                     self.mark_expert_pinned(layer, eid);

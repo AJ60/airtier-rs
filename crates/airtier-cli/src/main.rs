@@ -98,7 +98,7 @@ enum Commands {
         /// Maximum new tokens to generate.
         #[arg(short = 'n', long, default_value_t = 64)]
         max_tokens: usize,
-        /// KV cache precision (q4_0, q8_0, or f16; stored in System RAM).
+        /// KV cache precision (q4_0, q8_0, f16, kivi4, or turboquant3; stored in System RAM).
         #[arg(long, default_value = "q4_0")]
         kv_dtype: String,
         /// Sampling temperature (0.0 = greedy).
@@ -119,6 +119,12 @@ enum Commands {
         /// VRAM policy: `auto` (hybrid when trunk fits in VRAM, experts-only otherwise; default), `hybrid`, or `experts`.
         #[arg(long, default_value = "auto")]
         vram_policy: String,
+        /// Optional cap on maximum RAM percentage used for model buffers (1..=95).
+        #[arg(long)]
+        max_ram_percent: Option<u8>,
+        /// Optional cap on maximum hot MoE experts pinned in VRAM.
+        #[arg(long)]
+        expert_limit: Option<usize>,
         /// Optional speculative decoding mode (none, ngram, mtp, or auto).
         #[arg(long, default_value = "none")]
         speculative: String,
@@ -160,6 +166,12 @@ enum Commands {
         /// VRAM policy: `auto` (hybrid when trunk fits in VRAM, experts-only otherwise; default), `hybrid`, or `experts`.
         #[arg(long, default_value = "auto")]
         vram_policy: String,
+        /// Optional cap on maximum RAM percentage used for model buffers (1..=95).
+        #[arg(long)]
+        max_ram_percent: Option<u8>,
+        /// Optional cap on maximum hot MoE experts pinned in VRAM.
+        #[arg(long)]
+        expert_limit: Option<usize>,
         /// Optional speculative decoding mode (none, ngram, mtp, or auto).
         #[arg(long, default_value = "none")]
         speculative: String,
@@ -438,9 +450,20 @@ fn main() -> Result<()> {
             mtp,
             vram_mb,
             vram_policy,
+            max_ram_percent,
+            expert_limit,
             chat,
             system,
         } => {
+            if let Some(pct) = max_ram_percent {
+                if !(1..=95).contains(&pct) {
+                    anyhow::bail!("--max-ram-percent must be in 1..=95, got {pct}");
+                }
+                unsafe { std::env::set_var("AIRTIER_MAX_RAM_PERCENT", pct.to_string()) };
+            }
+            if let Some(lim) = expert_limit {
+                unsafe { std::env::set_var("AIRTIER_EXPERT_LIMIT", lim.to_string()) };
+            }
             let gguf = GgufFile::open_auto_split(&path)
                 .with_context(|| format!("failed to open GGUF file {}", path.display()))?;
             if gguf.shard_count() > 1 {
@@ -497,6 +520,7 @@ fn main() -> Result<()> {
                             .map(|s| s == "nemochonk")
                             .unwrap_or(false);
                         if is_nemochonk {
+                            configure_auto_threads("nemochonk");
                             let mut engine =
                                 NemochonkEngine::new(&gguf, cuda, max_tokens + 2048, kv_precision, Some(path.clone()), 1_500_000_000)?;
                             let cache_path = NemochonkEngine::<CpuBackend>::default_expert_cache_path(&path);
@@ -544,6 +568,7 @@ fn main() -> Result<()> {
                             .and_then(|v| v.as_str())
                             == Some("qwen4exp")
                         {
+                            configure_auto_threads("qwen4exp");
                             let mut engine = Qwen4ExpEngine::new(
                                 &gguf,
                                 cuda,
@@ -1368,11 +1393,22 @@ fn main() -> Result<()> {
             backend,
             vram_mb,
             vram_policy,
+            max_ram_percent,
+            expert_limit,
             speculative,
             draft_k,
             mtp,
             conversation_idle_seconds,
         } => {
+            if let Some(pct) = max_ram_percent {
+                if !(1..=95).contains(&pct) {
+                    anyhow::bail!("--max-ram-percent must be in 1..=95, got {pct}");
+                }
+                unsafe { std::env::set_var("AIRTIER_MAX_RAM_PERCENT", pct.to_string()) };
+            }
+            if let Some(lim) = expert_limit {
+                unsafe { std::env::set_var("AIRTIER_EXPERT_LIMIT", lim.to_string()) };
+            }
             let gguf = Box::leak(Box::new(
                 GgufFile::open_auto_split(&path)
                     .with_context(|| format!("failed to open GGUF file {}", path.display()))?,
@@ -1590,6 +1626,26 @@ enum SpecMode {
     Ngram,
     Mtp,
     Auto,
+}
+
+/// Select measured optimal Rayon thread counts when `RAYON_NUM_THREADS` is unset:
+/// - `qwen4exp` (DRAM-bound IQ4_XS/Q4_K): `n_logical - 2` clamped to `[12, 14]` (measured 14T best on 5800H).
+/// - `nemochonk` (compute-bound IQ2_XXS): all logical threads (measured 16T best on 5800H).
+fn configure_auto_threads(arch: &str) {
+    if std::env::var_os("RAYON_NUM_THREADS").is_some() {
+        return;
+    }
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let desired = match arch {
+        "qwen4exp" if logical >= 16 => logical - 2,
+        "qwen4exp" => logical,
+        _ => logical,
+    };
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(desired)
+        .build_global();
 }
 
 fn parse_spec_mode(speculative: &str, draft_k: usize) -> Result<SpecMode> {
@@ -1854,7 +1910,11 @@ fn parse_kv_precision(value: &str) -> Result<KvPrecision> {
         "f16" | "fp16" => Ok(KvPrecision::F16),
         "q8_0" | "q8" => Ok(KvPrecision::Q8_0),
         "q4_0" | "q4" => Ok(KvPrecision::Q4_0),
-        other => anyhow::bail!("unknown KV dtype '{other}' (expected q4_0, q8_0, or f16)"),
+        "kivi4" | "kivi" => Ok(KvPrecision::Kivi4),
+        "turboquant3" | "turbo3" | "tq3" => Ok(KvPrecision::TurboQuant3),
+        other => anyhow::bail!(
+            "unknown KV dtype '{other}' (expected q4_0, q8_0, f16, kivi4, or turboquant3)"
+        ),
     }
 }
 

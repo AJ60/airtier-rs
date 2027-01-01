@@ -1,3 +1,8 @@
+pub mod kivi;
+pub mod nvme_store;
+pub mod quest;
+pub mod turboquant;
+
 use half::f16;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -24,10 +29,14 @@ pub enum KvPrecision {
     F16,
     Q8_0,
     Q4_0,
+    /// Asymmetric 4-bit: `K` per-channel across full page, `V` per-token (`group=128`).
+    Kivi4,
+    /// FWHT orthogonal rotation + 3-bit Lloyd-Max Gaussian quant (`group=128`, ~5.1x vs `F16`).
+    TurboQuant3,
 }
 
 impl KvPrecision {
-    /// Bytes required per element (approximate for quantized formats including per-32 f16 scale).
+    /// Bytes required per element (approximate for quantized formats including scales).
     pub fn bytes_per_element(self, dim: usize) -> usize {
         match self {
             Self::F16 => dim * 2,
@@ -39,6 +48,8 @@ impl KvPrecision {
                 let blocks = (dim + 31) / 32;
                 blocks * 18
             }
+            Self::Kivi4 => kivi::kivi4_bytes_per_vec(dim),
+            Self::TurboQuant3 => turboquant::turbo3_bytes_per_vec(dim),
         }
     }
 }
@@ -48,6 +59,16 @@ enum KvSlab {
     F16(Vec<f16>),
     Q8_0 { scales: Vec<f16>, quants: Vec<i8> },
     Q4_0 { scales: Vec<f16>, packed: Vec<u8> },
+    Kivi4V { mins: Vec<f16>, scales: Vec<f16>, packed: Vec<u8> },
+    Kivi4K {
+        block_size: usize,
+        tail_f16: Vec<f16>,
+        mins: Vec<f16>,
+        scales: Vec<f16>,
+        packed: Vec<u8>,
+        quantized: Vec<bool>,
+    },
+    TurboQuant3 { scales: Vec<f16>, packed: Vec<u8> },
 }
 
 impl KvSlab {
@@ -64,11 +85,40 @@ impl KvSlab {
                 scales: vec![f16::ZERO; slots * num_blocks],
                 packed: vec![0u8; slots * num_blocks * 16],
             },
+            KvPrecision::Kivi4 => Self::Kivi4V {
+                mins: vec![f16::ZERO; slots * kivi::kivi_v_num_groups(kv_dim)],
+                scales: vec![f16::ZERO; slots * kivi::kivi_v_num_groups(kv_dim)],
+                packed: vec![0u8; slots * kivi::kivi_packed_bytes(kv_dim)],
+            },
+            KvPrecision::TurboQuant3 => Self::TurboQuant3 {
+                scales: vec![f16::ZERO; slots * turboquant::turbo3_num_scales(kv_dim)],
+                packed: vec![0u8; slots * turboquant::turbo3_packed_bytes(kv_dim)],
+            },
+        }
+    }
+
+    fn new_key(n_layers: usize, block_size: usize, kv_dim: usize, precision: KvPrecision) -> Self {
+        match precision {
+            KvPrecision::Kivi4 => Self::Kivi4K {
+                block_size,
+                tail_f16: vec![f16::ZERO; n_layers * block_size * kv_dim],
+                mins: vec![f16::ZERO; n_layers * kv_dim],
+                scales: vec![f16::ZERO; n_layers * kv_dim],
+                packed: vec![0u8; n_layers * block_size * kivi::kivi_packed_bytes(kv_dim)],
+                quantized: vec![false; n_layers],
+            },
+            _ => Self::new(n_layers, block_size, kv_dim, precision),
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Self::Kivi4K { quantized, .. } = self {
+            quantized.fill(false);
         }
     }
 
     #[inline]
-    fn write_slot(&mut self, slot_idx: usize, kv_dim: usize, src: &[f32]) {
+    fn write_slot(&mut self, layer: usize, slot_idx: usize, kv_dim: usize, src: &[f32]) {
         let num_blocks = (kv_dim + 31) / 32;
         match self {
             Self::F16(vals) => {
@@ -113,11 +163,59 @@ impl KvSlab {
                     }
                 }
             }
+            Self::Kivi4V { mins, scales, packed } => {
+                let ng = kivi::kivi_v_num_groups(kv_dim);
+                let pb = kivi::kivi_packed_bytes(kv_dim);
+                kivi::encode_kivi4_v_slot(
+                    src,
+                    &mut mins[slot_idx * ng..(slot_idx + 1) * ng],
+                    &mut scales[slot_idx * ng..(slot_idx + 1) * ng],
+                    &mut packed[slot_idx * pb..(slot_idx + 1) * pb],
+                );
+            }
+            Self::Kivi4K {
+                block_size,
+                tail_f16,
+                mins,
+                scales,
+                packed,
+                quantized,
+            } => {
+                let bs = *block_size;
+                let base = slot_idx * kv_dim;
+                for (o, &v) in tail_f16[base..base + kv_dim].iter_mut().zip(src.iter()) {
+                    *o = f16::from_f32(v);
+                }
+                let local_slot = slot_idx - layer * bs;
+                if local_slot + 1 == bs {
+                    let l_tail = &tail_f16[layer * bs * kv_dim..(layer + 1) * bs * kv_dim];
+                    let l_mins = &mut mins[layer * kv_dim..(layer + 1) * kv_dim];
+                    let l_scales = &mut scales[layer * kv_dim..(layer + 1) * kv_dim];
+                    let pb = kivi::kivi_packed_bytes(kv_dim);
+                    let l_packed = &mut packed[layer * bs * pb..(layer + 1) * bs * pb];
+                    kivi::encode_kivi4_k_page_per_channel(
+                        kv_dim, bs, l_tail, l_mins, l_scales, l_packed,
+                    );
+                    quantized[layer] = true;
+                } else {
+                    quantized[layer] = false;
+                }
+            }
+            Self::TurboQuant3 { scales, packed } => {
+                let ns = turboquant::turbo3_num_scales(kv_dim);
+                let pb = turboquant::turbo3_packed_bytes(kv_dim);
+                turboquant::encode_turbo3_slot(
+                    layer,
+                    src,
+                    &mut scales[slot_idx * ns..(slot_idx + 1) * ns],
+                    &mut packed[slot_idx * pb..(slot_idx + 1) * pb],
+                );
+            }
         }
     }
 
     #[inline]
-    fn read_slot(&self, slot_idx: usize, kv_dim: usize, dst: &mut [f32]) {
+    fn read_slot(&self, layer: usize, slot_idx: usize, kv_dim: usize, dst: &mut [f32]) {
         let num_blocks = (kv_dim + 31) / 32;
         match self {
             Self::F16(vals) => {
@@ -159,6 +257,52 @@ impl KvSlab {
                     }
                 }
             }
+            Self::Kivi4V { mins, scales, packed } => {
+                let ng = kivi::kivi_v_num_groups(kv_dim);
+                let pb = kivi::kivi_packed_bytes(kv_dim);
+                kivi::decode_kivi4_v_slot(
+                    kv_dim,
+                    &mins[slot_idx * ng..(slot_idx + 1) * ng],
+                    &scales[slot_idx * ng..(slot_idx + 1) * ng],
+                    &packed[slot_idx * pb..(slot_idx + 1) * pb],
+                    dst,
+                );
+            }
+            Self::Kivi4K {
+                block_size: _,
+                tail_f16,
+                mins,
+                scales,
+                packed,
+                quantized,
+            } => {
+                if quantized[layer] {
+                    let pb = kivi::kivi_packed_bytes(kv_dim);
+                    kivi::decode_kivi4_k_slot(
+                        kv_dim,
+                        &mins[layer * kv_dim..(layer + 1) * kv_dim],
+                        &scales[layer * kv_dim..(layer + 1) * kv_dim],
+                        &packed[slot_idx * pb..(slot_idx + 1) * pb],
+                        dst,
+                    );
+                } else {
+                    let base = slot_idx * kv_dim;
+                    for (o, &v) in dst.iter_mut().zip(tail_f16[base..base + kv_dim].iter()) {
+                        *o = v.to_f32();
+                    }
+                }
+            }
+            Self::TurboQuant3 { scales, packed } => {
+                let ns = turboquant::turbo3_num_scales(kv_dim);
+                let pb = turboquant::turbo3_packed_bytes(kv_dim);
+                turboquant::decode_turbo3_slot(
+                    layer,
+                    kv_dim,
+                    &scales[slot_idx * ns..(slot_idx + 1) * ns],
+                    &packed[slot_idx * pb..(slot_idx + 1) * pb],
+                    dst,
+                );
+            }
         }
     }
 }
@@ -191,7 +335,7 @@ struct KvBlock {
 impl KvBlock {
     fn new(n_layers: usize, block_size: usize, kv_dim: usize, precision: KvPrecision) -> Self {
         Self {
-            keys: KvSlab::new(n_layers, block_size, kv_dim, precision),
+            keys: KvSlab::new_key(n_layers, block_size, kv_dim, precision),
             values: KvSlab::new(n_layers, block_size, kv_dim, precision),
             present: vec![false; n_layers * block_size],
             prefix_hash: None,
@@ -202,6 +346,8 @@ impl KvBlock {
     }
 
     fn reset(&mut self) {
+        self.keys.reset();
+        self.values.reset();
         self.present.fill(false);
         self.prefix_hash = None;
         self.lease_count = 1;
@@ -518,8 +664,8 @@ impl PagedKvCache {
         let phys = block_table[block_idx];
         let slot_idx = layer * self.block_size + slot;
         let block = &mut self.pool[phys];
-        block.keys.write_slot(slot_idx, self.kv_dim, k);
-        block.values.write_slot(slot_idx, self.kv_dim, v);
+        block.keys.write_slot(layer, slot_idx, self.kv_dim, k);
+        block.values.write_slot(layer, slot_idx, self.kv_dim, v);
         block.present[slot_idx] = true;
         Ok(())
     }
@@ -554,7 +700,7 @@ impl PagedKvCache {
                 len: block_table.len() * self.block_size,
             });
         }
-        block.keys.read_slot(slot_idx, self.kv_dim, dst);
+        block.keys.read_slot(layer, slot_idx, self.kv_dim, dst);
         Ok(())
     }
 
@@ -588,7 +734,7 @@ impl PagedKvCache {
                 len: block_table.len() * self.block_size,
             });
         }
-        block.values.read_slot(slot_idx, self.kv_dim, dst);
+        block.values.read_slot(layer, slot_idx, self.kv_dim, dst);
         Ok(())
     }
 }
